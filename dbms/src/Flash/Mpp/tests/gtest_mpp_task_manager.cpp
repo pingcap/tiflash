@@ -20,6 +20,14 @@
 #include <TestUtils/TiFlashTestBasic.h>
 #include <gtest/gtest.h>
 
+<<<<<<< HEAD
+=======
+#include <algorithm>
+#include <ext/scope_guard.h>
+#include <set>
+#include <unordered_set>
+
+>>>>>>> 9966c04c63 (columnar: support cancel running mpp tasks (#11304))
 namespace DB
 {
 namespace tests
@@ -55,6 +63,85 @@ protected:
     std::unique_ptr<Context> global_context;
 };
 
+<<<<<<< HEAD
+=======
+TEST_F(TestMPPTaskManager, RejectsExchangeSenderWithoutReceivers)
+{
+    for (Int64 max_buffered_bytes : {Int64{0}, Int64{1024}})
+    {
+        SCOPED_TRACE(max_buffered_bytes);
+        auto context = createContextForTest(fmt::format("empty_exchange_sender_{}", max_buffered_bytes));
+        context->getSettingsRef().max_buffered_bytes_in_executor = max_buffered_bytes;
+
+        auto gather_id = MPPGatherId(1, MPPQueryId(max_buffered_bytes + 1, 1, 1, 1, "", 1, ""));
+        mpp::DispatchTaskRequest request;
+        fillTaskMeta(request.mutable_meta(), 1, gather_id);
+        request.set_timeout(1);
+
+        tipb::DAGRequest dag;
+        auto * root = dag.mutable_root_executor();
+        root->set_tp(tipb::TypeExchangeSender);
+        root->set_executor_id("sender");
+        auto * sender = root->mutable_exchange_sender();
+        sender->set_tp(tipb::PassThrough);
+        sender->add_all_field_types()->set_tp(TiDB::TypeLongLong);
+        auto * child = sender->mutable_child();
+        child->set_tp(tipb::TypeTableScan);
+        child->set_executor_id("scan");
+        request.set_encoded_plan(dag.SerializeAsString());
+
+        auto task = MPPTask::newTask(request.meta(), context);
+        SCOPE_EXIT({ task->handleError("invalid ExchangeSender rejected by test"); });
+        try
+        {
+            task->prepare(request);
+            FAIL() << "Expected an ExchangeSender without receivers to be rejected";
+        }
+        catch (const TiFlashException & e)
+        {
+            EXPECT_TRUE(e.getError().is(Errors::Coprocessor::BadRequest)) << e.standardText();
+        }
+    }
+}
+
+TEST_F(TestMPPTaskManager, DumpIncludesRegisteredTasksBeforeActivation)
+try
+{
+    auto context = createContextForTest();
+    auto manager = context->getTMTContext().getMPPTaskManager();
+    auto gather_id = MPPGatherId(1, MPPQueryId(1, 1, 1, 1, "", 1, ""));
+    mpp::TaskMeta first_meta;
+    mpp::TaskMeta second_meta;
+    fillTaskMeta(&first_meta, 1, gather_id);
+    fillTaskMeta(&second_meta, 2, gather_id);
+    auto first_task = MPPTask::newTaskForTest(first_meta, context);
+    auto second_task = MPPTask::newTaskForTest(second_meta, context);
+    SCOPE_EXIT({
+        manager->unregisterTask(first_task->getId(), "");
+        manager->unregisterTask(second_task->getId(), "");
+    });
+
+    EXPECT_TRUE(manager->dumpTasks().empty());
+    ASSERT_TRUE(manager->registerTask(first_task.get()).first);
+    const auto first_inactive = fmt::format("mpp_task={} status=NOT_ACTIVE", first_task->getId().toString());
+    EXPECT_EQ(manager->dumpTasks(), Strings{first_inactive});
+
+    ASSERT_TRUE(manager->registerTask(second_task.get()).first);
+    ASSERT_TRUE(manager->makeTaskActive(first_task).first);
+    const auto second_inactive = fmt::format("mpp_task={} status=NOT_ACTIVE", second_task->getId().toString());
+    auto dump = manager->dumpTasks();
+    ASSERT_EQ(dump.size(), 2);
+    EXPECT_NE(std::find(dump.begin(), dump.end(), first_task->dumpExecutionState()), dump.end());
+    EXPECT_NE(std::find(dump.begin(), dump.end(), second_inactive), dump.end());
+
+    ASSERT_TRUE(manager->unregisterTask(second_task->getId(), "").first);
+    EXPECT_EQ(manager->dumpTasks(), Strings{first_task->dumpExecutionState()});
+    ASSERT_TRUE(manager->unregisterTask(first_task->getId(), "").first);
+    EXPECT_TRUE(manager->dumpTasks().empty());
+}
+CATCH
+
+>>>>>>> 9966c04c63 (columnar: support cancel running mpp tasks (#11304))
 TEST_F(TestMPPTaskManager, testUnregisterMPPTask)
 try
 {
