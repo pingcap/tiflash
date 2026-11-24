@@ -70,6 +70,13 @@ public:
     }
 
 protected:
+<<<<<<< HEAD
+=======
+    String describePipelineOperators() const { return pipeline_exec->describeOperators(); }
+
+    TaskStopSources getPipelineNotifyStopSources() const { return pipeline_exec->getNotifyStopSources(); }
+
+>>>>>>> 9966c04c63 (columnar: support cancel running mpp tasks (#11304))
     ExecTaskStatus runExecute()
     {
         assert(pipeline_exec);
