@@ -40,9 +40,17 @@ using Fields = std::vector<Field>;
 
 inline static const RSOperatorPtr EMPTY_RS_OPERATOR{};
 
+struct NGramBloomFilter;
+
 struct RSCheckParam
 {
     ColumnIndexes indexes;
+    struct NGramIndex
+    {
+        DataTypePtr type;
+        std::shared_ptr<const std::vector<NGramBloomFilter>> packs;
+    };
+    std::unordered_map<ColId, NGramIndex> ngram_indexes;
 };
 
 class RSOperator
@@ -60,13 +68,15 @@ public:
     virtual RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) = 0;
 
     virtual ColIds getColumnIDs() = 0;
+    virtual ColIds getNGramColumnIDs() const { return {}; }
 
     static RSOperatorPtr build(
         const std::unique_ptr<DAGQueryInfo> & dag_query,
         const TiDB::ColumnInfos & scan_column_infos,
         const ColumnDefines & table_column_defines,
         bool enable_rs_filter,
-        const LoggerPtr & tracing_logger);
+        const LoggerPtr & tracing_logger,
+        bool enable_ngram = false);
 };
 
 class ColCmpVal : public RSOperator
@@ -186,7 +196,7 @@ RSOperatorPtr createLessEqual(const Attr & attr, const Field & value);
 // set
 RSOperatorPtr createIn(const Attr & attr, const Fields & values);
 //
-RSOperatorPtr createLike(const Attr & attr, const Field & value);
+RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape = '\\');
 //
 RSOperatorPtr createIsNull(const Attr & attr);
 //

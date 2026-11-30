@@ -57,7 +57,8 @@ public:
         const ReadLimiterPtr & read_limiter,
         const ScanContextPtr & scan_context,
         const String & tracing_id,
-        const ReadTag read_tag)
+        const ReadTag read_tag,
+        const ColIds & ngram_columns = {})
     {
         auto f = DMFilePackFilter(
             dmfile,
@@ -70,7 +71,7 @@ public:
             read_limiter,
             scan_context,
             tracing_id);
-        return f.load(read_tag);
+        return f.load(read_tag, ngram_columns);
     }
 
     struct Range
@@ -137,7 +138,7 @@ private:
         , read_limiter(read_limiter_)
     {}
 
-    DMFilePackFilterResultPtr load(ReadTag read_tag);
+    DMFilePackFilterResultPtr load(ReadTag read_tag, const ColIds & ngram_columns);
 
     static void loadIndex(
         ColumnIndexes & indexes,

@@ -18,6 +18,7 @@
 #include <Common/SyncPoint/SyncPoint.h>
 #include <DataTypes/DataTypeMyDateTime.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <Functions/FunctionFactory.h>
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
 #include <Storages/DeltaMerge/DeltaMergeHelpers.h>
@@ -36,6 +37,7 @@
 #include <TestUtils/FunctionTestUtils.h>
 #include <TestUtils/InputStreamTestUtils.h>
 #include <TestUtils/TiFlashTestEnv.h>
+#include <TiDB/Collation/Collator.h>
 #include <common/logger_useful.h>
 #include <common/types.h>
 #include <gtest/gtest.h>
@@ -72,7 +74,8 @@ DM::PushDownFilterPtr generatePushDownFilter(
     Context & ctx,
     const String & table_info_json,
     const String & query,
-    const std::optional<TimezoneInfo> & opt_tz = std::nullopt);
+    const std::optional<TimezoneInfo> & opt_tz = std::nullopt,
+    Int32 collator_id = 0);
 } // namespace DB::tests
 
 namespace DB::DM::tests
@@ -4175,6 +4178,99 @@ try
     check(filter_all, RSResult::All, filter_all_data);
     check(filter_some, RSResult::Some, filter_some_data);
     check(filter_none, RSResult::Some, filter_none_data);
+}
+CATCH
+
+TEST_F(DeltaMergeStoreTest, NGramBloomLikeAfterMVCC)
+try
+{
+    if (!FunctionFactory::instance().tryGet("like3Args", *db_context))
+        DB::registerFunctions();
+    const ColumnDefine label(2, "label", std::make_shared<DataTypeString>());
+    auto schema = DMTestEnv::getDefaultColumns();
+    schema->push_back(label);
+    store = reload(schema);
+    auto & settings = db_context->getSettingsRef();
+    settings.dt_ngram_bloom_filter_columns = String("100:2");
+    settings.dt_segment_stable_pack_rows = 16;
+    settings.dt_enable_read_thread = false;
+
+    auto write = [&](size_t first, const Strings & labels, UInt64 tso, bool deleted = false) {
+        auto block = DMTestEnv::prepareSimpleWriteBlock(first, first + labels.size(), false, tso);
+        if (deleted)
+            block.getByName(TAG_COLUMN_NAME).column = createColumn<UInt8>(std::vector<UInt64>(labels.size(), 1)).column;
+        block.insert(createColumn<String>(labels, label.name, label.id));
+        store->write(*db_context, settings, block);
+    };
+    Strings labels(128, "ordinary");
+    labels[0] = "first-needle";
+    labels[1] = "NEEDLE"; // The normalized grams match, the exact binary LIKE does not.
+    labels[17] = "other-needle";
+    write(0, labels, 10);
+    store->mergeDeltaAll(*db_context);
+
+    // The newer Delta versions shadow matches in Stable. Delta can also introduce matches
+    // for a key in a pruned Stable pack, and for a key absent from the Stable file.
+    write(0, {"ordinary"}, 20);
+    write(17, {""}, 20, true);
+    write(50, {"updated-needle"}, 20);
+    write(130, {"delta-needle"}, 20);
+
+    const String table_json = R"json({
+        "cols":[{"comment":"","default":null,"default_bit":null,"id":2,"name":{"L":"label","O":"label"},
+        "offset":0,"origin_default":null,"state":0,"type":{"Charset":"utf8mb4","Collate":"utf8mb4_bin",
+        "Decimal":0,"Elems":null,"Flag":1,"Flen":128,"Tp":15}}],
+        "pk_is_handle":false,"index_info":[],"is_common_handle":false,"name":{"L":"t_100","O":"t_100"},
+        "partition":null,"comment":"","id":100,"schema_version":-1,"state":0,
+        "tiflash_replica":{"Count":1},"update_timestamp":0})json";
+    auto scan = [&](UInt64 tso, bool enabled) {
+        settings.dt_ngram_bloom_filter_columns = enabled ? String("100:2") : String{};
+        auto filter = generatePushDownFilter(
+            *db_context,
+            table_json,
+            "select label from default.t_100 where label like '%needle%'",
+            std::nullopt,
+            -TiDB::ITiDBCollator::UTF8MB4_BIN);
+        if (enabled)
+            EXPECT_EQ(filter->rs_operator->getNGramColumnIDs(), ColIds{label.id});
+        auto stats = std::make_shared<ScanContext>();
+        auto in = store->read(
+            *db_context,
+            settings,
+            {store->getHandle(), label},
+            {RowKeyRange::newAll(false, 1)},
+            1,
+            tso,
+            filter,
+            {},
+            0,
+            "",
+            DMReadOptions{},
+            16,
+            {},
+            InvalidColumnID,
+            stats)[0];
+        std::vector<Int64> keys;
+        in->readPrefix();
+        while (auto block = in->read())
+        {
+            const auto & handles = block.getByName(store->getHandle().name).column;
+            for (size_t row = 0; row < block.rows(); ++row)
+                keys.push_back(handles->getInt(row));
+        }
+        in->readSuffix();
+        std::sort(keys.begin(), keys.end());
+        if (enabled)
+            EXPECT_GT(stats->rs_pack_filter_none.load(), 0);
+        else
+            EXPECT_EQ(stats->rs_pack_filter_none.load(), 0);
+        return keys;
+    };
+    for (bool enabled : {false, true})
+    {
+        EXPECT_EQ(scan(10, enabled), (std::vector<Int64>{0, 17}));
+        EXPECT_EQ(scan(20, enabled), (std::vector<Int64>{50, 130}));
+    }
 }
 CATCH
 

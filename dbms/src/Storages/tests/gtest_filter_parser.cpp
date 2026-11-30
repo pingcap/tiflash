@@ -18,6 +18,7 @@
 #include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Coprocessor/DAGExpressionAnalyzer.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
+#include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Statistics/traverseExecutors.h>
 #include <Functions/registerFunctions.h>
@@ -26,9 +27,12 @@
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
 #include <Storages/DeltaMerge/Filter/RSOperator.h>
 #include <Storages/DeltaMerge/FilterParser/FilterParser.h>
+#include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
 #include <Storages/DeltaMerge/Index/RSResult.h>
 #include <Storages/KVStore/TMTContext.h>
+#include <TestUtils/FunctionTestUtils.h>
 #include <TestUtils/TiFlashTestBasic.h>
+#include <TiDB/Collation/Collator.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/SchemaNameMapper.h>
 #include <common/logger_useful.h>
@@ -128,6 +132,131 @@ DM::RSOperatorPtr FilterParserTest::generateRsOperator(
 
     return DM::FilterParser::parseDAGQuery(*dag_query, table_info.columns, std::move(create_attr_by_column_id), log);
 }
+
+TEST_F(FilterParserTest, NGramLike)
+try
+{
+    using Collator = TiDB::ITiDBCollator;
+
+    TiDB::ColumnInfos columns(1);
+    columns[0].id = 17;
+    columns[0].tp = TiDB::TypeVarString;
+    auto type = makeNullable(std::make_shared<DataTypeString>());
+    auto parse = [&](const tipb::Expr & expr, bool enabled = true) {
+        google::protobuf::RepeatedPtrField<tipb::Expr> filters;
+        *filters.Add() = expr;
+        const google::protobuf::RepeatedPtrField<tipb::Expr> pushed_down;
+        const tipb::ANNQueryInfo ann;
+        const std::vector<int> runtime_filters;
+        const DAGQueryInfo dag(filters, ann, pushed_down, columns, runtime_filters, 0, default_timezone_info);
+        return DM::FilterParser::parseDAGQuery(
+            dag,
+            columns,
+            [&](ColumnID id) { return DM::Attr{"label", id, type}; },
+            log,
+            enabled);
+    };
+
+    auto column = constructInt64LiteralTiExpr(0);
+    column.set_tp(tipb::ExprType::ColumnRef);
+    column.mutable_field_type()->set_tp(TiDB::TypeVarString);
+    auto function = [](tipb::ScalarFuncSig sig, const std::vector<tipb::Expr> & args) {
+        tipb::Expr expr;
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        for (const auto & arg : args)
+            *expr.add_children() = arg;
+        return expr;
+    };
+    auto lower = function(tipb::ScalarFuncSig::LowerUTF8, {column});
+    lower.mutable_field_type()->set_tp(TiDB::TypeVarString);
+    auto like = [&](const tipb::Expr & input, const String & pattern, Int64 escape = '\\') {
+        auto expr = function(
+            tipb::ScalarFuncSig::LikeSig,
+            {input, constructStringLiteralTiExpr(pattern), constructInt64LiteralTiExpr(escape)});
+        expr.mutable_field_type()->set_tp(TiDB::TypeLongLong);
+        expr.mutable_field_type()->set_collate(-Collator::UTF8MB4_BIN);
+        return expr;
+    };
+
+    auto packs = std::make_shared<std::vector<DM::NGramBloomFilter>>(3);
+    (*packs)[0].add("ID:key-42");
+    (*packs)[1].add("absent");
+    (*packs)[2].add("Key"); // Unicode LOWER can produce an ASCII 'k'.
+    DM::RSCheckParam param;
+    param.ngram_indexes.emplace(columns[0].id, DM::RSCheckParam::NGramIndex{type, packs});
+    const auto evaluate = [&](const tipb::Expr & expr) {
+        return parse(expr)->roughCheck(0, packs->size(), param);
+    };
+    const auto some = DM::RSResult::SomeNull;
+    const auto none = DM::RSResult::NoneNull;
+
+    const auto key = like(column, "%key%");
+    const DM::ColIds expected_ids{columns[0].id};
+    EXPECT_EQ(parse(key)->getNGramColumnIDs(), expected_ids);
+    EXPECT_EQ(evaluate(key), (DM::RSResults{some, none, some}));
+    EXPECT_EQ(evaluate(like(column, "%absent%")), (DM::RSResults{none, some, none}));
+    EXPECT_EQ(parse(key)->roughCheck(1, 1, param), (DM::RSResults{none}));
+    EXPECT_EQ(parse(key)->roughCheck(1, 3, param), DM::RSResults(3, some));
+    EXPECT_EQ(parse(key)->roughCheck(0, 3, {}), DM::RSResults(3, some));
+    EXPECT_TRUE(parse(key, false)->getNGramColumnIDs().empty());
+
+    auto lower_like = like(lower, "%key%");
+    EXPECT_EQ(evaluate(lower_like), (DM::RSResults{some, none, some}));
+    const auto lowered = executeFunction(
+        *ctx,
+        "lowerUTF8",
+        ColumnsWithTypeAndName{createColumn<String>({"Key"})},
+        nullptr,
+        "",
+        /*raw_function_test*/ true);
+    const auto matched = executeFunction(
+        *ctx,
+        "like3Args",
+        {lowered, createConstColumn<String>(1, "%key%"), createConstColumn<Int32>(1, '\\')},
+        Collator::getCollator(Collator::UTF8MB4_BIN),
+        "",
+        /*raw_function_test*/ true);
+    ASSERT_EQ(matched.column->getUInt(0), 1);
+
+    lower.set_sig(tipb::ScalarFuncSig::Lower);
+    EXPECT_EQ(evaluate(like(lower, "%key%")), (DM::RSResults{some, none, some}));
+
+    EXPECT_EQ(parse(function(tipb::ScalarFuncSig::LogicalAnd, {key, lower_like}))->getNGramColumnIDs(), expected_ids);
+    auto disjunction = function(tipb::ScalarFuncSig::LogicalOr, {key, lower_like});
+    auto negation = function(tipb::ScalarFuncSig::UnaryNotInt, {key});
+    EXPECT_TRUE(parse(disjunction)->getNGramColumnIDs().empty());
+    EXPECT_TRUE(parse(negation)->getNGramColumnIDs().empty());
+    EXPECT_EQ(evaluate(disjunction), DM::RSResults(3, DM::RSResult::Some));
+    EXPECT_EQ(evaluate(negation), DM::RSResults(3, DM::RSResult::Some));
+    // Even though another child uses the same column, neither the OR nor NOT may probe it.
+    EXPECT_EQ(
+        evaluate(function(tipb::ScalarFuncSig::LogicalAnd, {lower_like, negation})),
+        (DM::RSResults{some, none, some}));
+    EXPECT_EQ(
+        evaluate(function(tipb::ScalarFuncSig::LogicalAnd, {lower_like, disjunction})),
+        (DM::RSResults{some, none, some}));
+
+    auto row_pattern = key;
+    *row_pattern.mutable_children(1) = column;
+    EXPECT_TRUE(parse(row_pattern)->getNGramColumnIDs().empty());
+    EXPECT_TRUE(parse(like(column, "%ab_c%"))->getNGramColumnIDs().empty());
+    EXPECT_TRUE(parse(like(column, "literal", 128))->getNGramColumnIDs().empty());
+    for (auto collate : {static_cast<int>(Collator::UTF8MB4_BIN), -Collator::UTF8MB4_GENERAL_CI, 0})
+    {
+        auto unsupported = key;
+        unsupported.mutable_field_type()->set_collate(collate);
+        EXPECT_TRUE(parse(unsupported)->getNGramColumnIDs().empty());
+    }
+
+    columns[0].setGeneratedColumnFlag();
+    EXPECT_TRUE(parse(key)->getNGramColumnIDs().empty());
+    columns[0].clearGeneratedColumnFlag();
+
+    param.ngram_indexes.at(columns[0].id).type = std::make_shared<DataTypeString>();
+    EXPECT_EQ(evaluate(key), DM::RSResults(3, some));
+}
+CATCH
 
 // Test cases for col and literal
 TEST_F(FilterParserTest, ColAndLiteral)

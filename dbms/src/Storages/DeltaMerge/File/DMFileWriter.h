@@ -22,6 +22,7 @@
 #include <Storages/DeltaMerge/DMChecksumConfig.h>
 #include <Storages/DeltaMerge/File/DMFile.h>
 #include <Storages/DeltaMerge/Index/MinMaxIndex.h>
+#include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
 
 
 namespace DB::DM
@@ -123,16 +124,19 @@ public:
         CompressionSettings compression_settings;
         size_t min_compress_block_size{};
         size_t max_compress_block_size{};
+        ColIds ngram_bloom_columns;
 
         Options() = default;
 
         Options(
             CompressionSettings compression_settings_,
             size_t min_compress_block_size_,
-            size_t max_compress_block_size_)
+            size_t max_compress_block_size_,
+            ColIds ngram_bloom_columns_ = {})
             : compression_settings(compression_settings_)
             , min_compress_block_size(min_compress_block_size_)
             , max_compress_block_size(max_compress_block_size_)
+            , ngram_bloom_columns(std::move(ngram_bloom_columns_))
         {}
 
         Options(const Options & from) = default;
@@ -153,6 +157,8 @@ public:
     DMFilePtr getFile() const { return dmfile; }
 
 private:
+    void writeNGramBloomFilters();
+    void addNGramBloomPack(ColId col_id, const IColumn & column);
     void finalizeColumn(ColId col_id, DataTypePtr type);
     void writeColumn(
         ColId col_id,
@@ -174,6 +180,7 @@ private:
     Options options;
 
     ColumnStreams column_streams;
+    std::unordered_map<ColId, std::vector<NGramBloomFilter>> ngram_indexes;
 
     FileProviderPtr file_provider;
     WriteLimiterPtr write_limiter;

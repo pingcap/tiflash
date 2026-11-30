@@ -14,6 +14,7 @@
 
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/DMContext.h>
+#include <Storages/DeltaMerge/Index/NGramBloomFilterConfig.h>
 #include <Storages/DeltaMerge/ScanContext.h>
 
 namespace DB::DM
@@ -48,6 +49,11 @@ DMContext::DMContext(
     , min_version(min_version_)
     , keyspace_id(keyspace_id_)
     , physical_table_id(physical_table_id_)
+    , ngram_bloom_columns(getNGramBloomColumns(
+          session_context_,
+          settings.dt_ngram_bloom_filter_columns.getRef(),
+          keyspace_id_,
+          physical_table_id_))
     , pk_col_id(pk_col_id_)
     , is_common_handle(is_common_handle_)
     , rowkey_column_size(rowkey_column_size_)

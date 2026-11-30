@@ -29,6 +29,7 @@
 #include <common/logger_useful.h>
 #include <tipb/executor.pb.h>
 
+#include <ext/scope_guard.h>
 #include <regex>
 
 
@@ -64,20 +65,22 @@ DM::PushDownFilterPtr generatePushDownFilter(
     Context & ctx,
     const String & table_info_json,
     const String & query,
-    const std::optional<TimezoneInfo> & opt_tz = std::nullopt)
+    const std::optional<TimezoneInfo> & opt_tz = std::nullopt,
+    Int32 collator_id = 0)
 {
     auto timezone_info = opt_tz ? *opt_tz : ctx.getTimezoneInfo();
     const TiDB::TableInfo table_info(table_info_json, NullspaceID);
     QueryTasks query_tasks;
-    std::tie(query_tasks, std::ignore) = compileQuery(
-        ctx,
-        query,
-        [&](const String &, const String &) { return table_info; },
-        getDAGProperties(""));
+    auto properties = getDAGProperties("");
+    properties.collator = collator_id;
+    std::tie(query_tasks, std::ignore)
+        = compileQuery(ctx, query, [&](const String &, const String &) { return table_info; }, properties);
     auto & dag_request = *query_tasks[0].dag_request;
     auto log = Logger::get();
     DAGContext dag_context(dag_request, {}, NullspaceID, "", DAGRequestKind::Cop, "", 0, "", log);
+    auto * previous_dag_context = ctx.getDAGContext();
     ctx.setDAGContext(&dag_context);
+    SCOPE_EXIT({ ctx.setDAGContext(previous_dag_context); });
     // Don't care about regions information in this test
     google::protobuf::RepeatedPtrField<tipb::Expr> empty_condition;
     // Push down all filters
@@ -122,8 +125,12 @@ DM::PushDownFilterPtr generatePushDownFilter(
         return DM::Attr{.col_name = "", .col_id = column_id, .type = DataTypePtr{}};
     };
 
-    auto rs_operator
-        = DM::FilterParser::parseDAGQuery(*dag_query, table_info.columns, std::move(create_attr_by_column_id), log);
+    auto rs_operator = DM::FilterParser::parseDAGQuery(
+        *dag_query,
+        table_info.columns,
+        std::move(create_attr_by_column_id),
+        log,
+        !ctx.getSettingsRef().dt_ngram_bloom_filter_columns.getRef().empty());
     auto push_down_filter
         = DM::PushDownFilter::build(rs_operator, table_info.columns, pushed_down_filters, columns_to_read, ctx, log);
     return push_down_filter;

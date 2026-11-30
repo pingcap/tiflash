@@ -143,6 +143,15 @@
 
 [profiles]
 [profiles.default]
+## Build and use LIKE pack filters on specific physical table and column IDs in classic TiFlash.
+## For example, "42:5,42:7" selects columns 5 and 7 of physical table 42. Use the
+## physical partition ID for a partition. An empty string disables building and probing.
+## New and rewritten V3 DMFiles acquire a 16 KiB trigram filter per selected column
+## per pack. Older files continue to scan normally. The bitmap scan uses these filters
+## for binary, utf8_bin and utf8mb4_bin LIKE on a column or LOWER(column).
+## system.events reports DMFileNGramBloomPackProbes, DMFileNGramBloomPackMisses and
+## DMFileNGramBloomReadBytes. A miss means that one predicate ruled out one pack.
+# dt_ngram_bloom_filter_columns = ""
 ## The memory usage limit for the generated intermediate data when a single
 ## coprocessor query is executed. The default value is 0, which means no limit.
 # max_memory_usage = 0

@@ -19,6 +19,8 @@
 #include <Storages/S3/S3Common.h>
 #include <sys/stat.h>
 
+#include <algorithm>
+
 #ifndef NDEBUG
 #include <sys/types.h>
 #include <unistd.h>
@@ -65,6 +67,10 @@ DMFileWriter::DMFileWriter(
         bool do_index = cd.id == EXTRA_HANDLE_COLUMN_ID || type->isInteger() || type->isDateOrDateTime();
 
         addStreams(cd.id, cd.type, do_index);
+        if (dmfile->useMetaV2() && type->getTypeId() == TypeIndex::String
+            && std::find(options.ngram_bloom_columns.begin(), options.ngram_bloom_columns.end(), cd.id)
+                != options.ngram_bloom_columns.end())
+            ngram_indexes.try_emplace(cd.id);
         dmfile->meta->getColumnStats().emplace(
             cd.id,
             ColumnStat{
@@ -151,6 +157,8 @@ void DMFileWriter::write(const Block & block, const BlockProperty & block_proper
     {
         const auto & col = getByColumnId(block, cd.id).column;
         writeColumn(cd.id, *cd.type, *col, del_mark);
+        if (!ngram_indexes.empty())
+            addNGramBloomPack(cd.id, *col);
 
         if (cd.id == VERSION_COLUMN_ID)
             stat.first_version = col->get64(0);
@@ -178,6 +186,7 @@ void DMFileWriter::finalize()
     {
         auto * dmfile_meta = typeid_cast<DMFileMetaV2 *>(dmfile->meta.get());
         assert(dmfile_meta != nullptr);
+        writeNGramBloomFilters();
         dmfile_meta->finalizeSmallFiles(merged_file, file_provider, write_limiter);
     }
     finalizeMeta();

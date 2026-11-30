@@ -2128,6 +2128,78 @@ try
 }
 CATCH
 
+TEST_P(DMFileTest, NGramBloomRoundTrip)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("Nullable(String)"));
+    cols->push_back(label);
+    reload(cols);
+
+    const auto provider = dbContext().getFileProvider();
+    const auto & settings = dbContext().getSettingsRef();
+    DMFileWriter writer(
+        dm_file,
+        *cols,
+        provider,
+        dbContext().getWriteLimiter(),
+        DMFileWriter::Options{
+            CompressionSettings(settings.dt_compression_method, settings.dt_compression_level),
+            settings.min_compress_block_size,
+            settings.max_compress_block_size,
+            {label.id}});
+    const Strings values{"My-Network-Äbc", "unrelated", String(NGramBloomFilter::MaxValueBytes + 1, 'z')};
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        auto block = DMTestEnv::prepareSimpleWriteBlock(2 * i, 2 * i + 2, false);
+        auto column = label.type->createColumn();
+        column->insert(Field(values[i]));
+        column->insertDefault();
+        block.insert(ColumnWithTypeAndName{std::move(column), label.type, label.name, label.id});
+        writer.write(block, {});
+    }
+    writer.finalize();
+    auto restored = restoreDMFile();
+    ASSERT_FALSE(restored->loadNGramBloomFilter(EXTRA_HANDLE_COLUMN_ID, provider, nullptr));
+    auto packs = restored->loadNGramBloomFilter(label.id, provider, nullptr);
+    if (GetParam() != DMFileMode::DirectoryMetaV2)
+    {
+        ASSERT_FALSE(packs);
+        return;
+    }
+
+    ASSERT_TRUE(packs);
+    ASSERT_EQ(values.size(), packs->size());
+    const auto grams = NGramBloomFilter::compilePattern("%network%", '\\');
+    ASSERT_FALSE(grams.empty());
+    EXPECT_TRUE((*packs)[0].mayMatch(grams));
+    EXPECT_TRUE((*packs)[0].mayMatch(NGramBloomFilter::compilePattern("%äbc%", '\\')));
+    EXPECT_FALSE((*packs)[1].mayMatch(grams));
+    EXPECT_FALSE((*packs)[2].covered);
+    EXPECT_TRUE((*packs)[2].mayMatch(grams));
+
+    // Damage only the summary checksum. The immutable data and its marks remain readable.
+    const auto & meta = static_cast<const DMFileMetaV2 &>(*restored->getMeta());
+    const auto & subfile = meta.merged_sub_file_infos.at(fmt::format("{}.ngb", label.id));
+    const auto path = meta.mergedPath(subfile.number);
+    const auto offset = subfile.offset + subfile.size - 1;
+    char last_byte;
+    auto src = PosixRandomAccessFile::create(path);
+    ASSERT_EQ(1, src->pread(&last_byte, 1, offset));
+    last_byte ^= 1;
+    PosixWritableFile dst(path, false, -1, 0666);
+    ASSERT_EQ(1, dst.pwrite(&last_byte, 1, offset));
+    restored = restoreDMFile();
+    EXPECT_FALSE(restored->loadNGramBloomFilter(label.id, provider, nullptr));
+    DMFileBlockInputStreamBuilder builder(dbContext());
+    auto stream = builder.build(restored, *cols, {RowKeyRange::newAll(false, 1)}, std::make_shared<ScanContext>());
+    ASSERT_INPUTSTREAM_COLS_UR(
+        stream,
+        Strings({DMTestEnv::pk_name}),
+        createColumns({createColumn<Int64>(createNumbers<Int64>(0, values.size() * 2))}));
+}
+CATCH
+
 TEST_P(DMFileTest, NullableType)
 try
 {

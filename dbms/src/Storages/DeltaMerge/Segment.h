@@ -782,7 +782,8 @@ public:
         const RSOperatorPtr & filter,
         UInt64 start_ts,
         size_t expected_block_size,
-        ReadTag read_tag);
+        ReadTag read_tag,
+        const DMFilePackFilterResults & pack_filters = {});
     BlockInputStreamPtr getBitmapFilterInputStream(
         const DMContext & dm_context,
         const ColumnDefines & columns_to_read,
@@ -801,7 +802,8 @@ public:
         const RowKeyRanges & data_ranges,
         const PushDownFilterPtr & filter,
         UInt64 start_ts,
-        size_t expected_block_size);
+        size_t expected_block_size,
+        const DMFilePackFilterResults & pack_filters);
 
     // clipBlockRows try to limit the block size not exceed settings.max_block_bytes.
     static size_t clipBlockRows(
@@ -825,7 +827,8 @@ public:
         const ReadLimiterPtr & read_limiter,
         const ScanContextPtr & scan_context,
         const String & tracing_id,
-        const ReadTag & read_tag);
+        const ReadTag & read_tag,
+        const ColIds & ngram_columns = {});
     static UInt64 estimatedBytesOfInternalColumns(
         const DMContext & dm_context,
         const SegmentSnapshotPtr & read_snap,

@@ -58,6 +58,7 @@ struct DMContext : private boost::noncopyable
 
     const KeyspaceID keyspace_id;
     const TableID physical_table_id;
+    const ColIds ngram_bloom_columns;
 
     /// The user-defined PK column. If multi-column PK, or no PK, it is 0.
     /// Note that user-defined PK will never be _tidb_rowid.

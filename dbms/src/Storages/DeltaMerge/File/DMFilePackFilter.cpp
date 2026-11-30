@@ -27,7 +27,7 @@
 namespace DB::DM
 {
 
-DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag)
+DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const ColIds & ngram_columns)
 {
     Stopwatch watch;
     SCOPE_EXIT({ scan_context->total_rs_pack_filter_check_time_ns += watch.elapsed(); });
@@ -110,7 +110,19 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag)
             tryLoadIndex(result.param, id);
         }
 
+        if (after_read_packs > 0 && (read_tag == ReadTag::Query || read_tag == ReadTag::LMFilter))
+        {
+            for (const auto id : ngram_columns)
+            {
+                if (auto packs = dmfile->loadNGramBloomFilter(id, file_provider, read_limiter))
+                    result.param.ngram_indexes.emplace(
+                        id,
+                        RSCheckParam::NGramIndex{dmfile->getColumnStat(id).type, std::move(packs)});
+            }
+        }
         const auto check_results = filter->roughCheck(0, pack_count, result.param);
+        // The readers retain pack decisions, not the per-pack Bloom bitmaps.
+        result.param.ngram_indexes.clear();
         std::transform(
             result.pack_res.cbegin(),
             result.pack_res.cend(),

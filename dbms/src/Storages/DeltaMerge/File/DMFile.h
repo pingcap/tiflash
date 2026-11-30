@@ -37,6 +37,7 @@ int migrateServiceMain(DB::Context & context, const MigrateArgs & args);
 
 namespace DB::DM
 {
+struct NGramBloomFilter;
 class DMFileWithVectorIndexBlockInputStream;
 namespace tests
 {
@@ -202,6 +203,11 @@ public:
             });
         return results;
     }
+
+    std::shared_ptr<const std::vector<NGramBloomFilter>> loadNGramBloomFilter(
+        ColId col_id,
+        const FileProviderPtr & file_provider,
+        const ReadLimiterPtr & read_limiter) const;
 
     bool useMetaV2() const { return meta->format_version == DMFileFormat::V3; }
 
