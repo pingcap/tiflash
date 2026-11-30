@@ -179,6 +179,45 @@ try
 }
 CATCH
 
+TEST(TiDBTableInfoTest, NGramBloomColumns)
+{
+    // The relevant TableInfo fields from TiDB after CREATE INDEX ... USING NGRAM_BLOOM.
+    const String json = R"json({
+        "id":113,"name":{"O":"t_plan","L":"t_plan"},"state":5,"pk_is_handle":false,"update_timestamp":0,
+        "cols":[{"id":2,"name":{"O":"label","L":"label"},"offset":0,"state":5,
+                 "type":{"Tp":15,"Flag":0,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
+        "index_info":[
+            {"id":1,"idx_name":{"O":"regular","L":"regular"},"index_type":1,"state":5,"is_unique":false,
+             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]},
+            {"id":2,"idx_name":{"O":"only_bloom","L":"only_bloom"},"index_type":7,"state":5,"is_unique":false,
+             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]}],
+        "tiflash_replica":{"Count":1}})json";
+    TableInfo table(json, NullspaceID);
+    ASSERT_EQ(table.index_infos.size(), 1);
+    ASSERT_EQ(table.index_infos.front().idx_name, "only_bloom");
+    EXPECT_EQ(TableInfo(table.serialize(), NullspaceID).getNGramBloomColumns(), std::vector<ColumnID>{2});
+
+    auto & index = table.index_infos.front();
+    index.state = TiDB::StateWriteOnly;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    index.state = TiDB::StatePublic;
+    index.is_invisible = true;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    index.is_invisible = false;
+    auto & ref = index.idx_cols.front();
+    ref.offset = 1;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    ref.offset = 0;
+    ref.name = "other";
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    ref.name = "label";
+    ref.length = 2;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    ref.length = -1;
+    table.columns.front().setGeneratedColumnFlag();
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+}
+
 TEST(TiDBTableInfoTest, ParseVectorIndexJSON)
 try
 {

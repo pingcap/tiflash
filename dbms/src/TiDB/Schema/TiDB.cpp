@@ -1294,7 +1294,7 @@ std::vector<ColumnID> TableInfo::getNGramBloomColumns() const
         if (!idx.isNGramBloom() || idx.state != StatePublic || idx.is_invisible || idx.idx_cols.size() != 1)
             continue;
         const auto & ref = idx.idx_cols.front();
-        if (ref.length > 0 || ref.offset < 0 || static_cast<size_t>(ref.offset) >= columns.size())
+        if (ref.length != -1 || ref.offset < 0 || static_cast<size_t>(ref.offset) >= columns.size())
             continue;
         const auto & column = columns[ref.offset];
         if (column.name == ref.name && column.id > 0 && !column.hasGeneratedColumnFlag()
