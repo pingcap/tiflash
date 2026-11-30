@@ -118,7 +118,8 @@ public:
         size_t rowkey_column_size_,
         const DB::Settings & settings,
         const ScanContextPtr & scan_context_,
-        const String & tracing_id_)
+        const String & tracing_id_,
+        ColIds ngram_bloom_columns_ = {})
     {
         return std::shared_ptr<DMContext>(new DMContext(
             session_context_,
@@ -132,7 +133,8 @@ public:
             rowkey_column_size_,
             settings,
             scan_context_,
-            tracing_id_));
+            tracing_id_,
+            std::move(ngram_bloom_columns_)));
     }
 
     static std::unique_ptr<DMContext> createUnique(
@@ -181,7 +183,8 @@ private:
         size_t rowkey_column_size_,
         const DB::Settings & settings,
         const ScanContextPtr & scan_context_ = nullptr,
-        const String & tracing_id_ = "");
+        const String & tracing_id_ = "",
+        ColIds ngram_bloom_columns_ = {});
 };
 
 } // namespace DM

@@ -14,7 +14,6 @@
 
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/DMContext.h>
-#include <Storages/DeltaMerge/Index/NGramBloomFilterConfig.h>
 #include <Storages/DeltaMerge/ScanContext.h>
 
 namespace DB::DM
@@ -42,18 +41,15 @@ DMContext::DMContext(
     size_t rowkey_column_size_,
     const DB::Settings & settings,
     const ScanContextPtr & scan_context_,
-    const String & tracing_id_)
+    const String & tracing_id_,
+    ColIds ngram_bloom_columns_)
     : global_context(session_context_.getGlobalContext()) // always save the global context
     , path_pool(path_pool_)
     , storage_pool(storage_pool_)
     , min_version(min_version_)
     , keyspace_id(keyspace_id_)
     , physical_table_id(physical_table_id_)
-    , ngram_bloom_columns(getNGramBloomColumns(
-          session_context_,
-          settings.dt_ngram_bloom_filter_columns.getRef(),
-          keyspace_id_,
-          physical_table_id_))
+    , ngram_bloom_columns(std::move(ngram_bloom_columns_))
     , pk_col_id(pk_col_id_)
     , is_common_handle(is_common_handle_)
     , rowkey_column_size(rowkey_column_size_)

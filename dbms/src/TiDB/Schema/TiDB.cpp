@@ -120,6 +120,7 @@ enum class IndexType
     RTREE = 3,
     HYPO = 4,
     HNSW = 5,
+    NGRAM_BLOOM = 7,
 };
 
 inline tipb::VectorIndexKind toVectorIndexKind(IndexType index_type)
@@ -874,6 +875,11 @@ IndexInfo::IndexInfo(Poco::JSON::Object::Ptr json)
     deserialize(json);
 }
 
+bool IndexInfo::isNGramBloom() const
+{
+    return static_cast<IndexType>(index_type) == IndexType::NGRAM_BLOOM;
+}
+
 Poco::JSON::Object::Ptr IndexInfo::getJSONObject() const
 try
 {
@@ -1073,14 +1079,14 @@ try
         {
             auto index_info_json = index_arr->getObject(i);
             IndexInfo index_info(index_info_json);
-            // We only keep the "primary index" or "vector index" in tiflash now
+            // Retain the primary key and indexes maintained by TiFlash.
             if (index_info.is_primary)
             {
                 has_primary_index = true;
                 // always put the primary_index at the front of all index_info
                 index_infos.insert(index_infos.begin(), std::move(index_info));
             }
-            else if (index_info.vector_index != nullptr)
+            else if (index_info.vector_index || index_info.isNGramBloom())
             {
                 index_infos.emplace_back(std::move(index_info));
             }
@@ -1278,6 +1284,24 @@ const ColumnInfo & TableInfo::getColumnInfo(const ColumnID id) const
     throw DB::Exception(
         std::string(__PRETTY_FUNCTION__) + ": Invalidate column id " + std::to_string(id) + " for table " + name,
         DB::ErrorCodes::LOGICAL_ERROR);
+}
+
+std::vector<ColumnID> TableInfo::getNGramBloomColumns() const
+{
+    std::vector<ColumnID> ids;
+    for (const auto & idx : index_infos)
+    {
+        if (!idx.isNGramBloom() || idx.state != StatePublic || idx.is_invisible || idx.idx_cols.size() != 1)
+            continue;
+        const auto & ref = idx.idx_cols.front();
+        if (ref.length > 0 || ref.offset < 0 || static_cast<size_t>(ref.offset) >= columns.size())
+            continue;
+        const auto & column = columns[ref.offset];
+        if (column.name == ref.name && column.id > 0 && !column.hasGeneratedColumnFlag()
+            && std::find(ids.begin(), ids.end(), column.id) == ids.end())
+            ids.emplace_back(column.id);
+    }
+    return ids;
 }
 
 std::optional<std::reference_wrapper<const ColumnInfo>> TableInfo::getPKHandleColumn() const

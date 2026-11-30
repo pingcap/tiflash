@@ -4191,7 +4191,6 @@ try
     schema->push_back(label);
     store = reload(schema);
     auto & settings = db_context->getSettingsRef();
-    settings.dt_ngram_bloom_filter_columns = String("100:2");
     settings.dt_segment_stable_pack_rows = 16;
     settings.dt_enable_read_thread = false;
 
@@ -4202,37 +4201,30 @@ try
         block.insert(createColumn<String>(labels, label.name, label.id));
         store->write(*db_context, settings, block);
     };
-    Strings labels(128, "ordinary");
-    labels[0] = "first-needle";
-    labels[1] = "NEEDLE"; // The normalized grams match, the exact binary LIKE does not.
-    labels[17] = "other-needle";
-    write(0, labels, 10);
-    store->mergeDeltaAll(*db_context);
-
-    // The newer Delta versions shadow matches in Stable. Delta can also introduce matches
-    // for a key in a pruned Stable pack, and for a key absent from the Stable file.
-    write(0, {"ordinary"}, 20);
-    write(17, {""}, 20, true);
-    write(50, {"updated-needle"}, 20);
-    write(130, {"delta-needle"}, 20);
-
     const String table_json = R"json({
         "cols":[{"comment":"","default":null,"default_bit":null,"id":2,"name":{"L":"label","O":"label"},
-        "offset":0,"origin_default":null,"state":0,"type":{"Charset":"utf8mb4","Collate":"utf8mb4_bin",
+        "offset":0,"origin_default":null,"state":5,"type":{"Charset":"utf8mb4","Collate":"utf8mb4_bin",
         "Decimal":0,"Elems":null,"Flag":1,"Flen":128,"Tp":15}}],
         "pk_is_handle":false,"index_info":[],"is_common_handle":false,"name":{"L":"t_100","O":"t_100"},
         "partition":null,"comment":"","id":100,"schema_version":-1,"state":0,
         "tiflash_replica":{"Count":1},"update_timestamp":0})json";
-    auto scan = [&](UInt64 tso, bool enabled) {
-        settings.dt_ngram_bloom_filter_columns = enabled ? String("100:2") : String{};
+    TiDB::TableInfo table_info(table_json, NullspaceID);
+    TiDB::IndexInfo index;
+    index.id = 9;
+    index.idx_name = "idx_label";
+    index.index_type = 7;
+    index.idx_cols.emplace_back();
+    index.idx_cols[0].name = label.name;
+    index.idx_cols[0].offset = 0;
+    index.idx_cols[0].length = -1;
+    auto scan = [&](UInt64 tso, bool pruned) {
         auto filter = generatePushDownFilter(
             *db_context,
-            table_json,
+            table_info.serialize(),
             "select label from default.t_100 where label like '%needle%'",
             std::nullopt,
             -TiDB::ITiDBCollator::UTF8MB4_BIN);
-        if (enabled)
-            EXPECT_EQ(filter->rs_operator->getNGramColumnIDs(), ColIds{label.id});
+        EXPECT_EQ(filter->rs_operator->getNGramColumnIDs(), table_info.getNGramBloomColumns());
         auto stats = std::make_shared<ScanContext>();
         auto in = store->read(
             *db_context,
@@ -4260,17 +4252,54 @@ try
         }
         in->readSuffix();
         std::sort(keys.begin(), keys.end());
-        if (enabled)
+        if (pruned)
             EXPECT_GT(stats->rs_pack_filter_none.load(), 0);
         else
             EXPECT_EQ(stats->rs_pack_filter_none.load(), 0);
         return keys;
     };
-    for (bool enabled : {false, true})
-    {
-        EXPECT_EQ(scan(10, enabled), (std::vector<Int64>{0, 17}));
-        EXPECT_EQ(scan(20, enabled), (std::vector<Int64>{50, 130}));
-    }
+    Strings labels(128, "ordinary");
+    labels[0] = "first-needle";
+    labels[1] = "NEEDLE"; // The normalized grams match, the exact binary LIKE does not.
+    labels[17] = "other-needle";
+    write(0, labels, 10);
+    store->mergeDeltaAll(*db_context);
+
+    table_info.index_infos = {index};
+    store->applySchemaChanges(table_info);
+    // ADD registers the column. The existing Stable predates the index.
+    EXPECT_EQ(scan(10, false), (std::vector<Int64>{0, 17}));
+    // Manual compaction can populate the index even with no new writes.
+    ASSERT_TRUE(store->mergeDeltaAll(*db_context));
+    EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
+
+    // The newer Delta versions shadow matches in Stable. Delta can also introduce matches
+    // for a key in a pruned Stable pack, and for a key absent from the Stable file.
+    write(0, {"ordinary"}, 20);
+    write(17, {""}, 20, true);
+    write(50, {"updated-needle"}, 20);
+    write(130, {"delta-needle"}, 20);
+
+    const auto check_snapshots = [&](bool pruned) {
+        EXPECT_EQ(scan(10, pruned), (std::vector<Int64>{0, 17}));
+        EXPECT_EQ(scan(20, pruned), (std::vector<Int64>{50, 130}));
+    };
+    check_snapshots(true);
+
+    table_info.index_infos.clear();
+    store->applySchemaChanges(table_info);
+    check_snapshots(false);
+
+    ++index.id;
+    index.idx_name = "new_label_index";
+    table_info.index_infos = {index};
+    table_info.index_infos[0].is_invisible = true;
+    store->applySchemaChanges(table_info);
+    check_snapshots(false);
+    table_info.index_infos[0].is_invisible = false;
+    store->applySchemaChanges(table_info);
+    // The immutable summary describes the same physical column and algorithm.
+    check_snapshots(true);
 }
 CATCH
 

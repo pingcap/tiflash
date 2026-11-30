@@ -130,7 +130,7 @@ DM::PushDownFilterPtr generatePushDownFilter(
         table_info.columns,
         std::move(create_attr_by_column_id),
         log,
-        !ctx.getSettingsRef().dt_ngram_bloom_filter_columns.getRef().empty());
+        !table_info.getNGramBloomColumns().empty());
     auto push_down_filter
         = DM::PushDownFilter::build(rs_operator, table_info.columns, pushed_down_filters, columns_to_read, ctx, log);
     return push_down_filter;

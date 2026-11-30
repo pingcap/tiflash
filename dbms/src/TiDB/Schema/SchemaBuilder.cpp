@@ -49,6 +49,7 @@
 #include <boost/algorithm/string/join.hpp>
 #include <magic_enum.hpp>
 #include <mutex>
+#include <ranges>
 #include <string_view>
 #include <tuple>
 #include <unordered_set>
@@ -356,6 +357,16 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         applyExchangeTablePartition(diff);
         break;
     }
+    case SchemaActionType::AddNGramBloomIndex:
+    case SchemaActionType::DropIndex:
+    case SchemaActionType::DropIndexes:
+    case SchemaActionType::RenameIndex:
+    case SchemaActionType::AlterIndexVisibility:
+    case SchemaActionType::ActionMultiSchemaChange:
+    {
+        refreshNGramBloomIndexes(diff.schema_id, getter.getTableInfo(diff.schema_id, diff.table_id, false));
+        break;
+    }
     case SchemaActionType::SetTiFlashReplica:
     case SchemaActionType::UpdateTiFlashReplicaStatus:
     {
@@ -371,12 +382,63 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         else
         {
             // >= SchemaActionType::MaxRecognizedType
-            // log down the Int8 value directly
+            // Log the numeric action for newer TiDB versions.
             LOG_ERROR(log, "Unsupported change type: {}, diff_version={}", fmt::underlying(diff.type), diff.version);
         }
 
         break;
     }
+    }
+}
+
+template <typename Getter, typename NameMapper>
+void SchemaBuilder<Getter, NameMapper>::refreshNGramBloomIndexes(
+    DatabaseID database_id,
+    const TableInfoPtr & table_info)
+{
+    if (!table_info)
+        return;
+    // DDL may change only indexes. A table with no subsequent writes still
+    // needs to publish the new definition to its readers and background merges.
+    auto refresh = [&](TableID physical_id) {
+        auto storage = context.getTMTContext().getStorages().get(keyspace_id, physical_id);
+        if (!storage || storage->isTombstone())
+            return;
+        auto lock = storage->lockForAlter(getThreadNameAndID());
+        const auto & previous = storage->getTableInfo();
+        // getTableInfo() may already reflect a failed ALTER that still needs
+        // to persist the last DROP or update the store. Always retry that case.
+        if (!storage->hasPendingSchemaChange())
+        {
+            const auto ngram = std::views::filter(&IndexInfo::isNGramBloom);
+            const auto definition = [](const IndexInfo & idx) {
+                return std::tie(idx.id, idx.idx_name, idx.state, idx.is_invisible, idx.idx_cols);
+            };
+            if (std::ranges::equal(
+                    previous.index_infos | ngram,
+                    table_info->index_infos | ngram,
+                    {},
+                    definition,
+                    definition)
+                && previous.getNGramBloomColumns() == table_info->getNGramBloomColumns())
+                return;
+        }
+        auto physical_info = physical_id == table_info->id
+            ? table_info
+            : table_info->producePartitionTableInfo(physical_id, name_mapper);
+        storage->alterSchemaChange(
+            lock,
+            *physical_info,
+            name_mapper.mapDatabaseName(database_id, keyspace_id),
+            name_mapper.mapTableName(*physical_info),
+            context,
+            getter.read_tso);
+    };
+    refresh(table_info->id);
+    if (table_info->isLogicalPartitionTable())
+    {
+        for (const auto & def : table_info->partition.definitions)
+            refresh(def.id);
     }
 }
 
@@ -1419,6 +1481,7 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                 // sent to TiFlash, TiFlash can create the instance by `applyTable` with force==true in the
                 // related process.
                 applyCreateStorageInstance(db_info->id, table_info, false, "SyncAllSchema");
+                refreshNGramBloomIndexes(db_info->id, table_info);
                 if (table_info->isLogicalPartitionTable())
                 {
                     for (const auto & part_def : table_info->partition.definitions)

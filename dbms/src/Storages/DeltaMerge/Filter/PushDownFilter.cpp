@@ -160,7 +160,8 @@ PushDownFilterPtr PushDownFilter::build(
     const ColumnDefines & columns_to_read,
     const ColumnDefines & table_column_defines,
     const Context & context,
-    const LoggerPtr & tracing_logger)
+    const LoggerPtr & tracing_logger,
+    bool enable_ngram)
 {
     const auto & dag_query = query_info.dag_query;
     if (unlikely(dag_query == nullptr))
@@ -174,7 +175,7 @@ PushDownFilterPtr PushDownFilter::build(
         table_column_defines,
         context.getSettingsRef().dt_enable_rough_set_filter,
         tracing_logger,
-        !context.getSettingsRef().dt_ngram_bloom_filter_columns.getRef().empty());
+        enable_ngram);
     // build push down filter
     const auto & pushed_down_filters = dag_query->pushed_down_filters;
     if (unlikely(context.getSettingsRef().force_push_down_all_filters_to_scan) && !dag_query->filters.empty())

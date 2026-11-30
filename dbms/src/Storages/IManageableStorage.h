@@ -102,6 +102,9 @@ public:
 
     virtual const TiDB::TableInfo & getTableInfo() const = 0;
 
+    // Read under the alter lock. A failed update can leave in-memory TableInfo ahead of disk.
+    virtual bool hasPendingSchemaChange() const { return false; }
+
     bool isTombstone() const { return tombstone; }
     Timestamp getTombstone() const { return tombstone; }
     void setTombstone(Timestamp tombstone_) { IManageableStorage::tombstone = tombstone_; }

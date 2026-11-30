@@ -32,6 +32,7 @@ namespace
 // Format 1 fixes TiDB Unicode lowercase mapping, scalar tokenization and hash algorithm.
 // The physical file ID identifies the immutable pack layout across logical splits
 // and vector-index metadata updates. The PageStorage reference ID can change.
+// The same column in this file has identical bits after a logical index is dropped and recreated.
 using Header = std::array<UInt64, 9>;
 Header headerFor(const DMFile & file, ColId col_id)
 {

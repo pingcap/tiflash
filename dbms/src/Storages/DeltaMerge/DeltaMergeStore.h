@@ -312,7 +312,8 @@ private:
         size_t rowkey_column_size_,
         LocalIndexInfosPtr local_index_infos_,
         const Settings & settings_ = EMPTY_SETTINGS,
-        ThreadPool * thread_pool = nullptr);
+        ThreadPool * thread_pool = nullptr,
+        ColIds ngram_bloom_columns_ = {});
 
 public:
     static DeltaMergeStorePtr create(
@@ -330,7 +331,8 @@ public:
         size_t rowkey_column_size_,
         LocalIndexInfosPtr local_index_infos_,
         const Settings & settings_ = EMPTY_SETTINGS,
-        ThreadPool * thread_pool = nullptr);
+        ThreadPool * thread_pool = nullptr,
+        ColIds ngram_bloom_columns_ = {});
 
     ~DeltaMergeStore();
 
@@ -598,6 +600,8 @@ public:
         bool is_fast_scan,
         bool keep_order,
         const PushDownFilterPtr & filter);
+
+    ColIds getNGramBloomColumns() const;
 
     // Get a snap of local_index_infos for checking.
     // Note that this is just a shallow copy of `local_index_infos`, do not
@@ -1008,6 +1012,7 @@ public:
     // Compares to the lightweight RoughSet Indexes, these indexes require lot
     // of resources to build, so they will be built in separated background pool.
     LocalIndexInfosPtr local_index_infos;
+    ColIds ngram_bloom_columns;
     mutable std::shared_mutex mtx_local_index_infos;
 
     struct DMFileIDToSegmentIDs

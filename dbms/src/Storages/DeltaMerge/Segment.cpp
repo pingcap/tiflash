@@ -3768,12 +3768,12 @@ BlockInputStreamPtr Segment::getBitmapFilterInputStream(
     // Both LM streams must also agree on block boundaries if loading a summary fails.
     DMFilePackFilterResults pack_filters;
     const auto & ctx = dm_context.global_context;
-    const auto & configured = dm_context.ngram_bloom_columns;
-    if (!configured.empty() && filter && filter->rs_operator)
+    const auto & indexed_columns = dm_context.ngram_bloom_columns;
+    if (!indexed_columns.empty() && filter && filter->rs_operator)
     {
         auto requested = filter->rs_operator->getNGramColumnIDs();
         std::erase_if(requested, [&](ColId id) {
-            return std::find(configured.begin(), configured.end(), id) == configured.end();
+            return std::find(indexed_columns.begin(), indexed_columns.end(), id) == indexed_columns.end();
         });
         if (!requested.empty())
             pack_filters = loadDMFilePackFilters(
