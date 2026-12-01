@@ -970,7 +970,7 @@ DMFilePackFilterResults Segment::loadDMFilePackFilters(
     const ScanContextPtr & scan_context,
     const String & tracing_id,
     const ReadTag & read_tag,
-    const ColIds & ngram_columns)
+    const NGramPredicates & ngram_predicates)
 {
     DMFilePackFilterResults pack_filters;
     pack_filters.reserve(dmfiles.size());
@@ -988,7 +988,7 @@ DMFilePackFilterResults Segment::loadDMFilePackFilters(
             scan_context,
             tracing_id,
             read_tag,
-            ngram_columns);
+            ngram_predicates);
         pack_filters.emplace_back(std::move(pack_filter));
     }
     return pack_filters;
@@ -3771,9 +3771,10 @@ BlockInputStreamPtr Segment::getBitmapFilterInputStream(
     const auto & indexed_columns = dm_context.ngram_bloom_columns;
     if (!indexed_columns.empty() && filter && filter->rs_operator)
     {
-        auto requested = filter->rs_operator->getNGramColumnIDs();
-        std::erase_if(requested, [&](ColId id) {
-            return std::find(indexed_columns.begin(), indexed_columns.end(), id) == indexed_columns.end();
+        NGramPredicates requested;
+        filter->rs_operator->collectNGramPredicates(requested);
+        std::erase_if(requested, [&](const auto & group) {
+            return std::find(indexed_columns.begin(), indexed_columns.end(), group.col_id) == indexed_columns.end();
         });
         if (!requested.empty())
             pack_filters = loadDMFilePackFilters(

@@ -18,16 +18,22 @@
 #include <Storages/DeltaMerge/DMContext.h>
 #include <Storages/DeltaMerge/File/DMFilePackFilter.h>
 #include <Storages/DeltaMerge/File/DMFilePackFilterResult.h>
+#include <Storages/DeltaMerge/Filter/Like.h>
 #include <Storages/DeltaMerge/RowKeyRange.h>
 #include <Storages/DeltaMerge/ScanContext.h>
 
 #include <algorithm>
 #include <magic_enum.hpp>
 
+namespace ProfileEvents
+{
+extern const Event DMFileNGramBloomRangeSkips;
+}
+
 namespace DB::DM
 {
 
-DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const ColIds & ngram_columns)
+DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPredicates & ngram_predicates)
 {
     Stopwatch watch;
     SCOPE_EXIT({ scan_context->total_rs_pack_filter_check_time_ns += watch.elapsed(); });
@@ -110,25 +116,58 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const ColIds 
             tryLoadIndex(result.param, id);
         }
 
-        if (after_read_packs > 0 && (read_tag == ReadTag::Query || read_tag == ReadTag::LMFilter))
-        {
-            for (const auto id : ngram_columns)
-            {
-                if (auto packs = dmfile->loadNGramBloomFilter(id, file_provider, read_limiter))
-                    result.param.ngram_indexes.emplace(
-                        id,
-                        RSCheckParam::NGramIndex{dmfile->getColumnStat(id).type, std::move(packs)});
-            }
-        }
         const auto check_results = filter->roughCheck(0, pack_count, result.param);
-        // The readers retain pack decisions, not the per-pack Bloom bitmaps.
-        result.param.ngram_indexes.clear();
         std::transform(
             result.pack_res.cbegin(),
             result.pack_res.cend(),
             check_results.cbegin(),
             result.pack_res.begin(),
             [](RSResult a, RSResult b) { return a && b; });
+
+        if (!ngram_predicates.empty() && (read_tag == ReadTag::Query || read_tag == ReadTag::LMFilter))
+        {
+            auto candidates = result.countUsePack();
+            for (const auto & [col_id, predicates] : ngram_predicates)
+            {
+                if (candidates == 0)
+                    break;
+                scan_context->ngram_candidate_packs += candidates;
+                UInt64 read_bytes = 0;
+                const bool single_plain = candidates == 1 && pack_count > 1
+                    && std::none_of(predicates.begin(), predicates.end(), [](const Like * p) {
+                                              return p->hasLowerInput();
+                                          });
+                bool skipped_for_cost = false;
+                auto packs = dmfile->loadNGramBloomFilter(
+                    col_id,
+                    file_provider,
+                    read_limiter,
+                    &result.pack_res,
+                    &read_bytes,
+                    single_plain ? &skipped_for_cost : nullptr);
+                if (skipped_for_cost)
+                {
+                    ++scan_context->ngram_range_skips;
+                    ProfileEvents::increment(ProfileEvents::DMFileNGramBloomRangeSkips);
+                }
+                scan_context->ngram_read_bytes += read_bytes;
+                if (packs)
+                {
+                    scan_context->ngram_covered_packs
+                        += std::count_if(packs->begin(), packs->end(), [](const auto & entry) { return bool(entry); });
+                    const auto & type = dmfile->getColumnStat(col_id).type;
+                    for (const auto * predicate : predicates)
+                    {
+                        const auto count = predicate->refineCandidates(0, result.pack_res, type, *packs);
+                        scan_context->ngram_probes += count.probes;
+                        scan_context->ngram_skipped_packs += count.misses;
+                        candidates -= count.misses;
+                        if (candidates == 0)
+                            break;
+                    }
+                }
+            }
+        }
     }
     else
     {

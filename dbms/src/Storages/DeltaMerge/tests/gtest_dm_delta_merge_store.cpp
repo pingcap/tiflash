@@ -75,7 +75,8 @@ DM::PushDownFilterPtr generatePushDownFilter(
     const String & table_info_json,
     const String & query,
     const std::optional<TimezoneInfo> & opt_tz = std::nullopt,
-    Int32 collator_id = 0);
+    Int32 collator_id = 0,
+    UInt64 flags = 0);
 } // namespace DB::tests
 
 namespace DB::DM::tests
@@ -4062,6 +4063,12 @@ try
 }
 CATCH
 
+static void ensurePushDownFunctionsRegistered(const Context & context)
+{
+    if (!FunctionFactory::instance().tryGet("like3Args", context))
+        DB::registerFunctions();
+}
+
 TEST_F(DeltaMergeStoreTest, RSResult)
 try
 {
@@ -4150,7 +4157,7 @@ try
         return filter;
     };
 
-    DB::registerFunctions();
+    ensurePushDownFunctionsRegistered(*db_context);
 
     constexpr Int64 num_rows = 128;
     auto filter_all = create_filter(0);
@@ -4184,8 +4191,7 @@ CATCH
 TEST_F(DeltaMergeStoreTest, NGramBloomLikeAfterMVCC)
 try
 {
-    if (!FunctionFactory::instance().tryGet("like3Args", *db_context))
-        DB::registerFunctions();
+    ensurePushDownFunctionsRegistered(*db_context);
     const ColumnDefine label(2, "label", std::make_shared<DataTypeString>());
     auto schema = DMTestEnv::getDefaultColumns();
     schema->push_back(label);
@@ -4224,7 +4230,12 @@ try
             "select label from default.t_100 where label like '%needle%'",
             std::nullopt,
             -TiDB::ITiDBCollator::UTF8MB4_BIN);
-        EXPECT_EQ(filter->rs_operator->getNGramColumnIDs(), table_info.getNGramBloomColumns());
+        NGramPredicates groups;
+        filter->rs_operator->collectNGramPredicates(groups);
+        const auto indexed_columns = table_info.getNGramBloomColumns();
+        EXPECT_EQ(groups.size(), indexed_columns.size());
+        if (!groups.empty() && !indexed_columns.empty())
+            EXPECT_EQ(groups.front().col_id, indexed_columns.front());
         auto stats = std::make_shared<ScanContext>();
         auto in = store->read(
             *db_context,
@@ -4394,7 +4405,7 @@ try
         return filter;
     };
 
-    DB::registerFunctions();
+    ensurePushDownFunctionsRegistered(*db_context);
 
     constexpr Int64 num_rows = 128;
     auto filter_all = create_filter(0);

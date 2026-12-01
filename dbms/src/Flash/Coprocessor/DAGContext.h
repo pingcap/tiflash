@@ -88,6 +88,8 @@ constexpr UInt64 OVERFLOW_AS_WARNING = 1u << 6u;
 constexpr UInt64 IGNORE_ZERO_IN_DATE = 1u << 7u;
 constexpr UInt64 DIVIDED_BY_ZERO_AS_WARNING = 1u << 8u;
 constexpr UInt64 IN_LOAD_DATA_STMT = 1u << 10u;
+// Matches TiDB model.FlagDisableTiFlashNGramBloom. Older senders leave this bit clear.
+constexpr UInt64 DISABLE_TIFLASH_NGRAM_BLOOM = 1u << 12u;
 } // namespace TiDBSQLFlags
 
 namespace TiDBSQLMode

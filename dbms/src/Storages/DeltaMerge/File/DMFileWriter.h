@@ -180,7 +180,14 @@ private:
     Options options;
 
     ColumnStreams column_streams;
-    std::unordered_map<ColId, std::vector<NGramBloomFilter>> ngram_indexes;
+    struct NGramColumnIndex
+    {
+        size_t retained_bytes = 0;
+        size_t framed_payload_bytes = 0;
+        // An empty payload marks an uncovered pack. A covered empty Bloom uses one zero byte.
+        std::vector<NGramBloomPayload> packs;
+    };
+    std::unordered_map<ColId, NGramColumnIndex> ngram_indexes;
 
     FileProviderPtr file_provider;
     WriteLimiterPtr write_limiter;

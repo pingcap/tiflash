@@ -30,8 +30,9 @@ namespace DB::DM
 class Like : public ColCmpVal
 {
 public:
-    Like(const Attr & attr_, const Field & value_, char escape)
+    Like(const Attr & attr_, const Field & value_, char escape, bool has_lower_input_)
         : ColCmpVal(attr_, value_)
+        , has_lower_input(has_lower_input_)
         , grams(NGramBloomFilter::compilePattern(value_.safeGet<String>(), escape))
     {}
 
@@ -39,39 +40,63 @@ public:
 
     // LIKE does not use a min/max index.
     ColIds getColumnIDs() override { return {}; }
-    ColIds getNGramColumnIDs() const override { return grams.empty() ? ColIds{} : ColIds{attr.col_id}; }
-
-    RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) override
+    void collectNGramPredicates(NGramPredicates & result) const override
     {
-        const bool nullable = !attr.type || attr.type->isNullable();
-        RSResults results(pack_count, nullable ? RSResult::SomeNull : RSResult::Some);
-        const auto it = param.ngram_indexes.find(attr.col_id);
-        if (grams.empty() || it == param.ngram_indexes.end() || !attr.type || !it->second.type->equals(*attr.type))
-            return results;
+        if (grams.empty())
+            return;
+        const auto it = std::find_if(result.begin(), result.end(), [&](const auto & group) {
+            return group.col_id == attr.col_id;
+        });
+        if (it == result.end())
+            result.push_back({attr.col_id, {this}});
+        else
+            it->predicates.push_back(this);
+    }
 
-        const auto & packs = *it->second.packs;
-        if (start_pack > packs.size() || pack_count > packs.size() - start_pack)
-            return results;
+    RSResults roughCheck(size_t, size_t pack_count, const RSCheckParam &) override
+    {
+        return RSResults(pack_count, !attr.type || attr.type->isNullable() ? RSResult::SomeNull : RSResult::Some);
+    }
+
+    // A positive LIKE can only disprove a remaining candidate. Keep NULL
+    // information already accumulated by the ordinary rough-set predicates.
+    struct ProbeResult
+    {
         size_t probes = 0;
         size_t misses = 0;
-        for (size_t i = 0; i < pack_count; ++i)
+    };
+
+    bool hasLowerInput() const { return has_lower_input; }
+
+    ProbeResult refineCandidates(
+        size_t start_pack,
+        RSResults & results,
+        const DataTypePtr & type,
+        const NGramBloomPacks & packs) const
+    {
+        if (grams.empty() || !attr.type || !type->equals(*attr.type) || start_pack > packs.size()
+            || results.size() > packs.size() - start_pack)
+            return {};
+        ProbeResult count;
+        for (size_t i = 0; i < results.size(); ++i)
         {
             const auto & bloom = packs[start_pack + i];
-            if (!bloom.covered)
+            if (!results[i].isUse() || !bloom)
                 continue;
-            ++probes;
-            if (!bloom.mayMatch(grams))
+            ++count.probes;
+            if (!bloom->mayMatch(grams))
             {
-                ++misses;
-                results[i] = nullable ? RSResult::NoneNull : RSResult::None;
+                ++count.misses;
+                results[i] = results[i] && RSResult::None;
             }
         }
-        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackProbes, probes);
-        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackMisses, misses);
-        return results;
+        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackProbes, count.probes);
+        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackMisses, count.misses);
+        return count;
     }
 
 private:
+    const bool has_lower_input;
     const std::vector<UInt64> grams;
 };
 

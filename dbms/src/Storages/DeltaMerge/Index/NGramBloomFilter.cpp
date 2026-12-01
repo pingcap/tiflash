@@ -12,17 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/Exception.h>
 #include <Common/UTF8Helpers.h>
 #include <Functions/CharUtil.h>
 #include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
 #include <city.h>
 
 #include <algorithm>
+#include <bit>
 
 namespace DB::DM
 {
 namespace
 {
+constexpr UInt32 default_bit_count = NGramBloomFilter::Bytes * 8;
+
 // Each Unicode scalar occupies at most 21 bits, so a complete trigram fits
 // in one integer. Keep the last three scalars across successive calls.
 class Trigrams
@@ -63,20 +67,30 @@ UInt32 takeCodepoint(std::string_view & input)
 // Double hashing over a power-of-two bitmap. An odd stride visits distinct
 // bits on the first HashCount probes, including when the high hash bits are zero.
 template <typename Visit>
-bool visitBits(UInt64 hash, Visit visit)
+bool visitBits(UInt64 hash, NGramBloomParameters params, Visit visit)
 {
-    constexpr size_t bit_count = NGramBloomFilter::Bytes * 8;
-    static_assert((bit_count & (bit_count - 1)) == 0);
+    const auto bit_mask = params.logical_bytes * 8 - 1;
     UInt32 pos = static_cast<UInt32>(hash);
     const UInt32 stride = static_cast<UInt32>(hash >> 32) | 1;
-    for (size_t i = 0; i < NGramBloomFilter::HashCount; ++i, pos += stride)
+    for (UInt32 i = 0; i < params.hash_count; ++i, pos += stride)
     {
-        const auto bit = pos & (bit_count - 1);
-        if (!visit(bit / 8, UInt8(1u << (bit % 8))))
+        if (!visit(pos & bit_mask))
             return false;
     }
     return true;
 }
+
+UInt8 bitMask(UInt32 bit)
+{
+    return UInt8(1u << (bit % 8));
+}
+
+template <typename TestBit>
+bool containsGrams(const std::vector<UInt64> & grams, NGramBloomParameters params, TestBit test_bit)
+{
+    return std::all_of(grams.begin(), grams.end(), [&](UInt64 hash) { return visitBits(hash, params, test_bit); });
+}
+
 } // namespace
 
 void NGramBloomFilter::add(std::string_view value)
@@ -90,7 +104,7 @@ void NGramBloomFilter::add(std::string_view value)
     }
 
     Trigrams trigrams;
-    while (!value.empty())
+    while (covered && !value.empty())
     {
         auto codepoint = takeCodepoint(value);
         if (codepoint == UTF8::UTF8_Error)
@@ -100,8 +114,18 @@ void NGramBloomFilter::add(std::string_view value)
             return;
         }
         trigrams.push(codepoint, [&](UInt64 hash) {
-            visitBits(hash, [&](size_t byte, UInt8 mask) {
-                bits[byte] |= mask;
+            visitBits(hash, {}, [&](UInt32 bit) {
+                const auto byte = bit / 8;
+                const auto mask = bitMask(bit);
+                if ((bits[byte] & mask) == 0)
+                {
+                    bits[byte] |= mask;
+                    if (++set_bits == default_bit_count - NearSaturationZeroBits)
+                    {
+                        covered = false;
+                        return false;
+                    }
+                }
                 return true;
             });
         });
@@ -149,8 +173,74 @@ bool NGramBloomFilter::mayMatch(const std::vector<UInt64> & grams) const
     if (!covered)
         return true;
 
-    return std::all_of(grams.begin(), grams.end(), [&](UInt64 hash) {
-        return visitBits(hash, [&](size_t byte, UInt8 mask) { return (bits[byte] & mask) != 0; });
-    });
+    return containsGrams(grams, {}, [&](UInt32 bit) { return (bits[bit / 8] & bitMask(bit)) != 0; });
+}
+
+bool NGramBloomParameters::supports(UInt64 hash_count, UInt64 logical_bytes)
+{
+    return hash_count >= 1 && hash_count <= NGramBloomFilter::HashCount && std::has_single_bit(logical_bytes)
+        && logical_bytes <= NGramBloomFilter::Bytes;
+}
+
+UInt8 NGramBloomParameters::pack() const
+{
+    RUNTIME_CHECK(supports(hash_count, logical_bytes));
+    return static_cast<UInt8>((std::countr_zero(logical_bytes) << 3) | hash_count);
+}
+
+std::optional<NGramBloomParameters> NGramBloomParameters::unpack(UInt8 packed)
+{
+    const UInt32 bytes = UInt32{1} << (packed >> 3);
+    const UInt32 probes = packed & 7;
+    if (!supports(probes, bytes))
+        return {};
+    return NGramBloomParameters{probes, bytes};
+}
+
+NGramBloomPayload NGramBloomPayload::encode(const NGramBloomFilter & filter)
+{
+    RUNTIME_CHECK(filter.covered);
+    if (filter.set_bits == 0)
+        return {{NGramBloomFilter::HashCount, 1}, {0}};
+
+    // With a power-of-two mask each pair of positions separated by half the
+    // original bit count maps to the same folded bit. Density cannot decrease
+    // when halving. Keep the last accepted bitmap until the next size is tested.
+    const UInt8 * data = filter.bits.data();
+    UInt32 size = filter.bits.size();
+    std::array<UInt8, NGramBloomFilter::Bytes - 1> workspace;
+    UInt8 * next = workspace.data();
+    if (filter.set_bits <= size * 4)
+    {
+        while (size > 1)
+        {
+            const UInt32 half = size / 2;
+            UInt32 occupied = 0;
+            for (UInt32 i = 0; i < half; ++i)
+            {
+                next[i] = data[i] | data[half + i];
+                occupied += std::popcount(next[i]);
+            }
+            if (occupied > half * 4)
+                break;
+            data = next;
+            next += half;
+            size = half;
+        }
+    }
+    // The DMFile writer retains these vectors until finalization. Allocate only the selected size.
+    return {{NGramBloomFilter::HashCount, size}, {data, data + size}};
+}
+
+bool NGramBloomPayload::isValid() const
+{
+    return NGramBloomParameters::supports(params.hash_count, params.logical_bytes)
+        && bytes.size() == params.logical_bytes
+        && std::any_of(bytes.begin(), bytes.end(), [](UInt8 byte) { return byte != 0xff; });
+}
+
+bool NGramBloomPayload::mayMatch(const std::vector<UInt64> & grams) const
+{
+    return containsGrams(grams, params, [&](UInt32 bit) { return (bytes[bit / 8] & bitMask(bit)) != 0; });
 }
 } // namespace DB::DM

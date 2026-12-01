@@ -25,9 +25,9 @@
 #include <Interpreters/Context.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
+#include <Storages/DeltaMerge/Filter/Like.h>
 #include <Storages/DeltaMerge/Filter/RSOperator.h>
 #include <Storages/DeltaMerge/FilterParser/FilterParser.h>
-#include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
 #include <Storages/DeltaMerge/Index/RSResult.h>
 #include <Storages/KVStore/TMTContext.h>
 #include <TestUtils/FunctionTestUtils.h>
@@ -152,7 +152,9 @@ try
         return DM::FilterParser::parseDAGQuery(
             dag,
             columns,
-            [&](ColumnID id) { return DM::Attr{"label", id, type}; },
+            [&](ColumnID id) {
+                return DM::Attr{"label", id, type};
+            },
             log,
             enabled);
     };
@@ -179,27 +181,46 @@ try
         return expr;
     };
 
-    auto packs = std::make_shared<std::vector<DM::NGramBloomFilter>>(3);
-    (*packs)[0].add("ID:key-42");
-    (*packs)[1].add("absent");
-    (*packs)[2].add("Key"); // Unicode LOWER can produce an ASCII 'k'.
-    DM::RSCheckParam param;
-    param.ngram_indexes.emplace(columns[0].id, DM::RSCheckParam::NGramIndex{type, packs});
-    const auto evaluate = [&](const tipb::Expr & expr) {
-        return parse(expr)->roughCheck(0, packs->size(), param);
+    DM::NGramBloomPacks packs;
+    // Unicode LOWER can produce an ASCII 'k' from the Kelvin sign.
+    for (const auto & value : Strings{"ID:key-42", "absent", "Key"})
+    {
+        DM::NGramBloomFilter filter;
+        filter.add(value);
+        packs.emplace_back(std::make_shared<DM::NGramBloomPayload>(DM::NGramBloomPayload::encode(filter)));
+    }
+    DataTypePtr summary_type = type;
+    const auto ngram_columns = [&](const tipb::Expr & expr, bool enabled = true) {
+        auto op = parse(expr, enabled);
+        DM::NGramPredicates groups;
+        op->collectNGramPredicates(groups);
+        DM::ColIds ids;
+        for (const auto & group : groups)
+            ids.push_back(group.col_id);
+        return ids;
+    };
+    const auto evaluate = [&](const tipb::Expr & expr, size_t start = 0, size_t count = 3) {
+        auto op = parse(expr);
+        auto results = op->roughCheck(start, count, {});
+        DM::NGramPredicates groups;
+        op->collectNGramPredicates(groups);
+        for (const auto & group : groups)
+            for (const auto * predicate : group.predicates)
+                predicate->refineCandidates(start, results, summary_type, packs);
+        return results;
     };
     const auto some = DM::RSResult::SomeNull;
     const auto none = DM::RSResult::NoneNull;
 
     const auto key = like(column, "%key%");
     const DM::ColIds expected_ids{columns[0].id};
-    EXPECT_EQ(parse(key)->getNGramColumnIDs(), expected_ids);
+    EXPECT_EQ(ngram_columns(key), expected_ids);
     EXPECT_EQ(evaluate(key), (DM::RSResults{some, none, some}));
     EXPECT_EQ(evaluate(like(column, "%absent%")), (DM::RSResults{none, some, none}));
-    EXPECT_EQ(parse(key)->roughCheck(1, 1, param), (DM::RSResults{none}));
-    EXPECT_EQ(parse(key)->roughCheck(1, 3, param), DM::RSResults(3, some));
+    EXPECT_EQ(evaluate(key, 1, 1), (DM::RSResults{none}));
+    EXPECT_EQ(evaluate(key, 1, 3), DM::RSResults(3, some));
     EXPECT_EQ(parse(key)->roughCheck(0, 3, {}), DM::RSResults(3, some));
-    EXPECT_TRUE(parse(key, false)->getNGramColumnIDs().empty());
+    EXPECT_TRUE(ngram_columns(key, false).empty());
 
     auto lower_like = like(lower, "%key%");
     EXPECT_EQ(evaluate(lower_like), (DM::RSResults{some, none, some}));
@@ -222,11 +243,11 @@ try
     lower.set_sig(tipb::ScalarFuncSig::Lower);
     EXPECT_EQ(evaluate(like(lower, "%key%")), (DM::RSResults{some, none, some}));
 
-    EXPECT_EQ(parse(function(tipb::ScalarFuncSig::LogicalAnd, {key, lower_like}))->getNGramColumnIDs(), expected_ids);
+    EXPECT_EQ(ngram_columns(function(tipb::ScalarFuncSig::LogicalAnd, {key, lower_like})), expected_ids);
     auto disjunction = function(tipb::ScalarFuncSig::LogicalOr, {key, lower_like});
     auto negation = function(tipb::ScalarFuncSig::UnaryNotInt, {key});
-    EXPECT_TRUE(parse(disjunction)->getNGramColumnIDs().empty());
-    EXPECT_TRUE(parse(negation)->getNGramColumnIDs().empty());
+    EXPECT_TRUE(ngram_columns(disjunction).empty());
+    EXPECT_TRUE(ngram_columns(negation).empty());
     EXPECT_EQ(evaluate(disjunction), DM::RSResults(3, DM::RSResult::Some));
     EXPECT_EQ(evaluate(negation), DM::RSResults(3, DM::RSResult::Some));
     // Even though another child uses the same column, neither the OR nor NOT may probe it.
@@ -239,21 +260,21 @@ try
 
     auto row_pattern = key;
     *row_pattern.mutable_children(1) = column;
-    EXPECT_TRUE(parse(row_pattern)->getNGramColumnIDs().empty());
-    EXPECT_TRUE(parse(like(column, "%ab_c%"))->getNGramColumnIDs().empty());
-    EXPECT_TRUE(parse(like(column, "literal", 128))->getNGramColumnIDs().empty());
+    EXPECT_TRUE(ngram_columns(row_pattern).empty());
+    EXPECT_TRUE(ngram_columns(like(column, "%ab_c%")).empty());
+    EXPECT_TRUE(ngram_columns(like(column, "literal", 128)).empty());
     for (auto collate : {static_cast<int>(Collator::UTF8MB4_BIN), -Collator::UTF8MB4_GENERAL_CI, 0})
     {
         auto unsupported = key;
         unsupported.mutable_field_type()->set_collate(collate);
-        EXPECT_TRUE(parse(unsupported)->getNGramColumnIDs().empty());
+        EXPECT_TRUE(ngram_columns(unsupported).empty());
     }
 
     columns[0].setGeneratedColumnFlag();
-    EXPECT_TRUE(parse(key)->getNGramColumnIDs().empty());
+    EXPECT_TRUE(ngram_columns(key).empty());
     columns[0].clearGeneratedColumnFlag();
 
-    param.ngram_indexes.at(columns[0].id).type = std::make_shared<DataTypeString>();
+    summary_type = std::make_shared<DataTypeString>();
     EXPECT_EQ(evaluate(key), DM::RSResults(3, some));
 }
 CATCH

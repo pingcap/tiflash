@@ -31,17 +31,10 @@ public:
 
     String name() override { return "and"; }
 
-    ColIds getNGramColumnIDs() const override
+    void collectNGramPredicates(NGramPredicates & result) const override
     {
-        ColIds ids;
         for (const auto & child : children)
-        {
-            auto child_ids = child->getNGramColumnIDs();
-            ids.insert(ids.end(), child_ids.begin(), child_ids.end());
-        }
-        std::sort(ids.begin(), ids.end());
-        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-        return ids;
+            child->collectNGramPredicates(result);
     }
 
     RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) override

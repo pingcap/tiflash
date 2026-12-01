@@ -59,6 +59,10 @@ DMFileWriter::DMFileWriter(
         merged_file.file_info = DMFileMetaV2::MergedFile({0, 0});
     }
 
+    // The merged-file footer must retain the frame configuration for a seekable summary.
+    const auto & config = dmfile->getConfiguration();
+    const bool can_write_ngram = dmfile->useMetaV2() && config && config->getChecksumAlgorithm() != ChecksumAlgo::None
+        && config->getChecksumFrameLength() != 0;
     for (auto & cd : write_columns)
     {
         // TODO: currently we only generate index for Integers, Date, DateTime types, and this should be configurable by user.
@@ -67,7 +71,7 @@ DMFileWriter::DMFileWriter(
         bool do_index = cd.id == EXTRA_HANDLE_COLUMN_ID || type->isInteger() || type->isDateOrDateTime();
 
         addStreams(cd.id, cd.type, do_index);
-        if (dmfile->useMetaV2() && type->getTypeId() == TypeIndex::String
+        if (can_write_ngram && type->getTypeId() == TypeIndex::String
             && std::find(options.ngram_bloom_columns.begin(), options.ngram_bloom_columns.end(), cd.id)
                 != options.ngram_bloom_columns.end())
             ngram_indexes.try_emplace(cd.id);

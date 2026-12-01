@@ -40,17 +40,20 @@ using Fields = std::vector<Field>;
 
 inline static const RSOperatorPtr EMPTY_RS_OPERATOR{};
 
-struct NGramBloomFilter;
+class Like;
+
+// The referenced predicates belong to the RSOperator tree. Each column is read
+// at most once, in first-appearance order among positive LIKE conjuncts.
+struct NGramColumnPredicates
+{
+    ColId col_id;
+    std::vector<const Like *> predicates;
+};
+using NGramPredicates = std::vector<NGramColumnPredicates>;
 
 struct RSCheckParam
 {
     ColumnIndexes indexes;
-    struct NGramIndex
-    {
-        DataTypePtr type;
-        std::shared_ptr<const std::vector<NGramBloomFilter>> packs;
-    };
-    std::unordered_map<ColId, NGramIndex> ngram_indexes;
 };
 
 class RSOperator
@@ -68,7 +71,7 @@ public:
     virtual RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) = 0;
 
     virtual ColIds getColumnIDs() = 0;
-    virtual ColIds getNGramColumnIDs() const { return {}; }
+    virtual void collectNGramPredicates(NGramPredicates &) const {}
 
     static RSOperatorPtr build(
         const std::unique_ptr<DAGQueryInfo> & dag_query,
@@ -196,7 +199,7 @@ RSOperatorPtr createLessEqual(const Attr & attr, const Field & value);
 // set
 RSOperatorPtr createIn(const Attr & attr, const Fields & values);
 //
-RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape = '\\');
+RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape = '\\', bool has_lower_input = false);
 //
 RSOperatorPtr createIsNull(const Attr & attr);
 //

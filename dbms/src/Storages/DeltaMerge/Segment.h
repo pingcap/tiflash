@@ -22,6 +22,7 @@
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
 #include <Storages/DeltaMerge/DeltaTree.h>
 #include <Storages/DeltaMerge/File/DMFilePackFilter_fwd.h>
+#include <Storages/DeltaMerge/Filter/RSOperator.h>
 #include <Storages/DeltaMerge/Range.h>
 #include <Storages/DeltaMerge/RowKeyRange.h>
 #include <Storages/DeltaMerge/Segment_fwd.h>
@@ -828,7 +829,7 @@ public:
         const ScanContextPtr & scan_context,
         const String & tracing_id,
         const ReadTag & read_tag,
-        const ColIds & ngram_columns = {});
+        const NGramPredicates & ngram_predicates = {});
     static UInt64 estimatedBytesOfInternalColumns(
         const DMContext & dm_context,
         const SegmentSnapshotPtr & read_snap,

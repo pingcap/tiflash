@@ -13,12 +13,15 @@
 // limitations under the License.
 
 #include <DataStreams/GeneratedColumnPlaceholderBlockInputStream.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Coprocessor/DAGExpressionAnalyzer.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
 #include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/Filter/PushDownFilter.h>
+#include <Storages/DeltaMerge/ScanContext.h>
+#include <Storages/RegionQueryInfo.h>
 #include <Storages/SelectQueryInfo.h>
 #include <TiDB/Decode/TypeMapping.h>
 
@@ -168,6 +171,10 @@ PushDownFilterPtr PushDownFilter::build(
         return EMPTY_FILTER;
 
     const auto & columns_to_read_info = dag_query->source_columns;
+    const auto * dag_context = context.getDAGContext();
+    const bool ngram_disabled = dag_context && dag_context->hasFlag(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM);
+    if (enable_ngram && ngram_disabled && query_info.mvcc_query_info && query_info.mvcc_query_info->scan_context)
+        query_info.mvcc_query_info->scan_context->ngram_disabled_by_setting = true;
     // build rough set operator
     const auto rs_operator = RSOperator::build(
         dag_query,
@@ -175,7 +182,7 @@ PushDownFilterPtr PushDownFilter::build(
         table_column_defines,
         context.getSettingsRef().dt_enable_rough_set_filter,
         tracing_logger,
-        enable_ngram);
+        enable_ngram && !ngram_disabled);
     // build push down filter
     const auto & pushed_down_filters = dag_query->pushed_down_filters;
     if (unlikely(context.getSettingsRef().force_push_down_all_filters_to_scan) && !dag_query->filters.empty())

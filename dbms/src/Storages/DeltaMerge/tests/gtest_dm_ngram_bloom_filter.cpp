@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/UTF8Helpers.h>
 #include <Core/Types.h>
 #include <Functions/CharUtil.h>
+#include <IO/Endian.h>
+#include <Poco/SHA2Engine.h>
 #include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
 #include <TiDB/Collation/Collator.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <bit>
+#include <random>
 #include <string>
 
 namespace DB::DM::tests
@@ -42,7 +48,17 @@ TEST(NGramBloomFilterTest, TrigramsAndOnDiskHash)
     std::array<UInt8, NGramBloomFilter::Bytes> expected{};
     for (auto bit : {24105, 127696, 100215, 72734, 45253, 17772, 121363})
         expected[bit / 8] |= 1u << (bit % 8);
-    EXPECT_EQ(filter.bits, expected);
+    EXPECT_EQ(filter.bitmap(), expected);
+
+    const auto payload = NGramBloomPayload::encode(filter);
+    ASSERT_EQ(payload.params.hash_count, 7u);
+    ASSERT_EQ(payload.params.logical_bytes, 2u); // seven set bits fit the density target at 16 bits
+    EXPECT_EQ(payload.bytes, (std::vector<UInt8>{0xa9, 0x52}));
+    const auto hash = compile("abc")[0];
+    EXPECT_TRUE(payload.mayMatch({hash, hash ^ (UInt64{1} << 17)}));
+    // This hash becomes a false positive at the smaller mask.
+    EXPECT_FALSE(filter.mayMatch({hash ^ (UInt64{1} << 4)}));
+    EXPECT_TRUE(payload.mayMatch({hash ^ (UInt64{1} << 4)}));
 }
 
 TEST(NGramBloomFilterTest, EscapeAndWildcardBoundaries)
@@ -111,6 +127,23 @@ TEST(NGramBloomFilterTest, ExecutorLowerIsIdempotentForEveryUnicodeScalar)
     }
 }
 
+TEST(NGramBloomFilterTest, UnicodeLowerMappingForNormalizationId1)
+{
+    // Hash the lowercase output for each Unicode scalar in order, as a little-endian UInt32.
+    Poco::SHA2Engine digest(Poco::SHA2Engine::SHA_256);
+    for (Int32 codepoint = 0; codepoint <= CharUtil::MaxRune; ++codepoint)
+    {
+        if (codepoint >= 0xd800 && codepoint <= 0xdfff)
+            continue;
+        const auto lower = toLittleEndian(static_cast<UInt32>(CharUtil::unicodeToLower(codepoint)));
+        digest.update(&lower, sizeof(lower));
+    }
+    EXPECT_EQ(
+        Poco::DigestEngine::digestToHex(digest.digest()),
+        "10a1522878b42be935ecf849f2689253e6818040e1f683683336581cebb3fd47")
+        << "Changing the mapping requires a new on-disk NGram Bloom normalization ID.";
+}
+
 TEST(NGramBloomFilterTest, BoundedWork)
 {
     std::string text(NGramBloomFilter::MaxValueBytes, 'a');
@@ -124,6 +157,155 @@ TEST(NGramBloomFilterTest, BoundedWork)
     EXPECT_TRUE(filter.mayMatch(compile("absent")));
     EXPECT_TRUE(compile(text + "!").empty());
     EXPECT_TRUE(compile(std::string(8192, 'a') + "\xff").empty());
+}
+
+TEST(NGramBloomFilterTest, NearSaturationStopsConstruction)
+{
+    NGramBloomFilter filter;
+    std::mt19937_64 random(11390);
+    // Stop within the row that crosses the density limit; later rows cannot lower occupancy.
+    for (size_t row = 0; row < 8192 && filter.covered; ++row)
+    {
+        String value;
+        for (size_t i = 0; i < 64; ++i)
+        {
+            char bytes[4];
+            size_t length = 0;
+            UTF8::utf8Encode(bytes, length, 0x4e00 + random() % 8192);
+            value.append(bytes, length);
+        }
+        filter.add(value);
+    }
+    ASSERT_FALSE(filter.covered);
+    size_t zero_bits = 0;
+    for (auto byte : filter.bitmap())
+        zero_bits += 8 - std::popcount(byte);
+    EXPECT_EQ(zero_bits, 808u);
+    EXPECT_ANY_THROW(NGramBloomPayload::encode(filter));
+
+    // The builder must remain disabled, including for later matching rows and
+    // invalid/oversized input. An uncovered pack can never prove a negative.
+    const auto bits = filter.bitmap();
+    filter.add("a matching needle added after saturation");
+    filter.add(String(NGramBloomFilter::MaxValueBytes + 1, 'x'));
+    filter.add("\xff");
+    EXPECT_EQ(filter.bitmap(), bits);
+    EXPECT_FALSE(filter.covered);
+    EXPECT_TRUE(filter.mayMatch(compile("%needle%")));
+    EXPECT_TRUE(filter.mayMatch(compile("%guaranteed absent phrase%")));
+}
+
+TEST(NGramBloomFilterTest, FoldingUsesSmallestAcceptableBitmap)
+{
+    NGramBloomFilter filter;
+    filter.add("ab");
+    auto empty = NGramBloomPayload::encode(filter);
+    ASSERT_TRUE(empty.isValid());
+    EXPECT_EQ(empty.params.logical_bytes, 1u);
+    EXPECT_EQ(empty.bytes, (std::vector<UInt8>{0}));
+    EXPECT_TRUE(empty.mayMatch({}));
+    EXPECT_FALSE(empty.mayMatch(compile("abc")));
+
+    std::mt19937_64 rows(11390);
+    filter.add("abc");
+    size_t row = 0;
+    size_t last_size = 0;
+    for (size_t row_count : {0, 5, 30, 200, 1200})
+    {
+        String value;
+        for (; row < row_count; ++row)
+        {
+            value.clear();
+            for (size_t i = 0; i < 64; ++i)
+            {
+                char bytes[4];
+                size_t length = 0;
+                UTF8::utf8Encode(bytes, length, 0x4e00 + rows() % 8192);
+                value.append(bytes, length);
+            }
+            filter.add(value);
+        }
+        ASSERT_TRUE(filter.covered);
+        auto payload = NGramBloomPayload::encode(filter);
+        ASSERT_TRUE(payload.isValid());
+        ASSERT_EQ(payload.params.hash_count, NGramBloomFilter::HashCount);
+        ASSERT_GE(payload.bytes.size(), last_size);
+        last_size = payload.bytes.size();
+        EXPECT_TRUE(payload.mayMatch(compile("abc")));
+        if (!value.empty())
+            EXPECT_TRUE(payload.mayMatch(compile(value)));
+
+        // Independent reference: project every original byte modulo the target
+        // byte count and choose the first size meeting the density bound.
+        for (size_t size = 1; size <= NGramBloomFilter::Bytes; size *= 2)
+        {
+            std::vector<UInt8> expected(size);
+            for (size_t i = 0; i < filter.bitmap().size(); ++i)
+                expected[i % size] |= filter.bitmap()[i];
+            size_t occupied = 0;
+            for (auto byte : expected)
+                occupied += std::popcount(byte);
+            if (occupied <= size * 4 || size == NGramBloomFilter::Bytes)
+            {
+                EXPECT_EQ(payload.bytes, expected);
+                break;
+            }
+        }
+    }
+    EXPECT_EQ(last_size, NGramBloomFilter::Bytes);
+}
+
+TEST(NGramBloomFilterTest, ValidatesEntryParametersAndRawPayload)
+{
+    size_t supported = 0;
+    for (unsigned packed = 0; packed <= 255; ++packed)
+    {
+        const auto params = NGramBloomParameters::unpack(packed);
+        const auto exponent = packed >> 3;
+        ASSERT_EQ(params.has_value(), exponent <= 14 && (packed & 7) != 0);
+        if (!params)
+            continue;
+        ++supported;
+        EXPECT_EQ(params->hash_count, packed & 7);
+        EXPECT_EQ(params->logical_bytes, 1u << exponent);
+        EXPECT_EQ(params->pack(), packed);
+    }
+    ASSERT_EQ(supported, 15u * 7u);
+
+    EXPECT_FALSE(NGramBloomParameters::supports(1, 3));
+    EXPECT_FALSE(NGramBloomParameters::supports(8, 16));
+    EXPECT_FALSE(NGramBloomParameters::supports(0, 16));
+    EXPECT_FALSE(NGramBloomParameters::supports(1, UInt64{1} << 32));
+    EXPECT_FALSE((NGramBloomPayload{{1, 1}, {}}.isValid()));
+    EXPECT_FALSE((NGramBloomPayload{{7, 2}, {0}}.isValid()));
+    EXPECT_FALSE((NGramBloomPayload{{7, 1}, {0, 0}}.isValid()));
+    EXPECT_FALSE((NGramBloomPayload{{7, 2}, {0xff, 0xff}}.isValid()));
+    EXPECT_TRUE((NGramBloomPayload{{7, 1}, {0}}.isValid()));
+}
+
+TEST(NGramBloomFilterTest, ProbesUseActualPerEntryHashCountAndSize)
+{
+    const auto hash = compile("abc")[0];
+    const std::array<size_t, 7> positions{24105, 127696, 100215, 72734, 45253, 17772, 121363};
+    for (UInt32 k : {1, 2, 7})
+    {
+        for (UInt32 size : {8, 64, 16384})
+        {
+            // Construct fresh bytes using exactly k known positions. Relabeling
+            // a seven-probe bitmap would not test the reader's stored parameters.
+            NGramBloomPayload payload{{k, size}, std::vector<UInt8>(size)};
+            for (size_t i = 0; i < k; ++i)
+            {
+                const auto bit = positions[i] % (size * 8);
+                payload.bytes[bit / 8] |= UInt8(1u << (bit % 8));
+            }
+            ASSERT_TRUE(payload.isValid());
+            EXPECT_TRUE(payload.mayMatch({hash}));
+            EXPECT_TRUE(payload.mayMatch({hash ^ (UInt64(size) * 8)}));
+            // Keep the first probe unchanged and vary the odd stride.
+            EXPECT_EQ(payload.mayMatch({hash ^ (UInt64{1} << 33)}), k == 1);
+        }
+    }
 }
 
 TEST(NGramBloomFilterTest, NecessaryGramsSurviveLiteralAndWildcardCombinations)
@@ -162,7 +344,9 @@ TEST(NGramBloomFilterTest, NecessaryGramsSurviveLiteralAndWildcardCombinations)
                 ASSERT_TRUE(matcher->match(row.data(), row.size()));
                 NGramBloomFilter filter;
                 filter.add(row);
-                EXPECT_TRUE(filter.mayMatch(compile(pattern, '!')));
+                const auto grams = compile(pattern, '!');
+                EXPECT_TRUE(filter.mayMatch(grams));
+                EXPECT_TRUE(NGramBloomPayload::encode(filter).mayMatch(grams));
             }
 }
 } // namespace

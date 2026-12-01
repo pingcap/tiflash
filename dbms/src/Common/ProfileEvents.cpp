@@ -116,6 +116,7 @@
     M(DMFileFilterAftPKAndPackSet)             \
     M(DMFileFilterAftRoughSet)                 \
     M(DMFileNGramBloomPackProbes)              \
+    M(DMFileNGramBloomRangeSkips)              \
     M(DMFileNGramBloomPackMisses)              \
                                                \
     M(ChecksumDigestBytes)                     \
