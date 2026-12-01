@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Common/MemoryTracker.h>
+#include <Common/TiFlashException.h>
 #include <Common/TiFlashMetrics.h>
 #include <TestUtils/TiFlashTestBasic.h>
 
@@ -23,6 +24,36 @@ namespace
 class MemTrackerTest : public ::testing::Test
 {
 };
+
+TEST_F(MemTrackerTest, ColumnarRssAdmission)
+{
+    ColumnarRssAdmission admission;
+    admission.update(200, 0);
+    ASSERT_FALSE(admission.isBlocked());
+
+    admission.configureAtStartup(100, 10);
+    admission.update(150, 40);
+    ASSERT_FALSE(admission.isBlocked());
+    admission.update(151, 40);
+    ASSERT_TRUE(admission.isBlocked());
+    try
+    {
+        admission.check("MPP preprocessing");
+        FAIL() << "expected memory limit error";
+    }
+    catch (const TiFlashException & error)
+    {
+        EXPECT_EQ(Errors::Coprocessor::MemoryLimitExceeded.standardName(), error.getError().standardName());
+        EXPECT_NE(String::npos, error.message().find("MPP preprocessing"));
+    }
+
+    admission.update(145, 40);
+    ASSERT_TRUE(admission.isBlocked());
+    admission.update(140, 40);
+    ASSERT_NO_THROW(admission.check("columnar block read"));
+    admission.update(20, 40);
+    ASSERT_FALSE(admission.isBlocked());
+}
 
 TEST_F(MemTrackerTest, testBasic)
 try

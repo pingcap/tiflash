@@ -33,6 +33,36 @@ extern const Metric MemoryTrackingKVStore;
 
 std::atomic<Int64> real_rss{0}, real_rss_file{0}, proc_num_threads{1}, baseline_of_query_mem_tracker{0};
 std::atomic<UInt64> proc_virt_size{0};
+
+namespace DB
+{
+ColumnarRssAdmission columnar_rss_admission;
+
+void ColumnarRssAdmission::update(UInt64 rss, UInt64 rss_file)
+{
+    if (limit == 0)
+        return;
+    const UInt64 effective_rss = rss - std::min(rss, rss_file);
+    const bool blocked = effective_rss > limit && (isBlocked() || effective_rss - limit > tolerance);
+    blocked_rss.store(blocked ? effective_rss : 0, std::memory_order_relaxed);
+}
+
+void ColumnarRssAdmission::check(const char * operation) const
+{
+    const auto rss = blocked_rss.load(std::memory_order_relaxed);
+    if (likely(rss == 0))
+        return;
+    GET_METRIC(tiflash_memory_exceed_quota_count).Increment();
+    throw TiFlashException(
+        Errors::Coprocessor::MemoryLimitExceeded,
+        "Memory limit (total) exceeded during {}: effective RSS {}, query memory limit {}, RSS tolerance {}.",
+        operation,
+        formatReadableSizeWithBinarySuffix(rss),
+        formatReadableSizeWithBinarySuffix(limit),
+        formatReadableSizeWithBinarySuffix(tolerance));
+}
+} // namespace DB
+
 MemoryTracker::~MemoryTracker()
 {
     // Destruction of global root mem tracker means the process is shutting down, log and metrics models may have been released!
