@@ -51,9 +51,9 @@ RSOperatorPtr createIsNull(const Attr & attr)                                   
 RSOperatorPtr createUnsupported(const String & reason)                          { return std::make_shared<Unsupported>(reason); }
 // clang-format on
 
-RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape, bool has_lower_input)
+RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape, bool has_lower_utf8_input)
 {
-    return std::make_shared<Like>(attr, value, escape, has_lower_input);
+    return std::make_shared<Like>(attr, value, escape, has_lower_utf8_input);
 }
 
 RSOperatorPtr RSOperator::build(

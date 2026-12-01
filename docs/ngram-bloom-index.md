@@ -50,7 +50,9 @@ predicates first. With one candidate left in a multi-pack file, plain LIKE
 bypasses the index when its checksummed header and directory alone would cost
 at least as many bytes as an average compressed pack of the indexed column.
 This comparison uses the column data stream size recorded in that DMFile.
-A group containing LOWER can still probe to save the row-level conversion.
+A group containing LOWER on a nonbinary string can still probe to save the
+row-level lowercase conversion. LOWER on a binary string returns the original
+bytes and uses the same cost check as plain LIKE.
 A miss can reduce the candidate set for the next column. When all candidates
 pass, a query pays for the header, directory and framed bitmap of each covered
 candidate pack it probes, then scans the candidate data. For example, probing

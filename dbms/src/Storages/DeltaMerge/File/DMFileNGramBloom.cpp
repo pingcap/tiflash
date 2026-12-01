@@ -15,6 +15,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/SipHash.h>
 #include <IO/BaseFile/RandomAccessFile.h>
+#include <IO/Checksum/ChecksumBuffer.h>
 #include <IO/Endian.h>
 #include <IO/FileProvider/ChecksumReadBufferBuilder.h>
 #include <IO/FileProvider/FileProvider.h>
@@ -336,14 +337,12 @@ void DMFileWriter::writeNGramBloomFilters()
         const auto header = makeHeader(*dmfile, col_id);
         String directory;
         directory.reserve(directorySize(stats.size()));
-        size_t max_segment = std::max(header.size(), directorySize(stats.size()));
         for (size_t i = 0; i < stats.size(); ++i)
         {
             const auto & payload = index.packs[i];
             appendLE<UInt32>(directory, stats[i].rows);
             appendLE<UInt8>(directory, payload.bytes.empty() ? 0 : payload.params.pack());
             appendLE<UInt64>(directory, payload.bytes.empty() ? 0 : payloadChecksum(payload));
-            max_segment = std::max(max_segment, payload.bytes.size());
         }
         appendLE(directory, directoryChecksum(header, directory));
         const auto size
@@ -351,24 +350,21 @@ void DMFileWriter::writeNGramBloomFilters()
         RUNTIME_CHECK(size <= max_subfile_bytes);
 
         meta.checkMergedFile(merged_file, file_provider, write_limiter);
-        // next() terminates each independently seekable stream. Cap the temporary
-        // frame buffer to the largest possible segment in this column.
-        auto buffer = ChecksumWriteBufferBuilder::build(
-            merged_file.buffer,
-            config.getChecksumAlgorithm(),
-            std::min(max_segment, config.getChecksumFrameLength()));
-        buffer->write(header.data(), header.size());
-        buffer->next();
-        buffer->write(directory.data(), directory.size());
-        buffer->next();
+        // Each segment starts a new checksum frame, while the merged file's
+        // buffer combines their physical writes, including one-byte bitmaps.
+        auto & out = *merged_file.buffer;
+        const auto start = out.count();
+        const auto write_segment = [&](std::string_view data) {
+            writeChecksumFrames(out, config.getChecksumAlgorithm(), config.getChecksumFrameLength(), data);
+        };
+        write_segment(header);
+        write_segment(directory);
         for (const auto & payload : index.packs)
         {
-            if (payload.bytes.empty())
-                continue;
-            buffer->write(reinterpret_cast<const char *>(payload.bytes.data()), payload.bytes.size());
-            buffer->next();
+            if (!payload.bytes.empty())
+                write_segment({reinterpret_cast<const char *>(payload.bytes.data()), payload.bytes.size()});
         }
-        RUNTIME_CHECK(static_cast<size_t>(buffer->getMaterializedBytes()) == size);
+        RUNTIME_CHECK(out.count() - start == size);
         const auto name = indexFileName(col_id);
         meta.merged_sub_file_infos.emplace(
             name,

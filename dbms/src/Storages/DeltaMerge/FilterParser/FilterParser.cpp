@@ -316,7 +316,8 @@ RSOperatorPtr parseTiLikeExpr(
     const auto attr = creator(source.id);
     if (!attr.type || !removeNullable(attr.type)->isString())
         return createUnsupported("LIKE requires a stored string column");
-    return createLike(attr, decodeLiteral(pattern), static_cast<char>(escape_value), is_lower);
+    const bool has_lower_utf8_input = is_lower && input.sig() == tipb::ScalarFuncSig::LowerUTF8;
+    return createLike(attr, decodeLiteral(pattern), static_cast<char>(escape_value), has_lower_utf8_input);
 }
 
 RSOperatorPtr parseTiExpr(

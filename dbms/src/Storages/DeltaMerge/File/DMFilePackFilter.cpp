@@ -135,7 +135,7 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPr
                 UInt64 read_bytes = 0;
                 const bool single_plain = candidates == 1 && pack_count > 1
                     && std::none_of(predicates.begin(), predicates.end(), [](const Like * p) {
-                                              return p->hasLowerInput();
+                                              return p->hasLowerUTF8Input();
                                           });
                 bool skipped_for_cost = false;
                 auto packs = dmfile->loadNGramBloomFilter(

@@ -241,7 +241,22 @@ try
     ASSERT_EQ(matched.column->getUInt(0), 1);
 
     lower.set_sig(tipb::ScalarFuncSig::Lower);
-    EXPECT_EQ(evaluate(like(lower, "%key%")), (DM::RSResults{some, none, some}));
+    auto binary_like = like(lower, "%key%");
+    binary_like.mutable_field_type()->set_collate(-Collator::BINARY);
+    EXPECT_EQ(evaluate(binary_like), (DM::RSResults{some, none, some}));
+
+    // Only LowerUTF8 saves a per-row conversion when probing a single candidate pack.
+    const auto expect_lower_utf8 = [&](const tipb::Expr & expr, bool expected) {
+        const auto op = parse(expr);
+        DM::NGramPredicates groups;
+        op->collectNGramPredicates(groups);
+        ASSERT_EQ(groups.size(), 1);
+        ASSERT_EQ(groups.front().predicates.size(), 1);
+        EXPECT_EQ(groups.front().predicates.front()->hasLowerUTF8Input(), expected);
+    };
+    expect_lower_utf8(key, false);
+    expect_lower_utf8(binary_like, false);
+    expect_lower_utf8(lower_like, true);
 
     EXPECT_EQ(ngram_columns(function(tipb::ScalarFuncSig::LogicalAnd, {key, lower_like})), expected_ids);
     auto disjunction = function(tipb::ScalarFuncSig::LogicalOr, {key, lower_like});

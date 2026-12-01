@@ -30,9 +30,9 @@ namespace DB::DM
 class Like : public ColCmpVal
 {
 public:
-    Like(const Attr & attr_, const Field & value_, char escape, bool has_lower_input_)
+    Like(const Attr & attr_, const Field & value_, char escape, bool has_lower_utf8_input_)
         : ColCmpVal(attr_, value_)
-        , has_lower_input(has_lower_input_)
+        , has_lower_utf8_input(has_lower_utf8_input_)
         , grams(NGramBloomFilter::compilePattern(value_.safeGet<String>(), escape))
     {}
 
@@ -66,7 +66,7 @@ public:
         size_t misses = 0;
     };
 
-    bool hasLowerInput() const { return has_lower_input; }
+    bool hasLowerUTF8Input() const { return has_lower_utf8_input; }
 
     ProbeResult refineCandidates(
         size_t start_pack,
@@ -96,7 +96,7 @@ public:
     }
 
 private:
-    const bool has_lower_input;
+    const bool has_lower_utf8_input;
     const std::vector<UInt64> grams;
 };
 

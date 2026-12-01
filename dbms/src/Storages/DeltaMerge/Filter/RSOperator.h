@@ -199,7 +199,7 @@ RSOperatorPtr createLessEqual(const Attr & attr, const Field & value);
 // set
 RSOperatorPtr createIn(const Attr & attr, const Fields & values);
 //
-RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape = '\\', bool has_lower_input = false);
+RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape = '\\', bool has_lower_utf8_input = false);
 //
 RSOperatorPtr createIsNull(const Attr & attr);
 //

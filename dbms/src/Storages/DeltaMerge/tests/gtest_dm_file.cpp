@@ -54,6 +54,7 @@
 namespace ProfileEvents
 {
 extern const Event DMFileNGramBloomReadBytes;
+extern const Event WriteBufferFromFileDescriptorWrite;
 extern const Event DMFileNGramBloomRangeSkips;
 } // namespace ProfileEvents
 
@@ -2223,6 +2224,33 @@ try
     auto grams = NGramBloomFilter::compilePattern("%needle%", '\\');
     EXPECT_TRUE((*packs)[0]->mayMatch(grams));
     EXPECT_FALSE((*packs)[1]->mayMatch(grams));
+}
+CATCH
+
+TEST_F(DMFileMetaV2Test, NGramBloomBatchesSmallPacks)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("String"));
+    cols->push_back(label);
+    reload(cols);
+    constexpr size_t packs = 1024;
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    for (size_t i = 0; i < packs; ++i)
+        writeNGramPack(*writer, label, i, {""});
+    const auto before = ProfileEvents::get(ProfileEvents::WriteBufferFromFileDescriptorWrite);
+    writer->finalize();
+    // Include ordinary column finalization and metadata writes. The old writer
+    // also issued one physical write for each one-byte pack bitmap.
+    EXPECT_LT(ProfileEvents::get(ProfileEvents::WriteBufferFromFileDescriptorWrite) - before, packs / 2);
+    const auto restored = restoreDMFile()->loadNGramBloomFilter(label.id, dbContext().getFileProvider(), nullptr);
+    ASSERT_TRUE(restored);
+    ASSERT_EQ(restored->size(), packs);
+    for (const auto & payload : *restored)
+    {
+        ASSERT_TRUE(payload);
+        ASSERT_EQ(payload->bytes, (std::vector<UInt8>{0}));
+    }
 }
 CATCH
 
