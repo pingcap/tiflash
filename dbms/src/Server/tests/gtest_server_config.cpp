@@ -27,7 +27,6 @@
 #include <Common/TiFlashException.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/Quota.h>
-#include <Interpreters/SharedContexts/Disagg.h>
 #include <Poco/Logger.h>
 #include <Server/ServerInfo.h>
 #include <Server/StorageConfigParser.h>
@@ -596,34 +595,20 @@ dt_read_stable_only = true
 }
 CATCH
 
-TEST_F(UsersConfigParserTest, ReloadColumnarRssAdmission)
+TEST(ColumnarRssAdmissionConfigTest, ReloadColumnarRssAdmission)
 try
 {
     constexpr UInt64 GiB = 1024ULL * 1024 * 1024;
-    auto & global_ctx = TiFlashTestEnv::getGlobalContext();
-    auto disagg_ctx = global_ctx.getSharedContextDisagg();
-    const auto orig_disagg_mode = disagg_ctx->disaggregated_mode;
-    const auto orig_use_columnar = disagg_ctx->use_columnar;
-    const auto orig_server_info = global_ctx.getServerInfo();
-    const auto orig_users_config = global_ctx.getUsersConfig();
-    SCOPE_EXIT({
-        disagg_ctx->disaggregated_mode = orig_disagg_mode;
-        disagg_ctx->use_columnar = orig_use_columnar;
-        if (orig_server_info.has_value())
-            global_ctx.setServerInfo(*orig_server_info);
-        if (!orig_users_config.isNull())
-            global_ctx.setUsersConfig(orig_users_config);
-        columnar_rss_admission.configure(0, 0);
-    });
-
-    disagg_ctx->disaggregated_mode = DisaggregatedMode::Compute;
-    disagg_ctx->use_columnar = true;
+    auto context = Context::createGlobal(
+        Context::ApplicationType::LOCAL,
+        DisaggOptions{.mode = DisaggregatedMode::Compute, .use_columnar = true});
+    SCOPE_EXIT({ columnar_rss_admission.configure(0, 0); });
     ServerInfo server_info;
     server_info.memory_info.capacity = 100 * GiB;
-    global_ctx.setServerInfo(server_info);
+    context->setServerInfo(server_info);
 
     // Start with 40 GiB limit and 1 GiB tolerance; 45 GiB effective RSS closes admission.
-    global_ctx.setUsersConfig(loadConfigFromString(R"(
+    context->setUsersConfig(loadConfigFromString(R"(
 [profiles]
 [profiles.default]
 max_memory_usage_for_all_queries = 42949672960
@@ -633,8 +618,18 @@ bytes_that_rss_larger_than_limit = 1073741824
     ASSERT_TRUE(columnar_rss_admission.isBlocked());
     EXPECT_THROW(columnar_rss_admission.check("MPP preprocessing"), TiFlashException);
 
+    const auto previous_config = context->getUsersConfig();
+    const auto invalid_config = loadConfigFromString(R"(
+[profiles.default]
+max_memory_usage_for_all_queries = 1.5
+)");
+    EXPECT_THROW(context->setUsersConfig(invalid_config), DB::Exception);
+    EXPECT_EQ(context->getUsersConfig().get(), previous_config.get());
+    columnar_rss_admission.update(45 * GiB, 0);
+    EXPECT_TRUE(columnar_rss_admission.isBlocked());
+
     // Reload raises limit to 50 GiB while effective RSS remains steady at 45 GiB.
-    global_ctx.setUsersConfig(loadConfigFromString(R"(
+    context->setUsersConfig(loadConfigFromString(R"(
 [profiles]
 [profiles.default]
 max_memory_usage_for_all_queries = 53687091200
@@ -645,7 +640,7 @@ bytes_that_rss_larger_than_limit = 1073741824
     EXPECT_NO_THROW(columnar_rss_admission.check("MPP preprocessing"));
 
     // Reload fractional limit (0.4 * 100 GiB = 40 GiB) re-blocks at 45 GiB.
-    global_ctx.setUsersConfig(loadConfigFromString(R"(
+    context->setUsersConfig(loadConfigFromString(R"(
 [profiles]
 [profiles.default]
 max_memory_usage_for_all_queries = 0.4
@@ -655,7 +650,7 @@ bytes_that_rss_larger_than_limit = 1073741824
     ASSERT_TRUE(columnar_rss_admission.isBlocked());
 
     // Reload disables admission (limit = 0) and admits work immediately.
-    global_ctx.setUsersConfig(loadConfigFromString(R"(
+    context->setUsersConfig(loadConfigFromString(R"(
 [profiles]
 [profiles.default]
 max_memory_usage_for_all_queries = 0
@@ -666,7 +661,7 @@ bytes_that_rss_larger_than_limit = 1073741824
     EXPECT_NO_THROW(columnar_rss_admission.check("MPP preprocessing"));
 
     // Reload re-enables admission from 0 and rejects on the next sample.
-    global_ctx.setUsersConfig(loadConfigFromString(R"(
+    context->setUsersConfig(loadConfigFromString(R"(
 [profiles]
 [profiles.default]
 max_memory_usage_for_all_queries = 0.4

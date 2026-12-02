@@ -404,11 +404,30 @@ const ProcessList & Context::getProcessList() const
     return shared->process_list;
 }
 
+static std::optional<std::pair<UInt64, UInt64>> parseColumnarRssLimits(
+    const ContextShared & shared,
+    Poco::Util::AbstractConfiguration * users_config,
+    const ServerInfo * server_info)
+{
+    if (!shared.ctx_disagg || !shared.ctx_disagg->isDisaggregatedComputeMode() || !shared.ctx_disagg->use_columnar
+        || !server_info || !users_config)
+        return std::nullopt;
+
+    Settings profile_settings;
+    const String profile_name = shared.default_profile_name.empty() ? "default" : shared.default_profile_name;
+    profile_settings.setProfile(profile_name, *users_config);
+    return std::pair<UInt64, UInt64>{
+        profile_settings.max_memory_usage_for_all_queries.getActualBytes(server_info->memory_info.capacity),
+        profile_settings.bytes_that_rss_larger_than_limit};
+}
+
 void Context::setServerInfo(const ServerInfo & server_info)
 {
     auto lock = getLock();
+    const auto limits = parseColumnarRssLimits(*shared, shared->users_config.get(), &server_info);
     shared->server_info = server_info;
-    updateColumnarRssAdmissionLocked();
+    if (limits)
+        columnar_rss_admission.configure(limits->first, limits->second);
 }
 const std::optional<ServerInfo> & Context::getServerInfo() const
 {
@@ -639,36 +658,19 @@ Poco::Util::AbstractConfiguration & Context::getConfigRef() const
     return shared->config ? *shared->config : Poco::Util::Application::instance().config();
 }
 
-void Context::updateColumnarRssAdmissionLocked() const
-{
-    if (!shared->ctx_disagg || !shared->ctx_disagg->isDisaggregatedComputeMode() || !shared->ctx_disagg->use_columnar
-        || !shared->server_info.has_value() || !shared->users_config)
-        return;
-
-    try
-    {
-        Settings profile_settings;
-        const String profile_name = shared->default_profile_name.empty() ? "default" : shared->default_profile_name;
-        profile_settings.setProfile(profile_name, *shared->users_config);
-        const auto query_memory_limit = profile_settings.max_memory_usage_for_all_queries.getActualBytes(
-            shared->server_info->memory_info.capacity);
-        columnar_rss_admission.configure(query_memory_limit, profile_settings.bytes_that_rss_larger_than_limit);
-    }
-    catch (...)
-    {
-        tryLogCurrentException(shared->log, "Failed to update columnar RSS admission from users config");
-    }
-}
-
 void Context::setUsersConfig(const ConfigurationPtr & config)
 {
     auto lock = getLock();
-    shared->users_config = config;
+    auto candidate = config;
+    const auto limits
+        = parseColumnarRssLimits(*shared, candidate.get(), shared->server_info ? &*shared->server_info : nullptr);
     // Install built-in "default" user (legacy users / users.* are ignored).
-    shared->security_manager->loadFromConfig(*shared->users_config);
+    shared->security_manager->loadFromConfig(*candidate);
     // parse "quotas.*"
-    shared->quotas.loadFromConfig(*shared->users_config);
-    updateColumnarRssAdmissionLocked();
+    shared->quotas.loadFromConfig(*candidate);
+    shared->users_config = std::move(candidate);
+    if (limits)
+        columnar_rss_admission.configure(limits->first, limits->second);
 }
 
 ConfigurationPtr Context::getUsersConfig()
