@@ -15,6 +15,7 @@
 #include <Common/CPUAffinityManager.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/MemoryTracker.h>
 #include <Common/ThreadFactory.h>
 #include <Common/ThreadManager.h>
 #include <Common/ThresholdUtils.h>
@@ -637,6 +638,7 @@ void MPPTask::runImpl()
     try
     {
         LOG_DEBUG(log, "task starts preprocessing");
+        columnar_rss_admission.check("MPP preprocessing");
         preprocess();
         auto time_cost_in_preprocess_ns = stopwatch.elapsed();
         auto time_cost_in_preprocess_ms = time_cost_in_preprocess_ns / MILLISECOND_TO_NANO;
