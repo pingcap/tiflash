@@ -24,6 +24,7 @@
 #include <Storages/DeltaMerge/Index/RSIndex.h>
 #include <Storages/DeltaMerge/Index/RSResult.h>
 #include <Storages/DeltaMerge/Index/VectorIndex_fwd.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 
 namespace DB
 {
@@ -47,6 +48,7 @@ class Like;
 struct NGramColumnPredicates
 {
     ColId col_id;
+    UInt8 gram_size;
     std::vector<const Like *> predicates;
 };
 using NGramPredicates = std::vector<NGramColumnPredicates>;
@@ -71,7 +73,7 @@ public:
     virtual RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) = 0;
 
     virtual ColIds getColumnIDs() = 0;
-    virtual void collectNGramPredicates(NGramPredicates &) const {}
+    virtual void collectNGramPredicates(NGramPredicates &, const NGramBloomColumnSizes &) const {}
 
     static RSOperatorPtr build(
         const std::unique_ptr<DAGQueryInfo> & dag_query,

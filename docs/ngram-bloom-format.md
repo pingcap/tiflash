@@ -21,14 +21,17 @@ Offsets refer to the 35 plaintext bytes inside the header stream.
 | 18 | 4 | Keyspace ID |
 | 22 | 8 | Column ID as a 64-bit bit pattern |
 | 30 | 2 | Number of packs P, 1 through 65,535 |
-| 32 | 1 | Gram size in Unicode scalar values, 3 |
-| 33 | 1 | Hash algorithm ID, 1 for the trigram hash and double hashing below |
+| 32 | 1 | Gram size in Unicode scalar values, 2 or 3 (legacy files use 3) |
+| 33 | 1 | Hash algorithm ID, 1 for the gram hash and double hashing below |
 | 34 | 1 | Normalization ID, 1 for the TiFlash Unicode lowercase mapping |
 
 The reader accepts this single layout. All flag bits are mandatory to
 understand. Layout 1 defines no flags, so any set bit makes the reader fall
 back to ordinary scanning for the column. An unknown layout, gram size,
-hash algorithm or normalization ID also triggers this fallback.
+hash algorithm or normalization ID also triggers this fallback. The reader also
+requires the file gram size to match the current index definition before
+loading its directory or bitmaps. Older readers that support only size 3
+fall back to scanning files with size 2.
 
 Normalization ID 1 identifies the Unicode scalar-to-lowercase mapping used
 to build the bitmaps and compile patterns. A change to that mapping requires
@@ -62,9 +65,10 @@ XXH3 setting a frame header occupies 16 bytes.
 ## Construction and lookup
 
 Within one literal run the builder lowercases each Unicode scalar and packs
-three consecutive scalars into a 63-bit integer, with the oldest scalar in
-the highest 21 bits. It applies CityHash v1.0.2 `Hash128to64` to the pair
-`(trigram, 0x9e3779b97f4a7c15)`. For hash h, probe i tests bit
+the most recent `gram_size` consecutive scalars into an unsigned integer,
+using 21 bits per scalar and placing the oldest scalar first (most significant).
+The resulting gram occupies 42 bits for size 2 or 63 bits for size 3. It applies CityHash v1.0.2 `Hash128to64` to the pair
+`(gram, 0x9e3779b97f4a7c15)`. For hash h, probe i tests bit
 `(low32(h) + i * (high32(h) | 1)) & (8*B - 1)`, with i from 0 through
 k−1. Bit 0 is the low bit of byte 0. The original LIKE expression evaluates
 the remaining rows.

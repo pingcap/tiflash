@@ -214,7 +214,8 @@ public:
         const ReadLimiterPtr & read_limiter,
         const RSResults * candidates = nullptr,
         UInt64 * bytes_read = nullptr,
-        bool * skipped_for_cost = nullptr) const;
+        bool * skipped_for_cost = nullptr,
+        UInt8 expected_gram_size = DefaultNGramBloomGramSize) const;
 
     bool useMetaV2() const { return meta->format_version == DMFileFormat::V3; }
 

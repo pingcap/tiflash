@@ -163,7 +163,7 @@ try
         ASSERT_TRUE(filter->rs_operator);
         EXPECT_EQ(filter->rs_operator->getColumnIDs(), DM::ColIds{1});
         DM::NGramPredicates predicates;
-        filter->rs_operator->collectNGramPredicates(predicates);
+        filter->rs_operator->collectNGramPredicates(predicates, {{2, 3}});
         ASSERT_EQ(predicates.size(), disabled ? 0 : 1);
         if (!disabled)
             EXPECT_EQ(predicates.front().col_id, 2);

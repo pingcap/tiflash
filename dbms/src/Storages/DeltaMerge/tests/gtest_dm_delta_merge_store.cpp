@@ -4219,6 +4219,7 @@ try
     index.id = 9;
     index.idx_name = "idx_label";
     index.index_type = 7;
+    index.ngram_gram_size = 2;
     index.idx_cols.emplace_back();
     index.idx_cols[0].name = label.name;
     index.idx_cols[0].offset = 0;
@@ -4231,11 +4232,11 @@ try
             std::nullopt,
             -TiDB::ITiDBCollator::UTF8MB4_BIN);
         NGramPredicates groups;
-        filter->rs_operator->collectNGramPredicates(groups);
         const auto indexed_columns = table_info.getNGramBloomColumns();
+        filter->rs_operator->collectNGramPredicates(groups, indexed_columns);
         EXPECT_EQ(groups.size(), indexed_columns.size());
         if (!groups.empty() && !indexed_columns.empty())
-            EXPECT_EQ(groups.front().col_id, indexed_columns.front());
+            EXPECT_EQ(groups.front().col_id, indexed_columns.begin()->first);
         auto stats = std::make_shared<ScanContext>();
         auto in = store->read(
             *db_context,
@@ -4311,6 +4312,11 @@ try
     store->applySchemaChanges(table_info);
     // The immutable summary describes the same physical column and algorithm.
     check_snapshots(true);
+
+    // Recreating with a different gram size cannot probe the old Stable file.
+    table_info.index_infos[0].ngram_gram_size = 3;
+    store->applySchemaChanges(table_info);
+    check_snapshots(false);
 }
 CATCH
 

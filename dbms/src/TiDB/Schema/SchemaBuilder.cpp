@@ -412,7 +412,7 @@ void SchemaBuilder<Getter, NameMapper>::refreshNGramBloomIndexes(
         {
             const auto ngram = std::views::filter(&IndexInfo::isNGramBloom);
             const auto definition = [](const IndexInfo & idx) {
-                return std::tie(idx.id, idx.idx_name, idx.state, idx.is_invisible, idx.idx_cols);
+                return std::tie(idx.id, idx.idx_name, idx.state, idx.is_invisible, idx.idx_cols, idx.ngram_gram_size);
             };
             if (std::ranges::equal(
                     previous.index_infos | ngram,

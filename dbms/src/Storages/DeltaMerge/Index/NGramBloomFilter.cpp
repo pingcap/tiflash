@@ -27,25 +27,33 @@ namespace
 {
 constexpr UInt32 default_bit_count = NGramBloomFilter::Bytes * 8;
 
-// Each Unicode scalar occupies at most 21 bits, so a complete trigram fits
-// in one integer. Keep the last three scalars across successive calls.
-class Trigrams
+// Two or three normalized Unicode scalars fit in a UInt64 at 21 bits per scalar.
+// With three scalars the mask and the on-disk hash are identical to layout 1's original trigrams.
+class NGramWindow
 {
 public:
+    explicit NGramWindow(UInt8 gram_size_)
+        : gram_size(gram_size_)
+        , mask((UInt64{1} << (21 * gram_size)) - 1)
+    {}
+
+    void reset() { length = 0; }
+
     template <typename Emit>
     void push(UInt32 codepoint, Emit emit)
     {
-        static_assert(NGramBloomFilter::GramSize == 3);
         if (codepoint >= 'A' && codepoint <= 'Z')
             codepoint += 'a' - 'A';
         else if (codepoint >= 0x80)
             codepoint = CharUtil::unicodeToLower(codepoint);
-        window = ((window << 21) | codepoint) & ((UInt64{1} << 63) - 1);
-        if (++length >= NGramBloomFilter::GramSize)
+        window = ((window << 21) | codepoint) & mask;
+        if (++length >= gram_size)
             emit(CityHash_v1_0_2::Hash128to64({window, 0x9e3779b97f4a7c15ULL}));
     }
 
 private:
+    const UInt8 gram_size;
+    const UInt64 mask;
     UInt64 window = 0;
     size_t length = 0;
 };
@@ -93,6 +101,12 @@ bool containsGrams(const std::vector<UInt64> & grams, NGramBloomParameters param
 
 } // namespace
 
+NGramBloomFilter::NGramBloomFilter(UInt8 gram_size_)
+    : gram_size(gram_size_)
+{
+    RUNTIME_CHECK(isSupportedNGramBloomGramSize(gram_size));
+}
+
 void NGramBloomFilter::add(std::string_view value)
 {
     if (!covered)
@@ -103,7 +117,7 @@ void NGramBloomFilter::add(std::string_view value)
         return;
     }
 
-    Trigrams trigrams;
+    NGramWindow window(gram_size);
     while (covered && !value.empty())
     {
         auto codepoint = takeCodepoint(value);
@@ -113,7 +127,7 @@ void NGramBloomFilter::add(std::string_view value)
             covered = false;
             return;
         }
-        trigrams.push(codepoint, [&](UInt64 hash) {
+        window.push(codepoint, [&](UInt64 hash) {
             visitBits(hash, {}, [&](UInt32 bit) {
                 const auto byte = bit / 8;
                 const auto mask = bitMask(bit);
@@ -132,16 +146,17 @@ void NGramBloomFilter::add(std::string_view value)
     }
 }
 
-std::vector<UInt64> NGramBloomFilter::compilePattern(std::string_view pattern, char escape)
+std::vector<UInt64> NGramBloomFilter::compilePattern(std::string_view pattern, char escape, UInt8 gram_size)
 {
-    if (static_cast<UInt8>(escape) >= 0x80 || pattern.size() > MaxValueBytes)
+    if (!isSupportedNGramBloomGramSize(gram_size) || static_cast<UInt8>(escape) >= 0x80
+        || pattern.size() > MaxValueBytes)
         return {};
 
     // Every emitted gram is necessary. Bound probe costs for large patterns
     // by taking a subset, while still validating the complete pattern.
     constexpr size_t max_probes = 256;
     std::vector<UInt64> grams;
-    Trigrams trigrams;
+    NGramWindow window(gram_size);
     while (!pattern.empty())
     {
         auto codepoint = takeCodepoint(pattern);
@@ -153,13 +168,13 @@ std::vector<UInt64> NGramBloomFilter::compilePattern(std::string_view pattern, c
         }
         else if (codepoint == '%' || codepoint == '_')
         {
-            trigrams = {};
+            window.reset();
             continue;
         }
         if (codepoint == UTF8::UTF8_Error)
             return {};
         if (grams.size() < max_probes)
-            trigrams.push(codepoint, [&](UInt64 hash) { grams.push_back(hash); });
+            window.push(codepoint, [&](UInt64 hash) { grams.push_back(hash); });
     }
     std::sort(grams.begin(), grams.end());
     grams.erase(std::unique(grams.begin(), grams.end()), grams.end());

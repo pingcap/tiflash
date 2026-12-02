@@ -21,7 +21,7 @@ DMFileBlockOutputStream::DMFileBlockOutputStream(
     const Context & context,
     const DMFilePtr & dmfile,
     const ColumnDefines & write_columns,
-    ColIds ngram_columns)
+    NGramBloomColumnSizes ngram_columns)
     : writer(
           dmfile,
           write_columns,

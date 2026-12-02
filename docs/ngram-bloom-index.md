@@ -1,7 +1,7 @@
 # N-gram Bloom indexes for LIKE
 
 On classic TiFlash replicas, a per-pack Bloom filter can skip reading Stable
-text data when a required three-character substring is absent. The original
+text data when a required substring of the indexed gram size is absent. The original
 LIKE expression evaluates the remaining rows. Pruning depends on how matching
 rows are distributed in handle order. For example, if 64 matches are clustered
 in one of 64 packs, the index can exclude up to 63 packs. If each pack contains
@@ -25,9 +25,27 @@ SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) */ id
 FROM assets WHERE LOWER(label) LIKE '%needle%';
 ```
 
+The optional index setting `GRAM_SIZE` selects the number of consecutive
+Unicode scalar values per gram. The default is 3. Use 2 for workloads that
+search for two-character strings such as the Chinese keyword below.
+
+```sql
+CREATE INDEX idx_message ON logs(message) USING NGRAM_BLOOM GRAM_SIZE 2;
+SELECT /*+ READ_FROM_STORAGE(TIFLASH[logs]) */ id FROM logs WHERE message LIKE '%退款%';
+```
+
+The accepted values are 2 and 3. An explicit value is preserved by
+`SHOW CREATE TABLE`. Existing definitions without `GRAM_SIZE` use 3.
+Indexes on the same physical column share a summary and must agree on the
+gram size. To change a column's size, drop the old index definitions on that
+column and create the replacement. TiFlash checks each Stable file's stored
+gram size against the current definition. A mismatch falls back to scanning
+that file until it is rewritten.
+
 The column must be an ordinary string column. Each index covers one whole
 column. A positive LIKE on the column or LOWER(column) must have
-a literal run of at least three Unicode characters. The initial implementation
+a literal run at least as long as the gram size. An unescaped `%` or `_`
+ends the current literal run. The initial implementation
 supports binary, utf8_bin and utf8mb4_bin matching under the new collation
 protocol. Short patterns, unsupported collations and packs without usable
 summaries follow the existing scan path.

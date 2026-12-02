@@ -2150,7 +2150,7 @@ std::unique_ptr<DMFileWriter> ngramWriter(
     const DMFilePtr & file,
     const ColumnDefines & columns,
     Context & context,
-    const ColIds & indexed_columns)
+    const NGramBloomColumnSizes & indexed_columns)
 {
     const auto & settings = context.getSettingsRef();
     return std::make_unique<DMFileWriter>(
@@ -2200,7 +2200,7 @@ try
     cols->push_back(label);
     reload(cols);
     dm_file = DMFile::create(2, parent_path, std::nullopt, 128 * 1024, 16 * 1024 * 1024, NullspaceID, DMFileFormat::V3);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     writer->finalize();
     auto empty = restoreDMFile();
     ASSERT_FALSE(empty->getConfiguration());
@@ -2209,7 +2209,7 @@ try
 
     const DMChecksumConfig config({}, 32, ChecksumAlgo::CRC32);
     dm_file = DMFile::create(3, parent_path, config, 128 * 1024, 16 * 1024 * 1024, NullspaceID, DMFileFormat::V3);
-    writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     writeNGramPack(*writer, label, 0, {"a needle spans multiple checksum frames"});
     writeNGramPack(*writer, label, 1, {"ordinary"});
     writer->finalize();
@@ -2235,7 +2235,7 @@ try
     cols->push_back(label);
     reload(cols);
     constexpr size_t packs = 1024;
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     for (size_t i = 0; i < packs; ++i)
         writeNGramPack(*writer, label, i, {""});
     const auto before = ProfileEvents::get(ProfileEvents::WriteBufferFromFileDescriptorWrite);
@@ -2273,7 +2273,7 @@ try
             CompressionSettings(settings.dt_compression_method, settings.dt_compression_level),
             settings.min_compress_block_size,
             settings.max_compress_block_size,
-            {label.id}});
+            {{label.id, 3}}});
     const Strings values{"My-Network-Äbc", "unrelated", String(NGramBloomFilter::MaxValueBytes + 1, 'z')};
     for (size_t i = 0; i < values.size(); ++i)
     {
@@ -2316,7 +2316,7 @@ try
     const ColumnDefine label(2, "label", typeFromString("Nullable(String)"));
     cols->push_back(label);
     reload(cols);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     const auto values = saturatedNGramPack();
     writeNGramPack(*writer, label, 0, values);
     writeNGramPack(*writer, label, values.size(), values);
@@ -2341,7 +2341,7 @@ try
     const ColumnDefine label(2, "label", typeFromString("Nullable(String)"));
     cols->push_back(label);
     reload(cols);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     writeNGramPack(*writer, label, 0, {"ordinary repeated label", "ordinary repeated label"});
     auto values = saturatedNGramPack();
     // This real match is after saturation, so the uncovered pack must be kept.
@@ -2369,11 +2369,16 @@ try
     auto predicate = createLike(Attr{label.name, label.id, label.type}, Field(String("%needle%")), '\\');
     auto results = predicate->roughCheck(0, packs->size(), {});
     NGramPredicates groups;
-    predicate->collectNGramPredicates(groups);
+    predicate->collectNGramPredicates(groups, {{label.id, 3}});
     ASSERT_EQ(groups.size(), 1);
     ASSERT_EQ(groups.front().predicates.size(), 1);
     const auto before_probes = ProfileEvents::get(ProfileEvents::DMFileNGramBloomPackProbes);
-    EXPECT_EQ(groups.front().predicates.front()->refineCandidates(0, results, label.type, *packs).misses, 2);
+    EXPECT_EQ(
+        groups.front()
+            .predicates.front()
+            ->refineCandidates(0, results, label.type, *packs, groups.front().gram_size)
+            .misses,
+        2);
     EXPECT_EQ(results, (RSResults{RSResult::NoneNull, RSResult::SomeNull, RSResult::SomeNull, RSResult::NoneNull}));
     EXPECT_EQ(ProfileEvents::get(ProfileEvents::DMFileNGramBloomPackProbes) - before_probes, 3);
 }
@@ -2396,10 +2401,14 @@ NGramFilterObservation observeNGramFilter(
     const RowKeyRanges & ranges = {},
     const IdSetPtr & read_packs = {},
     ReadTag tag = ReadTag::Query,
-    const ScanContextPtr & stats = std::make_shared<ScanContext>())
+    const ScanContextPtr & stats = std::make_shared<ScanContext>(),
+    UInt8 gram_size = DefaultNGramBloomGramSize)
 {
+    NGramBloomColumnSizes indexed_columns;
+    for (const auto & [id, _] : file->getColumnStats())
+        indexed_columns.emplace(id, gram_size);
     NGramPredicates groups;
-    predicate->collectNGramPredicates(groups);
+    predicate->collectNGramPredicates(groups, indexed_columns);
     const auto bytes = ProfileEvents::get(ProfileEvents::DMFileNGramBloomReadBytes);
     const auto probes = ProfileEvents::get(ProfileEvents::DMFileNGramBloomPackProbes);
     const auto misses = ProfileEvents::get(ProfileEvents::DMFileNGramBloomPackMisses);
@@ -2436,6 +2445,65 @@ NGramFilterObservation observeNGramFilter(
 }
 } // namespace
 
+TEST_F(DMFileMetaV2Test, NGramBloomGramSizeAcrossRewrites)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("String"));
+    cols->push_back(label);
+    reload(cols);
+
+    const Attr attr{label.name, label.id, label.type};
+    const auto short_like = createLike(attr, Field(String("%针线%")), '\\');
+    const auto long_like = createLike(attr, Field(String("%针线中%")), '\\');
+    const auto either = std::vector<size_t>{0, 1};
+    const auto match = std::vector<size_t>{1};
+    for (UInt8 file_gram_size : {2, 3})
+    {
+        SCOPED_TRACE(file_gram_size);
+        dm_file = DMFile::create(
+            file_gram_size,
+            parent_path,
+            DMChecksumConfig{},
+            128 * 1024,
+            16 * 1024 * 1024,
+            NullspaceID,
+            DMFileFormat::V3);
+        auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, file_gram_size}});
+        writeNGramPack(*writer, label, 0, {""});
+        writeNGramPack(*writer, label, 1, {"针线中"});
+        writer->finalize();
+        const auto file = restoreDMFile();
+        const auto observe = [&](const RSOperatorPtr & like, UInt8 schema_gram_size) {
+            return observeNGramFilter(
+                dbContext(),
+                file,
+                like,
+                {},
+                {},
+                ReadTag::Query,
+                std::make_shared<ScanContext>(),
+                schema_gram_size);
+        };
+
+        const auto three = observe(short_like, 3);
+        EXPECT_EQ(three, (NGramFilterObservation{either, 0, 0, 0, 0}));
+        const auto two = observe(short_like, 2);
+        EXPECT_EQ(two.used_packs, file_gram_size == 2 ? match : either);
+        EXPECT_EQ(two.probes, file_gram_size == 2 ? 2U : 0U);
+        // Reuse this LIKE object under both schema snapshots. Mixed files can
+        // still contain a real match after DROP/ADD with a different gram size.
+        const auto same = observe(long_like, file_gram_size);
+        EXPECT_EQ(same.used_packs, match);
+        EXPECT_EQ(same.probes, 2U);
+        const auto changed = observe(long_like, file_gram_size == 3 ? 2 : 3);
+        EXPECT_EQ(changed.used_packs, either);
+        EXPECT_EQ(changed.probes, 0U);
+        EXPECT_EQ(changed.bytes, 35 + file->getConfiguration()->getChecksumHeaderLength());
+    }
+}
+CATCH
+
 TEST_F(DMFileMetaV2Test, NGramBloomCoverageAcrossWriterBudget)
 try
 {
@@ -2443,7 +2511,7 @@ try
     const ColumnDefine label(2, "label", typeFromString("String"));
     cols->push_back(label);
     reload(cols);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     constexpr size_t large_packs = 1100;
     // Leave 8 KiB of headroom after 1023 full-sized pack payloads. Larger
     // packs must be skipped while a later 8 KiB payload can still fit exactly.
@@ -2511,7 +2579,7 @@ try
     const ColumnDefine label(2, "label", typeFromString("Nullable(String)"));
     cols->push_back(label);
     reload(cols);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     for (Int64 i = 0; i < 49; ++i)
         writeNGramPack(*writer, label, i, {i == 48 ? "needle" : "ordinary"});
     writer->finalize();
@@ -2567,7 +2635,7 @@ try
     cols->push_back(tiny);
     cols->push_back(wide);
     reload(cols);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {tiny.id, wide.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{tiny.id, 3}, {wide.id, 3}});
     constexpr size_t packs = 16;
     std::mt19937_64 random(73969);
     for (size_t i = 0; i < packs; ++i)
@@ -2631,7 +2699,7 @@ try
     cols->push_back(common);
     cols->push_back(rare);
     reload(cols);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {common.id, rare.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{common.id, 3}, {rare.id, 3}});
     for (Int64 i = 0; i < 16; ++i)
     {
         auto block = DMTestEnv::prepareSimpleWriteBlock(i, i + 1, false);
@@ -2686,7 +2754,7 @@ try
     const ColumnDefine label(2, "label", typeFromString("String"));
     cols->push_back(label);
     reload(cols);
-    auto writer = ngramWriter(dm_file, *cols, dbContext(), {label.id});
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
     writeNGramPack(*writer, label, 0, {"abc"});
     writeNGramPack(*writer, label, 1, {"xyz"});
     writeNGramPack(*writer, label, 2, {"abc", "abc"});

@@ -18,6 +18,8 @@
 #include <Storages/DeltaMerge/Filter/RSOperator.h>
 #include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
 
+#include <mutex>
+
 namespace ProfileEvents
 {
 extern const Event DMFileNGramBloomPackProbes;
@@ -30,25 +32,26 @@ namespace DB::DM
 class Like : public ColCmpVal
 {
 public:
-    Like(const Attr & attr_, const Field & value_, char escape, bool has_lower_utf8_input_)
+    Like(const Attr & attr_, const Field & value_, char escape_, bool has_lower_utf8_input_)
         : ColCmpVal(attr_, value_)
         , has_lower_utf8_input(has_lower_utf8_input_)
-        , grams(NGramBloomFilter::compilePattern(value_.safeGet<String>(), escape))
+        , escape(escape_)
     {}
 
     String name() override { return "like"; }
 
     // LIKE does not use a min/max index.
     ColIds getColumnIDs() override { return {}; }
-    void collectNGramPredicates(NGramPredicates & result) const override
+    void collectNGramPredicates(NGramPredicates & result, const NGramBloomColumnSizes & columns) const override
     {
-        if (grams.empty())
+        const auto index = columns.find(attr.col_id);
+        if (index == columns.end() || !isSupportedNGramBloomGramSize(index->second) || gramsFor(index->second).empty())
             return;
         const auto it = std::find_if(result.begin(), result.end(), [&](const auto & group) {
             return group.col_id == attr.col_id;
         });
         if (it == result.end())
-            result.push_back({attr.col_id, {this}});
+            result.push_back({attr.col_id, index->second, {this}});
         else
             it->predicates.push_back(this);
     }
@@ -72,8 +75,10 @@ public:
         size_t start_pack,
         RSResults & results,
         const DataTypePtr & type,
-        const NGramBloomPacks & packs) const
+        const NGramBloomPacks & packs,
+        UInt8 gram_size) const
     {
+        const auto & grams = gramsFor(gram_size);
         if (grams.empty() || !attr.type || !type->equals(*attr.type) || start_pack > packs.size()
             || results.size() > packs.size() - start_pack)
             return {};
@@ -97,7 +102,23 @@ public:
 
 private:
     const bool has_lower_utf8_input;
-    const std::vector<UInt64> grams;
+    const char escape;
+    struct CompiledPattern
+    {
+        std::once_flag initialized;
+        std::vector<UInt64> grams;
+    };
+    mutable CompiledPattern bigram;
+    mutable CompiledPattern trigram;
+
+    const std::vector<UInt64> & gramsFor(UInt8 gram_size) const
+    {
+        auto & pattern = gram_size == 2 ? bigram : trigram;
+        std::call_once(pattern.initialized, [&] {
+            pattern.grams = NGramBloomFilter::compilePattern(value.safeGet<String>(), escape, gram_size);
+        });
+        return pattern.grams;
+    }
 };
 
 } // namespace DB::DM

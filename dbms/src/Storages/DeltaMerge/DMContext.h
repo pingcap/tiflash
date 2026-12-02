@@ -22,6 +22,7 @@
 #include <Storages/DeltaMerge/DMContext_fwd.h>
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
 #include <Storages/DeltaMerge/ScanContext_fwd.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 
 #include <memory>
 
@@ -58,7 +59,7 @@ struct DMContext : private boost::noncopyable
 
     const KeyspaceID keyspace_id;
     const TableID physical_table_id;
-    const ColIds ngram_bloom_columns;
+    const NGramBloomColumnSizes ngram_bloom_columns;
 
     /// The user-defined PK column. If multi-column PK, or no PK, it is 0.
     /// Note that user-defined PK will never be _tidb_rowid.
@@ -119,7 +120,7 @@ public:
         const DB::Settings & settings,
         const ScanContextPtr & scan_context_,
         const String & tracing_id_,
-        ColIds ngram_bloom_columns_ = {})
+        NGramBloomColumnSizes ngram_bloom_columns_ = {})
     {
         return std::shared_ptr<DMContext>(new DMContext(
             session_context_,
@@ -184,7 +185,7 @@ private:
         const DB::Settings & settings,
         const ScanContextPtr & scan_context_ = nullptr,
         const String & tracing_id_ = "",
-        ColIds ngram_bloom_columns_ = {});
+        NGramBloomColumnSizes ngram_bloom_columns_ = {});
 };
 
 } // namespace DM

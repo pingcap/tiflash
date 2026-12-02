@@ -127,7 +127,7 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPr
         if (!ngram_predicates.empty() && (read_tag == ReadTag::Query || read_tag == ReadTag::LMFilter))
         {
             auto candidates = result.countUsePack();
-            for (const auto & [col_id, predicates] : ngram_predicates)
+            for (const auto & [col_id, gram_size, predicates] : ngram_predicates)
             {
                 if (candidates == 0)
                     break;
@@ -144,7 +144,8 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPr
                     read_limiter,
                     &result.pack_res,
                     &read_bytes,
-                    single_plain ? &skipped_for_cost : nullptr);
+                    single_plain ? &skipped_for_cost : nullptr,
+                    gram_size);
                 if (skipped_for_cost)
                 {
                     ++scan_context->ngram_range_skips;
@@ -158,7 +159,7 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPr
                     const auto & type = dmfile->getColumnStat(col_id).type;
                     for (const auto * predicate : predicates)
                     {
-                        const auto count = predicate->refineCandidates(0, result.pack_res, type, *packs);
+                        const auto count = predicate->refineCandidates(0, result.pack_res, type, *packs, gram_size);
                         scan_context->ngram_probes += count.probes;
                         scan_context->ngram_skipped_packs += count.misses;
                         candidates -= count.misses;

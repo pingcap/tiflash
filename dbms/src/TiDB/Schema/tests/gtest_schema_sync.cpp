@@ -1939,6 +1939,8 @@ try
     };
     TiDB::IndexInfo idx;
     idx.id = 42;
+    const NGramBloomColumnSizes trigram{{col_id, 3}};
+    const NGramBloomColumnSizes bigram{{col_id, 2}};
     idx.idx_name = "ix_label";
     idx.index_type = 7;
     idx.idx_cols.emplace_back();
@@ -1947,8 +1949,8 @@ try
     idx.idx_cols.front().length = -1;
     definition.index_infos.push_back(idx);
     apply(SchemaActionType::AddNGramBloomIndex);
-    EXPECT_EQ(table->getTableInfo().getNGramBloomColumns(), DM::ColIds{col_id});
-    EXPECT_EQ(part_store->getNGramBloomColumns(), DM::ColIds{col_id});
+    EXPECT_EQ(table->getTableInfo().getNGramBloomColumns(), trigram);
+    EXPECT_EQ(part_store->getNGramBloomColumns(), trigram);
     auto persisted_cols = [&](const ManageableStoragePtr & storage) {
         const auto database = global_ctx.getDatabase(storage->getDatabaseName());
         const auto ast = database->getCreateTableQuery(global_ctx, storage->getTableName());
@@ -1956,7 +1958,15 @@ try
         const auto & field = typeid_cast<const ASTLiteral &>(*engine.arguments->children.at(1)).value;
         return TiDB::TableInfo(field.safeGet<String>(), NullspaceID).getNGramBloomColumns();
     };
-    EXPECT_EQ(persisted_cols(partition), DM::ColIds{col_id});
+    EXPECT_EQ(persisted_cols(partition), trigram);
+
+    // A change to gram size alone must update the logical table, partition writer, and local metadata.
+    definition.index_infos.back().ngram_gram_size = 2;
+    apply(SchemaActionType::AddNGramBloomIndex);
+    EXPECT_EQ(table->getTableInfo().getNGramBloomColumns(), bigram);
+    EXPECT_EQ(part_store->getNGramBloomColumns(), bigram);
+    EXPECT_EQ(persisted_cols(table), bigram);
+    EXPECT_EQ(persisted_cols(partition), bigram);
 
     definition.index_infos.back().idx_name = "renamed";
     apply(SchemaActionType::RenameIndex);
@@ -1966,7 +1976,7 @@ try
     EXPECT_TRUE(part_store->getNGramBloomColumns().empty());
     definition.index_infos.back().is_invisible = false;
     apply(SchemaActionType::AlterIndexVisibility);
-    EXPECT_EQ(part_store->getNGramBloomColumns(), DM::ColIds{col_id});
+    EXPECT_EQ(part_store->getNGramBloomColumns(), bigram);
 
     definition.index_infos.pop_back();
 #ifndef NDEBUG
@@ -1976,7 +1986,7 @@ try
         EXPECT_THROW(apply(SchemaActionType::DropIndex), DB::Exception);
     }
 #endif
-    EXPECT_EQ(persisted_cols(table), DM::ColIds{col_id});
+    EXPECT_EQ(persisted_cols(table), bigram);
     apply(SchemaActionType::DropIndex);
     EXPECT_TRUE(persisted_cols(table).empty());
     EXPECT_TRUE(persisted_cols(partition).empty());
@@ -1985,7 +1995,7 @@ try
     // A full refresh also handles indexes added while a replica was offline.
     definition.index_infos.push_back(idx);
     builder.syncAllSchema();
-    EXPECT_EQ(part_store->getNGramBloomColumns(), DM::ColIds{col_id});
+    EXPECT_EQ(part_store->getNGramBloomColumns(), trigram);
     // Replaying the ADD or a full sync with an unchanged definition needs no metadata write.
     FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
     SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });

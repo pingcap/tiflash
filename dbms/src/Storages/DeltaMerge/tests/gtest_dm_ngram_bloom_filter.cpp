@@ -61,6 +61,29 @@ TEST(NGramBloomFilterTest, TrigramsAndOnDiskHash)
     EXPECT_TRUE(payload.mayMatch({hash ^ (UInt64{1} << 4)}));
 }
 
+TEST(NGramBloomFilterTest, BigramsUseTwoNormalizedUnicodeScalars)
+{
+    const auto bigrams = [](std::string_view pattern) {
+        return NGramBloomFilter::compilePattern(pattern, '!', 2);
+    };
+    EXPECT_EQ(bigrams("ab"), (std::vector<UInt64>{0x836a9a4ad8b14e1aULL}));
+    EXPECT_TRUE(bigrams("%界%").empty());
+    EXPECT_TRUE(bigrams("%界_文%").empty());
+    EXPECT_EQ(bigrams("界_𐐀文"), bigrams("𐐨文"));
+    EXPECT_EQ(bigrams("a%Kb"), bigrams("kb"));
+    EXPECT_EQ(bigrams("a!_"), bigrams("A!_"));
+    EXPECT_EQ(bigrams("%界文字%").size(), 2U);
+    EXPECT_TRUE(NGramBloomFilter::compilePattern("needle", '!', 4).empty());
+    EXPECT_ANY_THROW(NGramBloomFilter(4));
+
+    NGramBloomFilter filter(2);
+    filter.add("甲针线乙");
+    filter.add("KB");
+    const auto payload = NGramBloomPayload::encode(filter);
+    EXPECT_TRUE(payload.mayMatch(bigrams("针线")));
+    EXPECT_TRUE(payload.mayMatch(bigrams("kb")));
+}
+
 TEST(NGramBloomFilterTest, EscapeAndWildcardBoundaries)
 {
     EXPECT_EQ(compile("ab_cd%ef_ghi"), compile("ghi"));
@@ -342,11 +365,14 @@ TEST(NGramBloomFilterTest, NecessaryGramsSurviveLiteralAndWildcardCombinations)
                 std::string row = first.text + middle.text + last.text + "!";
                 matcher->compile(pattern, '!');
                 ASSERT_TRUE(matcher->match(row.data(), row.size()));
-                NGramBloomFilter filter;
-                filter.add(row);
-                const auto grams = compile(pattern, '!');
-                EXPECT_TRUE(filter.mayMatch(grams));
-                EXPECT_TRUE(NGramBloomPayload::encode(filter).mayMatch(grams));
+                for (UInt8 gram_size : {2, 3})
+                {
+                    NGramBloomFilter filter(gram_size);
+                    filter.add(row);
+                    const auto grams = NGramBloomFilter::compilePattern(pattern, '!', gram_size);
+                    EXPECT_TRUE(filter.mayMatch(grams));
+                    EXPECT_TRUE(NGramBloomPayload::encode(filter).mayMatch(grams));
+                }
             }
 }
 } // namespace

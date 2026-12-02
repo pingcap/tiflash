@@ -73,7 +73,7 @@ T takeLE(std::string_view & data)
     return value;
 }
 
-String makeHeader(const DMFile & file, ColId column)
+String makeHeader(const DMFile & file, ColId column, UInt8 gram_size)
 {
     String header(magic);
     appendLE(header, layout);
@@ -84,13 +84,13 @@ String makeHeader(const DMFile & file, ColId column)
     appendLE<UInt32>(header, file.keyspaceId());
     appendLE<UInt64>(header, column);
     appendLE<UInt16>(header, file.getPacks());
-    appendLE<UInt8>(header, NGramBloomFilter::GramSize);
+    appendLE<UInt8>(header, gram_size);
     appendLE(header, city_hash_double_hashing);
     appendLE(header, tidb_unicode_lower);
     return header;
 }
 
-void checkHeader(std::string_view data, const DMFile & file, ColId column)
+UInt8 checkHeader(std::string_view data, const DMFile & file, ColId column)
 {
     RUNTIME_CHECK(data.starts_with(magic));
     data.remove_prefix(magic.size());
@@ -100,10 +100,11 @@ void checkHeader(std::string_view data, const DMFile & file, ColId column)
     RUNTIME_CHECK(takeLE<UInt32>(data) == file.keyspaceId());
     RUNTIME_CHECK(takeLE<UInt64>(data) == static_cast<UInt64>(column));
     RUNTIME_CHECK(takeLE<UInt16>(data) == file.getPacks());
-    RUNTIME_CHECK(takeLE<UInt8>(data) == NGramBloomFilter::GramSize);
+    const auto gram_size = takeLE<UInt8>(data);
     RUNTIME_CHECK(takeLE<UInt8>(data) == city_hash_double_hashing);
     RUNTIME_CHECK(takeLE<UInt8>(data) == tidb_unicode_lower);
     RUNTIME_CHECK(data.empty());
+    return gram_size;
 }
 
 UInt64 payloadChecksum(const NGramBloomPayload & payload)
@@ -219,11 +220,14 @@ std::shared_ptr<const NGramBloomPacks> readSummary(
     ColId column,
     const SummaryReader & reader,
     size_t file_size,
-    const RSResults * candidates)
+    const RSResults * candidates,
+    UInt8 expected_gram_size)
 {
     size_t offset = 0;
     const auto header_bytes = reader.readMetadata(offset, header_size);
-    checkHeader(header_bytes, file, column);
+    // A DROP/ADD can change the gram size while immutable files still hold the previous definition.
+    if (checkHeader(header_bytes, file, column) != expected_gram_size)
+        return {};
     const auto & stats = file.getPackStats();
     const auto directory_size = directorySize(stats.size());
     RUNTIME_CHECK(directory_size <= max_directory_bytes);
@@ -302,7 +306,7 @@ void DMFileWriter::addNGramBloomPack(ColId col_id, const IColumn & column)
     auto & pack = index.packs.emplace_back();
     if (index.retained_bytes == max_payload_bytes)
         return;
-    NGramBloomFilter scratch;
+    NGramBloomFilter scratch(index.gram_size);
     for (size_t row = 0; row < column.size() && scratch.covered; ++row)
         if (!column.isNullAt(row))
             scratch.add(column.getDataAt(row).toStringView());
@@ -334,7 +338,7 @@ void DMFileWriter::writeNGramBloomFilters()
         RUNTIME_CHECK(index.packs.size() == stats.size());
         const auto & config = *dmfile->getConfiguration();
         RUNTIME_CHECK(config.getChecksumFrameLength() > 0);
-        const auto header = makeHeader(*dmfile, col_id);
+        const auto header = makeHeader(*dmfile, col_id, index.gram_size);
         String directory;
         directory.reserve(directorySize(stats.size()));
         for (size_t i = 0; i < stats.size(); ++i)
@@ -380,16 +384,18 @@ std::shared_ptr<const NGramBloomPacks> DMFile::loadNGramBloomFilter(
     const ReadLimiterPtr & read_limiter,
     const RSResults * candidates,
     UInt64 * bytes_read,
-    bool * skipped_for_cost) const
+    bool * skipped_for_cost,
+    UInt8 expected_gram_size) const
 {
     if (skipped_for_cost)
         *skipped_for_cost = false;
     // NGram Bloom summaries belong to local classic DMFiles. Disaggregated S3
     // files and files beyond the pack-count field take the ordinary read path.
     const auto & config = getConfiguration();
-    if (!useMetaV2() || !config || config->getChecksumAlgorithm() == ChecksumAlgo::None
-        || config->getChecksumFrameLength() == 0 || !isColumnExist(col_id)
-        || S3::S3FilenameView::fromKeyWithPrefix(parentPath()).isValid() || getPacks() > max_packs)
+    if (!isSupportedNGramBloomGramSize(expected_gram_size) || !useMetaV2() || !config
+        || config->getChecksumAlgorithm() == ChecksumAlgo::None || config->getChecksumFrameLength() == 0
+        || !isColumnExist(col_id) || S3::S3FilenameView::fromKeyWithPrefix(parentPath()).isValid()
+        || getPacks() > max_packs)
         return {};
     if (candidates
         && (candidates->size() != getPacks()
@@ -423,7 +429,7 @@ std::shared_ptr<const NGramBloomPacks> DMFile::loadNGramBloomFilter(
             file_meta.encryptionMergedPath(info.number),
             read_limiter);
         SummaryReader reader(std::move(file), info, *config, bytes_read);
-        return readSummary(*this, col_id, reader, info.size, candidates);
+        return readSummary(*this, col_id, reader, info.size, candidates, expected_gram_size);
     }
     catch (...)
     {

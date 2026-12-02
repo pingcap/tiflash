@@ -193,7 +193,7 @@ try
     const auto ngram_columns = [&](const tipb::Expr & expr, bool enabled = true) {
         auto op = parse(expr, enabled);
         DM::NGramPredicates groups;
-        op->collectNGramPredicates(groups);
+        op->collectNGramPredicates(groups, {{columns[0].id, 3}});
         DM::ColIds ids;
         for (const auto & group : groups)
             ids.push_back(group.col_id);
@@ -203,10 +203,10 @@ try
         auto op = parse(expr);
         auto results = op->roughCheck(start, count, {});
         DM::NGramPredicates groups;
-        op->collectNGramPredicates(groups);
+        op->collectNGramPredicates(groups, {{columns[0].id, 3}});
         for (const auto & group : groups)
             for (const auto * predicate : group.predicates)
-                predicate->refineCandidates(start, results, summary_type, packs);
+                predicate->refineCandidates(start, results, summary_type, packs, group.gram_size);
         return results;
     };
     const auto some = DM::RSResult::SomeNull;
@@ -249,7 +249,7 @@ try
     const auto expect_lower_utf8 = [&](const tipb::Expr & expr, bool expected) {
         const auto op = parse(expr);
         DM::NGramPredicates groups;
-        op->collectNGramPredicates(groups);
+        op->collectNGramPredicates(groups, {{columns[0].id, 3}});
         ASSERT_EQ(groups.size(), 1);
         ASSERT_EQ(groups.front().predicates.size(), 1);
         EXPECT_EQ(groups.front().predicates.front()->hasLowerUTF8Input(), expected);

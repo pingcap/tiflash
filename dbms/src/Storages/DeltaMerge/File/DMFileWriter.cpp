@@ -71,10 +71,10 @@ DMFileWriter::DMFileWriter(
         bool do_index = cd.id == EXTRA_HANDLE_COLUMN_ID || type->isInteger() || type->isDateOrDateTime();
 
         addStreams(cd.id, cd.type, do_index);
-        if (can_write_ngram && type->getTypeId() == TypeIndex::String
-            && std::find(options.ngram_bloom_columns.begin(), options.ngram_bloom_columns.end(), cd.id)
-                != options.ngram_bloom_columns.end())
-            ngram_indexes.try_emplace(cd.id);
+        const auto index = options.ngram_bloom_columns.find(cd.id);
+        if (can_write_ngram && type->getTypeId() == TypeIndex::String && index != options.ngram_bloom_columns.end()
+            && isSupportedNGramBloomGramSize(index->second))
+            ngram_indexes.try_emplace(cd.id, index->second);
         dmfile->meta->getColumnStats().emplace(
             cd.id,
             ColumnStat{

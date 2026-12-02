@@ -39,6 +39,7 @@
 #include <Storages/KVStore/MultiRaft/Disagg/CheckpointIngestInfo.h>
 #include <Storages/Page/PageStorage_fwd.h>
 #include <Storages/TableNameMeta.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 #include <TiDB/Schema/TiDB_fwd.h>
 
 #include <queue>
@@ -313,7 +314,7 @@ private:
         LocalIndexInfosPtr local_index_infos_,
         const Settings & settings_ = EMPTY_SETTINGS,
         ThreadPool * thread_pool = nullptr,
-        ColIds ngram_bloom_columns_ = {});
+        NGramBloomColumnSizes ngram_bloom_columns_ = {});
 
 public:
     static DeltaMergeStorePtr create(
@@ -332,7 +333,7 @@ public:
         LocalIndexInfosPtr local_index_infos_,
         const Settings & settings_ = EMPTY_SETTINGS,
         ThreadPool * thread_pool = nullptr,
-        ColIds ngram_bloom_columns_ = {});
+        NGramBloomColumnSizes ngram_bloom_columns_ = {});
 
     ~DeltaMergeStore();
 
@@ -601,7 +602,7 @@ public:
         bool keep_order,
         const PushDownFilterPtr & filter);
 
-    ColIds getNGramBloomColumns() const;
+    NGramBloomColumnSizes getNGramBloomColumns() const;
 
     // Get a snap of local_index_infos for checking.
     // Note that this is just a shallow copy of `local_index_infos`, do not
@@ -1012,7 +1013,7 @@ public:
     // Compares to the lightweight RoughSet Indexes, these indexes require lot
     // of resources to build, so they will be built in separated background pool.
     LocalIndexInfosPtr local_index_infos;
-    ColIds ngram_bloom_columns;
+    NGramBloomColumnSizes ngram_bloom_columns;
     mutable std::shared_mutex mtx_local_index_infos;
 
     struct DMFileIDToSegmentIDs

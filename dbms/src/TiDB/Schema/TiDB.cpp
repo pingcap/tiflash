@@ -901,6 +901,8 @@ try
     json->set("idx_cols", cols_array);
     json->set("state", static_cast<Int32>(state));
     json->set("index_type", index_type);
+    if (isNGramBloom() && ngram_gram_size != 0)
+        json->set("ngram_gram_size", ngram_gram_size);
     json->set("is_unique", is_unique);
     json->set("is_primary", is_primary);
     json->set("is_invisible", is_invisible);
@@ -945,6 +947,13 @@ try
 
     state = static_cast<SchemaState>(json->getValue<Int32>("state"));
     index_type = json->getValue<Int32>("index_type");
+    ngram_gram_size = 0;
+    if (isNGramBloom() && json->has("ngram_gram_size"))
+    {
+        // A malformed or out-of-range value disables this column's summary.
+        const auto value = json->get("ngram_gram_size");
+        ngram_gram_size = value.isInteger() && !value.isBoolean() ? json->optValue<Int64>("ngram_gram_size", -1) : -1;
+    }
     is_unique = json->getValue<bool>("is_unique");
     is_primary = json->getValue<bool>("is_primary");
     if (json->has("is_invisible"))
@@ -1286,9 +1295,9 @@ const ColumnInfo & TableInfo::getColumnInfo(const ColumnID id) const
         DB::ErrorCodes::LOGICAL_ERROR);
 }
 
-std::vector<ColumnID> TableInfo::getNGramBloomColumns() const
+DB::NGramBloomColumnSizes TableInfo::getNGramBloomColumns() const
 {
-    std::vector<ColumnID> ids;
+    DB::NGramBloomColumnSizes result;
     for (const auto & idx : index_infos)
     {
         if (!idx.isNGramBloom() || idx.state != StatePublic || idx.is_invisible || idx.idx_cols.size() != 1)
@@ -1297,11 +1306,17 @@ std::vector<ColumnID> TableInfo::getNGramBloomColumns() const
         if (ref.length != -1 || ref.offset < 0 || static_cast<size_t>(ref.offset) >= columns.size())
             continue;
         const auto & column = columns[ref.offset];
-        if (column.name == ref.name && column.id > 0 && !column.hasGeneratedColumnFlag()
-            && std::find(ids.begin(), ids.end(), column.id) == ids.end())
-            ids.emplace_back(column.id);
+        if (column.name != ref.name || column.id <= 0 || column.hasGeneratedColumnFlag())
+            continue;
+        const auto configured_size = idx.ngram_gram_size == 0 ? DB::DefaultNGramBloomGramSize : idx.ngram_gram_size;
+        const UInt8 size = DB::isSupportedNGramBloomGramSize(configured_size) ? static_cast<UInt8>(configured_size) : 0;
+        const auto [it, inserted] = result.try_emplace(column.id, size);
+        // A DMFile has one summary per column. Keep conflicting definitions disabled in either order.
+        if (!inserted && it->second != size)
+            it->second = 0;
     }
-    return ids;
+    std::erase_if(result, [](const auto & column) { return column.second == 0; });
+    return result;
 }
 
 std::optional<std::reference_wrapper<const ColumnInfo>> TableInfo::getPKHandleColumn() const

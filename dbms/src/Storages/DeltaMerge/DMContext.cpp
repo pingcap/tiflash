@@ -42,7 +42,7 @@ DMContext::DMContext(
     const DB::Settings & settings,
     const ScanContextPtr & scan_context_,
     const String & tracing_id_,
-    ColIds ngram_bloom_columns_)
+    NGramBloomColumnSizes ngram_bloom_columns_)
     : global_context(session_context_.getGlobalContext()) // always save the global context
     , path_pool(path_pool_)
     , storage_pool(storage_pool_)

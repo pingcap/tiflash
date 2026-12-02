@@ -195,9 +195,50 @@ TEST(TiDBTableInfoTest, NGramBloomColumns)
     TableInfo table(json, NullspaceID);
     ASSERT_EQ(table.index_infos.size(), 1);
     ASSERT_EQ(table.index_infos.front().idx_name, "only_bloom");
-    EXPECT_EQ(TableInfo(table.serialize(), NullspaceID).getNGramBloomColumns(), std::vector<ColumnID>{2});
+    const NGramBloomColumnSizes trigram{{2, 3}};
+    const NGramBloomColumnSizes bigram{{2, 2}};
+    auto round_trip = [](const TableInfo & info) {
+        return TableInfo(info.serialize(), NullspaceID);
+    };
+    EXPECT_EQ(round_trip(table).getNGramBloomColumns(), trigram);
 
     auto & index = table.index_infos.front();
+    for (const Int64 size : {0, 2, 3, 1, 259, -1})
+    {
+        auto index_json = index.getJSONObject();
+        index_json->set("ngram_gram_size", size);
+        index.deserialize(index_json);
+        const auto restored = round_trip(table);
+        ASSERT_EQ(restored.index_infos.size(), 1);
+        EXPECT_EQ(restored.index_infos.front().ngram_gram_size, size);
+        if (size == 0 || size == 3)
+            EXPECT_EQ(restored.getNGramBloomColumns(), trigram);
+        else if (size == 2)
+            EXPECT_EQ(restored.getNGramBloomColumns(), bigram);
+        else
+            EXPECT_TRUE(restored.getNGramBloomColumns().empty());
+    }
+    for (const auto & value : {Poco::Dynamic::Var("two"), Poco::Dynamic::Var(false), Poco::Dynamic::Var()})
+    {
+        auto malformed = index.getJSONObject();
+        malformed->set("ngram_gram_size", value);
+        index.deserialize(malformed);
+        EXPECT_TRUE(round_trip(table).getNGramBloomColumns().empty());
+    }
+    index.ngram_gram_size = 2;
+
+    auto duplicate = table;
+    duplicate.index_infos.emplace_back(index);
+    EXPECT_EQ(duplicate.getNGramBloomColumns(), bigram);
+    for (Int64 other_size : {3, 259})
+    {
+        duplicate.index_infos.front().ngram_gram_size = other_size;
+        EXPECT_TRUE(duplicate.getNGramBloomColumns().empty());
+        std::swap(duplicate.index_infos.front(), duplicate.index_infos.back());
+        EXPECT_TRUE(duplicate.getNGramBloomColumns().empty());
+        std::swap(duplicate.index_infos.front(), duplicate.index_infos.back());
+    }
+
     index.state = TiDB::StateWriteOnly;
     EXPECT_TRUE(table.getNGramBloomColumns().empty());
     index.state = TiDB::StatePublic;

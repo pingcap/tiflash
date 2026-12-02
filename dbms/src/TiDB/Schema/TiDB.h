@@ -20,6 +20,7 @@
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/StorageEngineType.h>
 #include <Storages/KVStore/Types.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 #include <TiDB/Schema/TiDBTypes.h>
 #include <TiDB/Schema/TiDB_fwd.h>
 #include <TiDB/Schema/VectorIndex.h>
@@ -257,6 +258,7 @@ struct IndexInfo
     std::vector<IndexColumnInfo> idx_cols;
     SchemaState state = StatePublic;
     Int32 index_type = -1;
+    Int64 ngram_gram_size = 0; // Zero or an absent field denotes the legacy trigram index.
     bool is_unique = false;
     bool is_primary = false;
     bool is_invisible = false;
@@ -316,7 +318,7 @@ struct TableInfo
     // The TiFlash replica info persisted by TiDB
     TiFlashReplicaInfo replica_info;
 
-    std::vector<ColumnID> getNGramBloomColumns() const;
+    DB::NGramBloomColumnSizes getNGramBloomColumns() const;
     ColumnID getColumnID(const String & name) const;
     String getColumnName(ColumnID id) const;
     KeyspaceID getKeyspaceID() const;

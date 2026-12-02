@@ -124,7 +124,7 @@ public:
         CompressionSettings compression_settings;
         size_t min_compress_block_size{};
         size_t max_compress_block_size{};
-        ColIds ngram_bloom_columns;
+        NGramBloomColumnSizes ngram_bloom_columns;
 
         Options() = default;
 
@@ -132,7 +132,7 @@ public:
             CompressionSettings compression_settings_,
             size_t min_compress_block_size_,
             size_t max_compress_block_size_,
-            ColIds ngram_bloom_columns_ = {})
+            NGramBloomColumnSizes ngram_bloom_columns_ = {})
             : compression_settings(compression_settings_)
             , min_compress_block_size(min_compress_block_size_)
             , max_compress_block_size(max_compress_block_size_)
@@ -182,6 +182,10 @@ private:
     ColumnStreams column_streams;
     struct NGramColumnIndex
     {
+        explicit NGramColumnIndex(UInt8 gram_size_)
+            : gram_size(gram_size_)
+        {}
+        UInt8 gram_size;
         size_t retained_bytes = 0;
         size_t framed_payload_bytes = 0;
         // An empty payload marks an uncovered pack. A covered empty Bloom uses one zero byte.

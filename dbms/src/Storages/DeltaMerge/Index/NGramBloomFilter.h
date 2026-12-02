@@ -15,6 +15,7 @@
 #pragma once
 
 #include <Core/Types.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 
 #include <array>
 #include <memory>
@@ -28,7 +29,6 @@ namespace DB::DM
 /// Scratch bitmap for building one DMFile pack with seven hash probes.
 struct NGramBloomFilter
 {
-    static constexpr size_t GramSize = 3;
     static constexpr size_t HashCount = 7;
     static constexpr size_t Bytes = 16 * 1024;
     static constexpr size_t MaxValueBytes = 1024 * 1024;
@@ -36,8 +36,12 @@ struct NGramBloomFilter
     // 50% pass probability even with 16 distinct missing grams and 7 probes.
     static constexpr size_t NearSaturationZeroBits = 808;
 
+    explicit NGramBloomFilter(UInt8 gram_size_ = DefaultNGramBloomGramSize);
     void add(std::string_view value);
-    static std::vector<UInt64> compilePattern(std::string_view pattern, char escape);
+    static std::vector<UInt64> compilePattern(
+        std::string_view pattern,
+        char escape,
+        UInt8 gram_size = DefaultNGramBloomGramSize);
     bool mayMatch(const std::vector<UInt64> & grams) const;
     const auto & bitmap() const { return bits; }
 
@@ -45,6 +49,7 @@ struct NGramBloomFilter
 
 private:
     friend struct NGramBloomPayload;
+    UInt8 gram_size;
     std::array<UInt8, Bytes> bits{};
     // Construction-only occupancy at the original (unfolded) size.
     UInt32 set_bits = 0;

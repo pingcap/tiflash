@@ -3772,10 +3772,7 @@ BlockInputStreamPtr Segment::getBitmapFilterInputStream(
     if (!indexed_columns.empty() && filter && filter->rs_operator)
     {
         NGramPredicates requested;
-        filter->rs_operator->collectNGramPredicates(requested);
-        std::erase_if(requested, [&](const auto & group) {
-            return std::find(indexed_columns.begin(), indexed_columns.end(), group.col_id) == indexed_columns.end();
-        });
+        filter->rs_operator->collectNGramPredicates(requested, indexed_columns);
         if (!requested.empty())
             pack_filters = loadDMFilePackFilters(
                 segment_snap->stable->getDMFiles(),

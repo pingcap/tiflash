@@ -225,7 +225,7 @@ DeltaMergeStore::DeltaMergeStore(
     LocalIndexInfosPtr local_index_infos_,
     const Settings & settings_,
     ThreadPool * thread_pool,
-    ColIds ngram_bloom_columns_)
+    NGramBloomColumnSizes ngram_bloom_columns_)
     : global_context(db_context.getGlobalContext())
     , path_pool(std::make_shared<StoragePathPool>(
           global_context.getPathPool().withTable(db_name_, table_name_, data_path_contains_database_name)))
@@ -347,7 +347,7 @@ DeltaMergeStorePtr DeltaMergeStore::create(
     LocalIndexInfosPtr local_index_infos_,
     const Settings & settings_,
     ThreadPool * thread_pool,
-    ColIds ngram_bloom_columns_)
+    NGramBloomColumnSizes ngram_bloom_columns_)
 {
     auto * store = new DeltaMergeStore(
         db_context,
@@ -2055,7 +2055,7 @@ void DeltaMergeStore::applySchemaChanges(TiDB::TableInfo & table_info)
     applyLocalIndexChange(table_info);
 }
 
-ColIds DeltaMergeStore::getNGramBloomColumns() const
+NGramBloomColumnSizes DeltaMergeStore::getNGramBloomColumns() const
 {
     if (!global_context.getSharedContextDisagg()->notDisaggregatedMode())
         return {};
