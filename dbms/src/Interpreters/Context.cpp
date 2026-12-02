@@ -662,17 +662,11 @@ Poco::Util::AbstractConfiguration & Context::getConfigRef() const
 void Context::setUsersConfig(const ConfigurationPtr & config)
 {
     auto lock = getLock();
-<<<<<<< HEAD
-    shared->users_config = config;
-    // parse "users.*"
-    shared->security_manager->loadFromConfig(*shared->users_config);
-=======
     auto candidate = config;
     const auto limits
         = parseColumnarRssLimits(*shared, candidate.get(), shared->server_info ? &*shared->server_info : nullptr);
-    // Install built-in "default" user (legacy users / users.* are ignored).
+    // parse "users.*"
     shared->security_manager->loadFromConfig(*candidate);
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
     // parse "quotas.*"
     shared->quotas.loadFromConfig(*candidate);
     shared->users_config = std::move(candidate);
