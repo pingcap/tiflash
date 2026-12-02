@@ -870,8 +870,6 @@ async fn request_snapshot_from_leader(
                 }
                 let elapsed = start.saturating_elapsed_secs();
                 let snap_bytes = delegate_resp.get_snapshot();
-                let mut cs = kvenginepb::ChangeSet::default();
-                cs.merge_from_bytes(&snap_bytes).unwrap();
                 info!(
                     "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
                     tag,
@@ -881,7 +879,10 @@ async fn request_snapshot_from_leader(
                     delegate_resp.get_mem_table_data().len(),
                     snap_bytes.len(),
                     elapsed,
+<<<<<<< HEAD
                     cs.get_snapshot(),
+=======
+>>>>>>> 0f6a7903c7 (columnar: reuse the constructed snapshot sequence in the columnar hub (#11385))
                 );
 
                 let prepare_type =
@@ -916,20 +917,27 @@ async fn request_snapshot_from_leader(
                     &tag,
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
-                    &snap_bytes,
+                    snap_bytes,
                     memory_limiter,
                 )
                 .await?;
+                debug!(
+                    "{} request_snapshot_from_leader, start_ts: {}, meta_seq: {}, write_seq: {}",
+                    tag,
+                    start_ts,
+                    snap.get_meta_seq(),
+                    delegate_resp.get_mem_table_sequence(),
+                );
                 touch_snapshot_schema_file_cache_keyspace(&schema_file_cache_state, tables);
                 // Fill cache if not hit.
                 if !cache_valid && server_supports_snap_cache {
                     snap_cache.insert(
                         SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
-                        SnapCacheEntry {
-                            snap: snap_data,
-                            meta_seq: cs.get_sequence(),
-                            write_seq: delegate_resp.get_mem_table_sequence(),
-                        },
+                        SnapCacheEntry::from_snapshot(
+                            &snap,
+                            delegate_resp.get_mem_table_sequence(),
+                            snap_data,
+                        ),
                     );
                 }
                 return Ok(snap);
@@ -1062,6 +1070,10 @@ pub struct SnapCacheEntry {
 }
 
 impl SnapCacheEntry {
+    fn from_snapshot(snapshot: &SnapAccess, mem_table_sequence: u64, response: Bytes) -> Self {
+        Self::new(snapshot.get_meta_seq(), mem_table_sequence, response)
+    }
+
     pub fn new(meta_seq: u64, write_seq: u64, snap: Bytes) -> Self {
         Self {
             snap,
@@ -1520,6 +1532,29 @@ mod tests {
             Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
         SnapAccess::new(&shard)
+    }
+
+    #[test]
+    fn remote_snapshot_preserves_change_set_sequence_for_cache_validation() {
+        let (start, end) = ApiV2::get_txn_keyspace_range(1);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_sequence(73);
+        let snapshot = change_set.mut_snapshot();
+        snapshot.set_outer_start(start.to_vec());
+        snapshot.set_outer_end(end.to_vec());
+        snapshot.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+        snapshot.set_data_sequence(61);
+        let shard = kvengine::Shard::new_for_ingest(
+            0,
+            &change_set,
+            Arc::new(kvengine::Options::default()),
+            &MasterKey::new(&[1; 32]),
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        let restored = SnapAccess::new(&shard);
+        let entry = SnapCacheEntry::from_snapshot(&restored, 89, Bytes::from_static(b"response"));
+        assert_eq!(entry.meta_seq, change_set.get_sequence());
+        assert_eq!(entry.write_seq, 89);
     }
 
     #[tokio::test]
