@@ -182,6 +182,10 @@ struct RNColumnarReaderSharedContext
     LoggerPtr log;
     ColumnarCancellationPtr cancellation;
     PipelineExecutorContext * exec_context = nullptr;
+    ColumnarRssAdmission * rss_admission = &columnar_rss_admission;
+#ifdef DBMS_PUBLIC_GTEST
+    std::function<ColumnarReaderPtr()> create_reader_for_test;
+#endif
     const Context * context = nullptr;
     UInt64 start_ts = 0;
     DM::ColumnDefinesPtr column_defines;
@@ -584,6 +588,7 @@ void StorageDisaggregated::filterConditionsWithPushedDownFilters(
 
 BlockInputStreams StorageDisaggregated::readThroughColumnar(const Context & context, unsigned num_streams)
 {
+    columnar_rss_admission.check("columnar range planning");
     DAGPipeline pipeline;
     const UInt64 start_ts = sender_target_mpp_task_id.gather_id.query_id.start_ts;
     auto [remote_table_ranges, region_num] = buildRemoteTableRanges();
@@ -628,6 +633,7 @@ void StorageDisaggregated::readThroughColumnar(
     const Context & context,
     unsigned num_streams)
 {
+    columnar_rss_admission.check("columnar range planning");
     const UInt64 start_ts = sender_target_mpp_task_id.gather_id.query_id.start_ts;
     auto [remote_table_ranges, region_num] = buildRemoteTableRanges();
     auto read_columnar_tasks = RNColumnarReadTask::buildColumnarReadTaskWithBackoff(
@@ -1090,12 +1096,17 @@ void RNColumnarReadTask::replaceReaderWork(
 #ifdef DBMS_PUBLIC_GTEST
 RNColumnarReadTaskPtr RNColumnarReadTask::createForCancellationTest(
     ColumnarCancellationPtr cancellation,
-    PipelineExecutorContext * exec_context)
+    PipelineExecutorContext * exec_context,
+    ColumnarRssAdmission * rss_admission,
+    std::function<ColumnarReaderPtr()> create_reader)
 {
     auto shared = std::make_shared<RNColumnarReaderSharedContext>();
     shared->log = Logger::get("columnar_cancel_test");
     shared->cancellation = std::move(cancellation);
     shared->exec_context = exec_context;
+    if (rss_admission)
+        shared->rss_admission = rss_admission;
+    shared->create_reader_for_test = std::move(create_reader);
     return std::make_shared<RNColumnarReadTask>(
         std::vector<RNColumnarReaderPlan>{{1, 1, 1, {}}, {2, 1, 1, {}}},
         1,
@@ -1119,15 +1130,37 @@ ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(
     const RNColumnarReaderWorkPtr & reader_work,
     const ColumnarCancellationPtr & cancellation_)
 {
+    return tryCreateColumnarReaderWithBackoff(reader_work, cancellation_, false).value();
+}
+
+std::optional<ColumnarReaderPtr> RNColumnarReadTask::tryCreateColumnarReaderWithBackoff(
+    const RNColumnarReaderWorkPtr & reader_work,
+    const ColumnarCancellationPtr & cancellation_,
+    bool speculative)
+{
     const auto & cancellation = cancellation_ ? cancellation_ : getCancellation();
     RUNTIME_CHECK(reader_work != nullptr);
     pingcap::kv::Backoffer bo(pingcap::kv::copNextMaxBackoff);
+    const auto admit = [&](const char * operation) {
+        if (speculative)
+            return !shared_reader_context->rss_admission->isBlocked();
+        shared_reader_context->rss_admission->check(operation);
+        return true;
+    };
     while (true)
     {
         SYNC_FOR("columnar_reader_create");
         cancellation->check();
+        // Check at each attempt, including after region backoff. Speculative pressure is
+        // deferral, not a cached failure; on-demand work must report its own rejection.
+        if (!admit("columnar reader creation"))
+            return std::nullopt;
         try
         {
+#ifdef DBMS_PUBLIC_GTEST
+            if (shared_reader_context->create_reader_for_test)
+                return shared_reader_context->create_reader_for_test();
+#endif
             const auto & reader_plan = reader_work->plan;
             LOG_INFO(
                 getLog(),
@@ -1142,6 +1175,8 @@ ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(
             if (e.status == RegionException::RegionReadStatus::EPOCH_NOT_MATCH
                 || e.status == RegionException::RegionReadStatus::NOT_FOUND)
             {
+                if (!admit("columnar reader replanning"))
+                    return std::nullopt;
                 try
                 {
                     // Replan only the key ranges owned by this failed work. Dropping the stale
@@ -1284,13 +1319,12 @@ void RNColumnarReadTask::prefetchReaderWork(const RNColumnarReaderWorkPtr & read
     // materialization inline so no detached work can outlive Context.
     if (!shared_reader_context->exec_context)
         return;
+    if (shared_reader_context->rss_admission->isBlocked())
+        return;
 
-    {
-        auto guard = std::lock_guard(reader_work->mutex);
-        if (reader_work->state != RNColumnarReaderMaterializeState::NotStarted)
-            return;
-        reader_work->state = RNColumnarReaderMaterializeState::Creating;
-    }
+    std::lock_guard launch_guard(reader_work->mutex);
+    if (reader_work->state != RNColumnarReaderMaterializeState::NotStarted)
+        return;
 
     LOG_INFO(getLog(), "materialize columnar reader asynchronously, region_id={}", reader_work->plan.region_id);
     struct PrefetchLifetime
@@ -1320,14 +1354,17 @@ void RNColumnarReadTask::prefetchReaderWork(const RNColumnarReaderWorkPtr & read
         const auto & reader_work = lifetime->work;
         try
         {
-            auto reader = self->createColumnarReaderWithBackoff(reader_work);
+            auto reader = self->tryCreateColumnarReaderWithBackoff(reader_work, nullptr, true);
             {
                 auto guard = std::lock_guard(reader_work->mutex);
                 if (reader_work->state == RNColumnarReaderMaterializeState::Consumed)
                     return;
-                reader_work->reader.emplace(std::move(reader));
+                reader_work->reader.reset();
+                if (reader)
+                    reader_work->reader.emplace(std::move(reader.value()));
                 reader_work->exception = nullptr;
-                reader_work->state = RNColumnarReaderMaterializeState::Ready;
+                reader_work->state = reader_work->reader ? RNColumnarReaderMaterializeState::Ready
+                                                         : RNColumnarReaderMaterializeState::NotStarted;
             }
         }
         catch (...)
@@ -1343,6 +1380,7 @@ void RNColumnarReadTask::prefetchReaderWork(const RNColumnarReaderWorkPtr & read
         }
         reader_work->cv.notify_all();
     });
+    reader_work->state = RNColumnarReaderMaterializeState::Creating;
 }
 
 std::optional<RNColumnarReaderWorkPtr> RNColumnarReadTask::tryAcquireReaderWork()
@@ -1416,6 +1454,7 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTaskWith
         cancellation->check();
         try
         {
+            columnar_rss_admission.check("columnar reader planning");
             tasks = RNColumnarReadTask::buildColumnarReadTask(
                 log,
                 context,
@@ -1493,6 +1532,7 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTask(
         if (enable_bucket_parallel)
         {
             ColumnarCancellation::Scope scope(*shared_reader_context->cancellation);
+            columnar_rss_admission.check("columnar bucket lookup");
             auto bucket_keys = getRegionBucketKeysFromColumnar(context, plan.region_id, plan.region_ver_id.ver);
             shared_reader_context->cancellation->check();
             auto split_result = splitRangesByBucketKeys(plan.physical_table_ranges, bucket_keys);
@@ -1876,6 +1916,7 @@ void RNColumnarInputStream::updateColumnAvgValueSizeHint(
 
 Block RNColumnarInputStream::readLateMaterializedBlock()
 {
+    columnar_rss_admission.check("columnar early block read");
     Stopwatch w{CLOCK_MONOTONIC_COARSE};
     const auto early_column_ids = task->getLateMaterializationEarlyColumnIDs();
     const std::vector<Int64> encoded_ids(early_column_ids.begin(), early_column_ids.end());
@@ -1921,6 +1962,7 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
             || early_column_ids.find(column.column_id) == early_column_ids.end())
             continue;
         (void)w.elapsedSecondsFromLastTime();
+        columnar_rss_admission.check("columnar early column read");
         auto col_data
             = late_materialization_interfaces->fn_read_early_column(reader.value(), batch_id, column.column_id);
         duration_read_sec += w.elapsedSecondsFromLastTime();
@@ -1982,6 +2024,8 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
         selection_data = reinterpret_cast<const char *>(selection->data());
         selection_size = selection->size();
     }
+    if (any_selected)
+        columnar_rss_admission.check("columnar late materialization");
     const auto selected_rows = late_materialization_interfaces->fn_materialize_selected(
         reader.value(),
         batch_id,
@@ -2075,6 +2119,7 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
         // serialization. Keep that work in read_cost; only the C++ decode below
         // belongs to deserialize_cost.
         (void)w.elapsedSecondsFromLastTime();
+        columnar_rss_admission.check("columnar late column read");
         auto col_data
             = late_materialization_interfaces->fn_read_late_column(reader.value(), batch_id, column.column_id);
         duration_read_sec += w.elapsedSecondsFromLastTime();
@@ -2110,6 +2155,7 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
     Stopwatch w{CLOCK_MONOTONIC_COARSE};
     TableID physical_table_id = -1;
     cancellation->check();
+    columnar_rss_admission.check("columnar block read");
     const UInt64 rows = proxy_helper->cloud_storage_engine_interfaces.fn_read_block(reader.value(), batch_size);
     cancellation->check();
     duration_read_sec += w.elapsedSecondsFromLastTime();
@@ -2145,6 +2191,9 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
             col_type_and_name[i].type->getName());
         // Read column data from columnar
         Int64 col_id = col_type_and_name[i].column_id;
+        if (col_id == MutSup::extra_table_id_col_id)
+            continue;
+        columnar_rss_admission.check("columnar column read");
         const double avg_value_size_hint = getColumnAvgValueSizeHint(i, col_type_and_name[i].type);
         if (col_id == MutSup::extra_handle_id)
         {
@@ -2165,10 +2214,6 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
                 {});
             updateColumnAvgValueSizeHint(i, col_type_and_name[i].type, col);
             duration_deserialize_sec += w.elapsedSecondsFromLastTime();
-        }
-        else if (col_id == MutSup::extra_table_id_col_id)
-        {
-            continue;
         }
         else
         {
