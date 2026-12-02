@@ -210,12 +210,12 @@ public:
     // passing a flag enables the directory cost check and reports whether it bypassed the read.
     std::shared_ptr<const NGramBloomPacks> loadNGramBloomFilter(
         ColId col_id,
+        UInt8 expected_gram_size,
         const FileProviderPtr & file_provider,
         const ReadLimiterPtr & read_limiter,
         const RSResults * candidates = nullptr,
         UInt64 * bytes_read = nullptr,
-        bool * skipped_for_cost = nullptr,
-        UInt8 expected_gram_size = DefaultNGramBloomGramSize) const;
+        bool * skipped_for_cost = nullptr) const;
 
     bool useMetaV2() const { return meta->format_version == DMFileFormat::V3; }
 

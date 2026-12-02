@@ -258,7 +258,7 @@ struct IndexInfo
     std::vector<IndexColumnInfo> idx_cols;
     SchemaState state = StatePublic;
     Int32 index_type = -1;
-    Int64 ngram_gram_size = 0; // Zero or an absent field denotes the legacy trigram index.
+    Int64 ngram_gram_size = 0;
     bool is_unique = false;
     bool is_primary = false;
     bool is_invisible = false;

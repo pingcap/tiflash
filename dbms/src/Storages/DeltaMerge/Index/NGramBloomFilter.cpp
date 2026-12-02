@@ -16,6 +16,7 @@
 #include <Common/UTF8Helpers.h>
 #include <Functions/CharUtil.h>
 #include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 #include <city.h>
 
 #include <algorithm>
@@ -28,7 +29,7 @@ namespace
 constexpr UInt32 default_bit_count = NGramBloomFilter::Bytes * 8;
 
 // Two or three normalized Unicode scalars fit in a UInt64 at 21 bits per scalar.
-// With three scalars the mask and the on-disk hash are identical to layout 1's original trigrams.
+// The mask retains the last 42 or 63 bits for the chosen gram size.
 class NGramWindow
 {
 public:

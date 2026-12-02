@@ -147,7 +147,7 @@ try
                  "type":{"Tp":8,"Flag":1,"Flen":20,"Decimal":0,"Charset":"binary","Collate":"binary"}},
                 {"id":2,"name":{"O":"label","L":"label"},"offset":1,"state":5,
                  "type":{"Tp":15,"Flag":1,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
-        "index_info":[{"id":1,"idx_name":{"O":"ng","L":"ng"},"index_type":7,"state":5,"is_unique":false,
+        "index_info":[{"id":1,"idx_name":{"O":"ng","L":"ng"},"index_type":7,"ngram_gram_size":3,"state":5,"is_unique":false,
                        "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":1,"length":-1}]}],
         "tiflash_replica":{"Count":1}})json";
     for (bool disabled : {false, true})

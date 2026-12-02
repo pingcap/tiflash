@@ -21,7 +21,7 @@ Offsets refer to the 35 plaintext bytes inside the header stream.
 | 18 | 4 | Keyspace ID |
 | 22 | 8 | Column ID as a 64-bit bit pattern |
 | 30 | 2 | Number of packs P, 1 through 65,535 |
-| 32 | 1 | Gram size in Unicode scalar values, 2 or 3 (legacy files use 3) |
+| 32 | 1 | Gram size in Unicode scalar values, 2 or 3 |
 | 33 | 1 | Hash algorithm ID, 1 for the gram hash and double hashing below |
 | 34 | 1 | Normalization ID, 1 for the TiFlash Unicode lowercase mapping |
 
@@ -30,8 +30,7 @@ understand. Layout 1 defines no flags, so any set bit makes the reader fall
 back to ordinary scanning for the column. An unknown layout, gram size,
 hash algorithm or normalization ID also triggers this fallback. The reader also
 requires the file gram size to match the current index definition before
-loading its directory or bitmaps. Older readers that support only size 3
-fall back to scanning files with size 2.
+loading its directory or bitmaps.
 
 Normalization ID 1 identifies the Unicode scalar-to-lowercase mapping used
 to build the bitmaps and compile patterns. A change to that mapping requires

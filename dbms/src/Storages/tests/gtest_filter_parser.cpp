@@ -185,7 +185,7 @@ try
     // Unicode LOWER can produce an ASCII 'k' from the Kelvin sign.
     for (const auto & value : Strings{"ID:key-42", "absent", "Key"})
     {
-        DM::NGramBloomFilter filter;
+        DM::NGramBloomFilter filter(3);
         filter.add(value);
         packs.emplace_back(std::make_shared<DM::NGramBloomPayload>(DM::NGramBloomPayload::encode(filter)));
     }

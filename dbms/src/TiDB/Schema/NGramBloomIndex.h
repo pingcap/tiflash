@@ -21,7 +21,6 @@
 namespace DB
 {
 using NGramBloomColumnSizes = std::map<ColumnID, UInt8>;
-inline constexpr UInt8 DefaultNGramBloomGramSize = 3;
 
 inline constexpr bool isSupportedNGramBloomGramSize(UInt64 size)
 {

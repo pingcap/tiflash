@@ -380,12 +380,12 @@ void DMFileWriter::writeNGramBloomFilters()
 
 std::shared_ptr<const NGramBloomPacks> DMFile::loadNGramBloomFilter(
     ColId col_id,
+    UInt8 expected_gram_size,
     const FileProviderPtr & file_provider,
     const ReadLimiterPtr & read_limiter,
     const RSResults * candidates,
     UInt64 * bytes_read,
-    bool * skipped_for_cost,
-    UInt8 expected_gram_size) const
+    bool * skipped_for_cost) const
 {
     if (skipped_for_cost)
         *skipped_for_cost = false;

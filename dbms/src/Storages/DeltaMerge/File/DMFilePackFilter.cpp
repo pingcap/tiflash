@@ -140,12 +140,12 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPr
                 bool skipped_for_cost = false;
                 auto packs = dmfile->loadNGramBloomFilter(
                     col_id,
+                    gram_size,
                     file_provider,
                     read_limiter,
                     &result.pack_res,
                     &read_bytes,
-                    single_plain ? &skipped_for_cost : nullptr,
-                    gram_size);
+                    single_plain ? &skipped_for_cost : nullptr);
                 if (skipped_for_cost)
                 {
                     ++scan_context->ngram_range_skips;

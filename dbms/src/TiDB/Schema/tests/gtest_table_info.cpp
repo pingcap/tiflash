@@ -189,7 +189,7 @@ TEST(TiDBTableInfoTest, NGramBloomColumns)
         "index_info":[
             {"id":1,"idx_name":{"O":"regular","L":"regular"},"index_type":1,"state":5,"is_unique":false,
              "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]},
-            {"id":2,"idx_name":{"O":"only_bloom","L":"only_bloom"},"index_type":7,"state":5,"is_unique":false,
+            {"id":2,"idx_name":{"O":"only_bloom","L":"only_bloom"},"index_type":7,"ngram_gram_size":3,"state":5,"is_unique":false,
              "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]}],
         "tiflash_replica":{"Count":1}})json";
     TableInfo table(json, NullspaceID);
@@ -203,6 +203,12 @@ TEST(TiDBTableInfoTest, NGramBloomColumns)
     EXPECT_EQ(round_trip(table).getNGramBloomColumns(), trigram);
 
     auto & index = table.index_infos.front();
+    auto missing_size = index.getJSONObject();
+    missing_size->remove("ngram_gram_size");
+    index.deserialize(missing_size);
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    EXPECT_TRUE(round_trip(table).getNGramBloomColumns().empty());
+
     for (const Int64 size : {0, 2, 3, 1, 259, -1})
     {
         auto index_json = index.getJSONObject();
@@ -211,7 +217,7 @@ TEST(TiDBTableInfoTest, NGramBloomColumns)
         const auto restored = round_trip(table);
         ASSERT_EQ(restored.index_infos.size(), 1);
         EXPECT_EQ(restored.index_infos.front().ngram_gram_size, size);
-        if (size == 0 || size == 3)
+        if (size == 3)
             EXPECT_EQ(restored.getNGramBloomColumns(), trigram);
         else if (size == 2)
             EXPECT_EQ(restored.getNGramBloomColumns(), bigram);

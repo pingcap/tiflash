@@ -34,8 +34,9 @@ CREATE INDEX idx_message ON logs(message) USING NGRAM_BLOOM GRAM_SIZE 2;
 SELECT /*+ READ_FROM_STORAGE(TIFLASH[logs]) */ id FROM logs WHERE message LIKE '%退款%';
 ```
 
-The accepted values are 2 and 3. An explicit value is preserved by
-`SHOW CREATE TABLE`. Existing definitions without `GRAM_SIZE` use 3.
+The accepted values are 2 and 3. At creation TiDB records the effective
+size in the index metadata. Omitting the option stores 3.
+`SHOW CREATE TABLE` prints the stored size in both cases.
 Indexes on the same physical column share a summary and must agree on the
 gram size. To change a column's size, drop the old index definitions on that
 column and create the replacement. TiFlash checks each Stable file's stored
@@ -114,7 +115,4 @@ DROP INDEX idx_label ON assets;
 ```
 
 Once TiFlash receives the drop, new scans and writers stop using that definition.
-Existing summaries disappear as their files are replaced. Upgrade every TiDB
-instance before creating an index of this type. Older TiDB binaries can treat
-it as a TiKV index, which can produce incomplete results. Before downgrading
-TiDB, drop these indexes and allow the schema change to reach all instances.
+Existing summaries disappear as their files are replaced.

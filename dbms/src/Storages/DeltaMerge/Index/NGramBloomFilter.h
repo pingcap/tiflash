@@ -15,7 +15,6 @@
 #pragma once
 
 #include <Core/Types.h>
-#include <TiDB/Schema/NGramBloomIndex.h>
 
 #include <array>
 #include <memory>
@@ -36,12 +35,9 @@ struct NGramBloomFilter
     // 50% pass probability even with 16 distinct missing grams and 7 probes.
     static constexpr size_t NearSaturationZeroBits = 808;
 
-    explicit NGramBloomFilter(UInt8 gram_size_ = DefaultNGramBloomGramSize);
+    explicit NGramBloomFilter(UInt8 gram_size_);
     void add(std::string_view value);
-    static std::vector<UInt64> compilePattern(
-        std::string_view pattern,
-        char escape,
-        UInt8 gram_size = DefaultNGramBloomGramSize);
+    static std::vector<UInt64> compilePattern(std::string_view pattern, char escape, UInt8 gram_size);
     bool mayMatch(const std::vector<UInt64> & grams) const;
     const auto & bitmap() const { return bits; }
 

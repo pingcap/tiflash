@@ -901,7 +901,7 @@ try
     json->set("idx_cols", cols_array);
     json->set("state", static_cast<Int32>(state));
     json->set("index_type", index_type);
-    if (isNGramBloom() && ngram_gram_size != 0)
+    if (isNGramBloom())
         json->set("ngram_gram_size", ngram_gram_size);
     json->set("is_unique", is_unique);
     json->set("is_primary", is_primary);
@@ -948,11 +948,11 @@ try
     state = static_cast<SchemaState>(json->getValue<Int32>("state"));
     index_type = json->getValue<Int32>("index_type");
     ngram_gram_size = 0;
-    if (isNGramBloom() && json->has("ngram_gram_size"))
+    if (isNGramBloom())
     {
-        // A malformed or out-of-range value disables this column's summary.
         const auto value = json->get("ngram_gram_size");
-        ngram_gram_size = value.isInteger() && !value.isBoolean() ? json->optValue<Int64>("ngram_gram_size", -1) : -1;
+        if (value.isInteger() && !value.isBoolean())
+            ngram_gram_size = json->optValue<Int64>("ngram_gram_size", 0);
     }
     is_unique = json->getValue<bool>("is_unique");
     is_primary = json->getValue<bool>("is_primary");
@@ -1308,8 +1308,8 @@ DB::NGramBloomColumnSizes TableInfo::getNGramBloomColumns() const
         const auto & column = columns[ref.offset];
         if (column.name != ref.name || column.id <= 0 || column.hasGeneratedColumnFlag())
             continue;
-        const auto configured_size = idx.ngram_gram_size == 0 ? DB::DefaultNGramBloomGramSize : idx.ngram_gram_size;
-        const UInt8 size = DB::isSupportedNGramBloomGramSize(configured_size) ? static_cast<UInt8>(configured_size) : 0;
+        const UInt8 size
+            = DB::isSupportedNGramBloomGramSize(idx.ngram_gram_size) ? static_cast<UInt8>(idx.ngram_gram_size) : 0;
         const auto [it, inserted] = result.try_emplace(column.id, size);
         // A DMFile has one summary per column. Keep conflicting definitions disabled in either order.
         if (!inserted && it->second != size)

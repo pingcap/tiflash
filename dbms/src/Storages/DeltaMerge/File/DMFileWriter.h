@@ -23,6 +23,7 @@
 #include <Storages/DeltaMerge/File/DMFile.h>
 #include <Storages/DeltaMerge/Index/MinMaxIndex.h>
 #include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 
 
 namespace DB::DM

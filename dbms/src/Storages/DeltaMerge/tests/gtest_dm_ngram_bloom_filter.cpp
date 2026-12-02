@@ -30,21 +30,21 @@ namespace DB::DM::tests
 {
 namespace
 {
-auto compile(std::string_view pattern, char escape = '\\')
+auto compileTrigrams(std::string_view pattern, char escape = '\\')
 {
-    return NGramBloomFilter::compilePattern(pattern, escape);
+    return NGramBloomFilter::compilePattern(pattern, escape, 3);
 }
 
 TEST(NGramBloomFilterTest, TrigramsAndOnDiskHash)
 {
-    EXPECT_TRUE(compile("%a_é%𐐀%价钱%").empty());
-    EXPECT_EQ(compile("%a文𐐀%").size(), 1u);
-    EXPECT_EQ(compile("abc"), compile("AbC"));
-    EXPECT_EQ(compile("aaaaa_aaaaa"), compile("aaa"));
+    EXPECT_TRUE(compileTrigrams("%a_é%𐐀%价钱%").empty());
+    EXPECT_EQ(compileTrigrams("%a文𐐀%").size(), 1u);
+    EXPECT_EQ(compileTrigrams("abc"), compileTrigrams("AbC"));
+    EXPECT_EQ(compileTrigrams("aaaaa_aaaaa"), compileTrigrams("aaa"));
 
-    NGramBloomFilter filter;
+    NGramBloomFilter filter(3);
     filter.add("abc");
-    ASSERT_EQ(compile("abc"), (std::vector<UInt64>{0x0eef94a6f2585e29ULL}));
+    ASSERT_EQ(compileTrigrams("abc"), (std::vector<UInt64>{0x0eef94a6f2585e29ULL}));
     std::array<UInt8, NGramBloomFilter::Bytes> expected{};
     for (auto bit : {24105, 127696, 100215, 72734, 45253, 17772, 121363})
         expected[bit / 8] |= 1u << (bit % 8);
@@ -54,7 +54,7 @@ TEST(NGramBloomFilterTest, TrigramsAndOnDiskHash)
     ASSERT_EQ(payload.params.hash_count, 7u);
     ASSERT_EQ(payload.params.logical_bytes, 2u); // seven set bits fit the density target at 16 bits
     EXPECT_EQ(payload.bytes, (std::vector<UInt8>{0xa9, 0x52}));
-    const auto hash = compile("abc")[0];
+    const auto hash = compileTrigrams("abc")[0];
     EXPECT_TRUE(payload.mayMatch({hash, hash ^ (UInt64{1} << 17)}));
     // This hash becomes a false positive at the smaller mask.
     EXPECT_FALSE(filter.mayMatch({hash ^ (UInt64{1} << 4)}));
@@ -86,56 +86,56 @@ TEST(NGramBloomFilterTest, BigramsUseTwoNormalizedUnicodeScalars)
 
 TEST(NGramBloomFilterTest, EscapeAndWildcardBoundaries)
 {
-    EXPECT_EQ(compile("ab_cd%ef_ghi"), compile("ghi"));
-    EXPECT_EQ(compile("ab!_!%!!cd!", '!'), compile("ab\\_\\%!cd!"));
-    EXPECT_EQ(compile("ab!界", '!'), compile("ab界"));
-    EXPECT_EQ(compile("ab!", '!'), compile("ab!"));
-    EXPECT_EQ(compile("ab%%cd", '%'), compile("ab\\%cd"));
-    EXPECT_EQ(compile("ab__cd", '_'), compile("ab\\_cd"));
-    EXPECT_EQ(compile("aXxCd", 'X'), compile("axCd"));
-    EXPECT_EQ(compile(std::string_view("ab\0%cd", 6), '\0'), compile("ab\\%cd"));
-    EXPECT_TRUE(compile("object123", static_cast<char>(0xff)).empty());
+    EXPECT_EQ(compileTrigrams("ab_cd%ef_ghi"), compileTrigrams("ghi"));
+    EXPECT_EQ(compileTrigrams("ab!_!%!!cd!", '!'), compileTrigrams("ab\\_\\%!cd!"));
+    EXPECT_EQ(compileTrigrams("ab!界", '!'), compileTrigrams("ab界"));
+    EXPECT_EQ(compileTrigrams("ab!", '!'), compileTrigrams("ab!"));
+    EXPECT_EQ(compileTrigrams("ab%%cd", '%'), compileTrigrams("ab\\%cd"));
+    EXPECT_EQ(compileTrigrams("ab__cd", '_'), compileTrigrams("ab\\_cd"));
+    EXPECT_EQ(compileTrigrams("aXxCd", 'X'), compileTrigrams("axCd"));
+    EXPECT_EQ(compileTrigrams(std::string_view("ab\0%cd", 6), '\0'), compileTrigrams("ab\\%cd"));
+    EXPECT_TRUE(compileTrigrams("object123", static_cast<char>(0xff)).empty());
 }
 
 TEST(NGramBloomFilterTest, PerPackUnionAndResidual)
 {
-    NGramBloomFilter filter;
+    NGramBloomFilter filter(3);
     filter.add("ABC中国語");
     filter.add("def-12 /345");
     EXPECT_TRUE(filter.covered);
-    EXPECT_TRUE(filter.mayMatch(compile("%中国語%")));
-    EXPECT_TRUE(filter.mayMatch(compile("%F-12 /3%")));
-    EXPECT_FALSE(filter.mayMatch(compile("%語de%"))); // no gram across rows
-    EXPECT_TRUE(filter.mayMatch(compile("%345%ABC%"))); // different rows, residual must decide
-    EXPECT_FALSE(filter.mayMatch(compile("%a rare phrase%")));
-    EXPECT_TRUE(filter.mayMatch(compile("%a%")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%中国語%")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%F-12 /3%")));
+    EXPECT_FALSE(filter.mayMatch(compileTrigrams("%語de%"))); // no gram across rows
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%345%ABC%"))); // different rows, residual must decide
+    EXPECT_FALSE(filter.mayMatch(compileTrigrams("%a rare phrase%")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%a%")));
 }
 
 TEST(NGramBloomFilterTest, Coverage)
 {
-    NGramBloomFilter filter;
-    EXPECT_FALSE(filter.mayMatch(compile("%rare%"))); // empty or all-NULL pack
+    NGramBloomFilter filter(3);
+    EXPECT_FALSE(filter.mayMatch(compileTrigrams("%rare%"))); // empty or all-NULL pack
     filter.add("");
     filter.add("Admiral-0123");
-    EXPECT_TRUE(filter.mayMatch(compile("%admiral-0123%")));
-    EXPECT_FALSE(filter.mayMatch(compile("%zzzzzz%")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%admiral-0123%")));
+    EXPECT_FALSE(filter.mayMatch(compileTrigrams("%zzzzzz%")));
     filter.add("Key");
-    EXPECT_TRUE(filter.mayMatch(compile("%key%"))); // LOWER(Key) = key
-    EXPECT_TRUE(filter.mayMatch(compile("%Key%")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%key%"))); // LOWER(Key) = key
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%Key%")));
     filter.add("İT界ΑБ");
-    EXPECT_TRUE(filter.mayMatch(compile("it界αб")));
-    EXPECT_FALSE(filter.mayMatch(compile("a rare phrase")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("it界αб")));
+    EXPECT_FALSE(filter.mayMatch(compileTrigrams("a rare phrase")));
 
     for (std::string_view invalid : {"\x80", "\xc0\x80", "\xe0\xa0", "\xed\xa0\x80", "\xf4\x90\x80\x80"})
     {
-        NGramBloomFilter partial;
+        NGramBloomFilter partial(3);
         partial.add("complete prefix");
         partial.add(std::string("another prefix") + std::string(invalid));
         EXPECT_FALSE(partial.covered);
         partial.add("a later row");
-        EXPECT_TRUE(partial.mayMatch(compile("absent")));
-        EXPECT_TRUE(compile(std::string("literal%") + std::string(invalid)).empty());
-        EXPECT_TRUE(compile(std::string("literal\\") + std::string(invalid)).empty());
+        EXPECT_TRUE(partial.mayMatch(compileTrigrams("absent")));
+        EXPECT_TRUE(compileTrigrams(std::string("literal%") + std::string(invalid)).empty());
+        EXPECT_TRUE(compileTrigrams(std::string("literal\\") + std::string(invalid)).empty());
     }
 }
 
@@ -171,20 +171,20 @@ TEST(NGramBloomFilterTest, BoundedWork)
 {
     std::string text(NGramBloomFilter::MaxValueBytes, 'a');
     text.replace(text.size() - 4, 4, "tail");
-    NGramBloomFilter filter;
+    NGramBloomFilter filter(3);
     filter.add(text);
     EXPECT_TRUE(filter.covered);
-    EXPECT_TRUE(filter.mayMatch(compile("%tail")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%tail")));
     filter.add(text + "!");
     EXPECT_FALSE(filter.covered);
-    EXPECT_TRUE(filter.mayMatch(compile("absent")));
-    EXPECT_TRUE(compile(text + "!").empty());
-    EXPECT_TRUE(compile(std::string(8192, 'a') + "\xff").empty());
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("absent")));
+    EXPECT_TRUE(compileTrigrams(text + "!").empty());
+    EXPECT_TRUE(compileTrigrams(std::string(8192, 'a') + "\xff").empty());
 }
 
 TEST(NGramBloomFilterTest, NearSaturationStopsConstruction)
 {
-    NGramBloomFilter filter;
+    NGramBloomFilter filter(3);
     std::mt19937_64 random(11390);
     // Stop within the row that crosses the density limit; later rows cannot lower occupancy.
     for (size_t row = 0; row < 8192 && filter.covered; ++row)
@@ -214,20 +214,20 @@ TEST(NGramBloomFilterTest, NearSaturationStopsConstruction)
     filter.add("\xff");
     EXPECT_EQ(filter.bitmap(), bits);
     EXPECT_FALSE(filter.covered);
-    EXPECT_TRUE(filter.mayMatch(compile("%needle%")));
-    EXPECT_TRUE(filter.mayMatch(compile("%guaranteed absent phrase%")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%needle%")));
+    EXPECT_TRUE(filter.mayMatch(compileTrigrams("%guaranteed absent phrase%")));
 }
 
 TEST(NGramBloomFilterTest, FoldingUsesSmallestAcceptableBitmap)
 {
-    NGramBloomFilter filter;
+    NGramBloomFilter filter(3);
     filter.add("ab");
     auto empty = NGramBloomPayload::encode(filter);
     ASSERT_TRUE(empty.isValid());
     EXPECT_EQ(empty.params.logical_bytes, 1u);
     EXPECT_EQ(empty.bytes, (std::vector<UInt8>{0}));
     EXPECT_TRUE(empty.mayMatch({}));
-    EXPECT_FALSE(empty.mayMatch(compile("abc")));
+    EXPECT_FALSE(empty.mayMatch(compileTrigrams("abc")));
 
     std::mt19937_64 rows(11390);
     filter.add("abc");
@@ -254,9 +254,9 @@ TEST(NGramBloomFilterTest, FoldingUsesSmallestAcceptableBitmap)
         ASSERT_EQ(payload.params.hash_count, NGramBloomFilter::HashCount);
         ASSERT_GE(payload.bytes.size(), last_size);
         last_size = payload.bytes.size();
-        EXPECT_TRUE(payload.mayMatch(compile("abc")));
+        EXPECT_TRUE(payload.mayMatch(compileTrigrams("abc")));
         if (!value.empty())
-            EXPECT_TRUE(payload.mayMatch(compile(value)));
+            EXPECT_TRUE(payload.mayMatch(compileTrigrams(value)));
 
         // Independent reference: project every original byte modulo the target
         // byte count and choose the first size meeting the density bound.
@@ -308,7 +308,7 @@ TEST(NGramBloomFilterTest, ValidatesEntryParametersAndRawPayload)
 
 TEST(NGramBloomFilterTest, ProbesUseActualPerEntryHashCountAndSize)
 {
-    const auto hash = compile("abc")[0];
+    const auto hash = compileTrigrams("abc")[0];
     const std::array<size_t, 7> positions{24105, 127696, 100215, 72734, 45253, 17772, 121363};
     for (UInt32 k : {1, 2, 7})
     {

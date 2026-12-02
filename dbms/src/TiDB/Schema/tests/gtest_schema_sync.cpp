@@ -1943,6 +1943,7 @@ try
     const NGramBloomColumnSizes bigram{{col_id, 2}};
     idx.idx_name = "ix_label";
     idx.index_type = 7;
+    idx.ngram_gram_size = 3;
     idx.idx_cols.emplace_back();
     idx.idx_cols.front().name = definition.columns.back().name;
     idx.idx_cols.front().offset = 1;
