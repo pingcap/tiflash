@@ -137,15 +137,10 @@ public:
     std::optional<RNColumnarReaderWorkPtr> tryAcquireReaderWork();
 
 #ifdef DBMS_PUBLIC_GTEST
-<<<<<<< HEAD
-=======
-    static RNColumnarReadTaskPtr createForCancellationTest(
-        ColumnarCancellationPtr cancellation,
-        PipelineExecutorContext * exec_context = nullptr,
-        ColumnarRssAdmission * rss_admission = nullptr,
+    static RNColumnarReadTaskPtr createForRssAdmissionTest(
+        ColumnarRssAdmission & rss_admission,
         std::function<ColumnarReaderPtr()> create_reader = {});
 
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
     void replaceReaderWorkForTest(
         const RNColumnarReaderWorkPtr & reader_work,
         std::vector<RNColumnarReaderPlan> replanned_reader_plans);
@@ -187,7 +182,6 @@ private:
     // An empty result means speculative work was deferred by RSS admission.
     std::optional<ColumnarReaderPtr> tryCreateColumnarReaderWithBackoff(
         const RNColumnarReaderWorkPtr & reader_work,
-        const ColumnarCancellationPtr & cancellation,
         bool speculative);
 
     void prefetchPendingWork();

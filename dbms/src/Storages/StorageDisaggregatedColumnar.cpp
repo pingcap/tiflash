@@ -122,15 +122,10 @@ struct RNColumnarReaderSharedContext
     }
 
     LoggerPtr log;
-<<<<<<< HEAD
-=======
-    ColumnarCancellationPtr cancellation;
-    PipelineExecutorContext * exec_context = nullptr;
     ColumnarRssAdmission * rss_admission = &columnar_rss_admission;
 #ifdef DBMS_PUBLIC_GTEST
     std::function<ColumnarReaderPtr()> create_reader_for_test;
 #endif
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
     const Context * context = nullptr;
     UInt64 start_ts = 0;
     DM::ColumnDefinesPtr column_defines;
@@ -1058,20 +1053,13 @@ void RNColumnarReadTask::replaceReaderWork(
 }
 
 #ifdef DBMS_PUBLIC_GTEST
-<<<<<<< HEAD
-=======
-RNColumnarReadTaskPtr RNColumnarReadTask::createForCancellationTest(
-    ColumnarCancellationPtr cancellation,
-    PipelineExecutorContext * exec_context,
-    ColumnarRssAdmission * rss_admission,
+RNColumnarReadTaskPtr RNColumnarReadTask::createForRssAdmissionTest(
+    ColumnarRssAdmission & rss_admission,
     std::function<ColumnarReaderPtr()> create_reader)
 {
     auto shared = std::make_shared<RNColumnarReaderSharedContext>();
-    shared->log = Logger::get("columnar_cancel_test");
-    shared->cancellation = std::move(cancellation);
-    shared->exec_context = exec_context;
-    if (rss_admission)
-        shared->rss_admission = rss_admission;
+    shared->log = Logger::get("columnar_rss_admission_test");
+    shared->rss_admission = &rss_admission;
     shared->create_reader_for_test = std::move(create_reader);
     return std::make_shared<RNColumnarReadTask>(
         std::vector<RNColumnarReaderPlan>{{1, 1, 1, {}}, {2, 1, 1, {}}},
@@ -1079,7 +1067,6 @@ RNColumnarReadTaskPtr RNColumnarReadTask::createForCancellationTest(
         shared);
 }
 
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
 void RNColumnarReadTask::replaceReaderWorkForTest(
     const RNColumnarReaderWorkPtr & reader_work,
     std::vector<RNColumnarReaderPlan> replanned_reader_plans)
@@ -1090,25 +1077,13 @@ void RNColumnarReadTask::replaceReaderWorkForTest(
 
 ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(const RNColumnarReaderWorkPtr & reader_work)
 {
-<<<<<<< HEAD
-=======
-    return shared_reader_context->cancellation;
-}
-
-ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(
-    const RNColumnarReaderWorkPtr & reader_work,
-    const ColumnarCancellationPtr & cancellation_)
-{
-    return tryCreateColumnarReaderWithBackoff(reader_work, cancellation_, false).value();
+    return tryCreateColumnarReaderWithBackoff(reader_work, false).value();
 }
 
 std::optional<ColumnarReaderPtr> RNColumnarReadTask::tryCreateColumnarReaderWithBackoff(
     const RNColumnarReaderWorkPtr & reader_work,
-    const ColumnarCancellationPtr & cancellation_,
     bool speculative)
 {
-    const auto & cancellation = cancellation_ ? cancellation_ : getCancellation();
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
     RUNTIME_CHECK(reader_work != nullptr);
     pingcap::kv::Backoffer bo(pingcap::kv::copNextMaxBackoff);
     const auto admit = [&](const char * operation) {
@@ -1119,15 +1094,10 @@ std::optional<ColumnarReaderPtr> RNColumnarReadTask::tryCreateColumnarReaderWith
     };
     while (true)
     {
-<<<<<<< HEAD
-=======
-        SYNC_FOR("columnar_reader_create");
-        cancellation->check();
         // Check at each attempt, including after region backoff. Speculative pressure is
         // deferral, not a cached failure; on-demand work must report its own rejection.
         if (!admit("columnar reader creation"))
             return std::nullopt;
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
         try
         {
 #ifdef DBMS_PUBLIC_GTEST
@@ -1269,16 +1239,8 @@ void RNColumnarReadTask::prefetchPendingWork()
 void RNColumnarReadTask::prefetchReaderWork(const RNColumnarReaderWorkPtr & reader_work)
 {
     RUNTIME_CHECK(reader_work != nullptr);
-<<<<<<< HEAD
-=======
-    getCancellation()->check();
-    // The stream executor does not have an active-reference drain. Keep its
-    // materialization inline so no detached work can outlive Context.
-    if (!shared_reader_context->exec_context)
-        return;
     if (shared_reader_context->rss_admission->isBlocked())
         return;
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
 
     std::lock_guard launch_guard(reader_work->mutex);
     if (reader_work->state != RNColumnarReaderMaterializeState::NotStarted)
@@ -1288,7 +1250,7 @@ void RNColumnarReadTask::prefetchReaderWork(const RNColumnarReaderWorkPtr & read
     newThreadManager()->scheduleThenDetach(true, "PrefetchRNColumnarReader", [self = shared_from_this(), reader_work] {
         try
         {
-            auto reader = self->tryCreateColumnarReaderWithBackoff(reader_work, nullptr, true);
+            auto reader = self->tryCreateColumnarReaderWithBackoff(reader_work, true);
             {
                 auto guard = std::lock_guard(reader_work->mutex);
                 if (reader_work->state == RNColumnarReaderMaterializeState::Consumed)
@@ -1437,11 +1399,7 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTask(
     {
         if (enable_bucket_parallel)
         {
-<<<<<<< HEAD
-=======
-            ColumnarCancellation::Scope scope(*shared_reader_context->cancellation);
             columnar_rss_admission.check("columnar bucket lookup");
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
             auto bucket_keys = getRegionBucketKeysFromColumnar(context, plan.region_id, plan.region_ver_id.ver);
             auto split_result = splitRangesByBucketKeys(plan.physical_table_ranges, bucket_keys);
             if (split_result.has_bucket_split && split_result.units.size() > 1)
@@ -2032,11 +1990,7 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
 {
     Stopwatch w{CLOCK_MONOTONIC_COARSE};
     TableID physical_table_id = -1;
-<<<<<<< HEAD
-=======
-    cancellation->check();
     columnar_rss_admission.check("columnar block read");
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
     const UInt64 rows = proxy_helper->cloud_storage_engine_interfaces.fn_read_block(reader.value(), batch_size);
     duration_read_sec += w.elapsedSecondsFromLastTime();
     LOG_DEBUG(log, "Read {} rows from columnar", rows);
@@ -2071,13 +2025,9 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
             col_type_and_name[i].type->getName());
         // Read column data from columnar
         Int64 col_id = col_type_and_name[i].column_id;
-<<<<<<< HEAD
-=======
         if (col_id == MutSup::extra_table_id_col_id)
             continue;
         columnar_rss_admission.check("columnar column read");
-        const double avg_value_size_hint = getColumnAvgValueSizeHint(i, col_type_and_name[i].type);
->>>>>>> 50a0fd608e (columnar: reject new columnar compute work under RSS pressure (#11392))
         if (col_id == MutSup::extra_handle_id)
         {
             (void)w.elapsedSecondsFromLastTime();
