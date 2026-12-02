@@ -871,7 +871,7 @@ async fn request_snapshot_from_leader(
                 let elapsed = start.saturating_elapsed_secs();
                 let snap_bytes = delegate_resp.get_snapshot();
                 info!(
-                    "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
+                    "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}",
                     tag,
                     uri_str,
                     cache_valid,
@@ -879,10 +879,6 @@ async fn request_snapshot_from_leader(
                     delegate_resp.get_mem_table_data().len(),
                     snap_bytes.len(),
                     elapsed,
-<<<<<<< HEAD
-                    cs.get_snapshot(),
-=======
->>>>>>> 0f6a7903c7 (columnar: reuse the constructed snapshot sequence in the columnar hub (#11385))
                 );
 
                 let prepare_type =
