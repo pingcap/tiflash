@@ -69,8 +69,9 @@ void CollectProcInfoBackgroundTask::memCheckJob()
             auto metrics = get_process_metrics();
             real_rss = static_cast<Int64>(mem_usage.resident_bytes);
             real_rss_file = static_cast<Int64>(metrics.rss_file);
-            if (metrics.rss > 0)
-                columnar_rss_admission.update(metrics.rss, metrics.rss_file);
+            columnar_rss_admission.update(
+                metrics.rss,
+                metrics.has_rss_file ? std::optional<UInt64>(metrics.rss_file) : std::nullopt);
             proc_num_threads = mem_usage.cur_proc_num_threads;
             proc_virt_size = mem_usage.cur_virt_bytes;
             baseline_of_query_mem_tracker = root_of_query_mem_trackers->get();

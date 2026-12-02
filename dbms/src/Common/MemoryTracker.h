@@ -21,6 +21,8 @@
 
 #include <atomic>
 #include <boost/noncopyable.hpp>
+#include <mutex>
+#include <optional>
 
 extern std::atomic<Int64> real_rss, real_rss_file, proc_num_threads, baseline_of_query_mem_tracker;
 extern std::atomic<UInt64> proc_virt_size;
@@ -30,16 +32,13 @@ namespace DB
 class ColumnarRssAdmission
 {
 public:
-    void configureAtStartup(UInt64 limit_, UInt64 tolerance_)
-    {
-        limit = limit_;
-        tolerance = tolerance_;
-    }
-    void update(UInt64 rss, UInt64 rss_file);
+    void configure(UInt64 limit_, UInt64 tolerance_);
+    void update(UInt64 rss, std::optional<UInt64> rss_file);
     bool isBlocked() const { return blocked_rss.load(std::memory_order_relaxed) != 0; }
     void check(const char * operation) const;
 
 private:
+    mutable std::mutex mu;
     UInt64 limit = 0;
     UInt64 tolerance = 0;
     std::atomic<UInt64> blocked_rss{0};

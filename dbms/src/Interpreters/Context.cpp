@@ -18,6 +18,7 @@
 #include <Common/DNSCache.h>
 #include <Common/FailPoint.h>
 #include <Common/FmtUtils.h>
+#include <Common/MemoryTracker.h>
 #include <Common/Stopwatch.h>
 #include <Common/TiFlashMetrics.h>
 #include <Common/TiFlashSecurity.h>
@@ -405,7 +406,9 @@ const ProcessList & Context::getProcessList() const
 
 void Context::setServerInfo(const ServerInfo & server_info)
 {
+    auto lock = getLock();
     shared->server_info = server_info;
+    updateColumnarRssAdmissionLocked();
 }
 const std::optional<ServerInfo> & Context::getServerInfo() const
 {
@@ -636,6 +639,27 @@ Poco::Util::AbstractConfiguration & Context::getConfigRef() const
     return shared->config ? *shared->config : Poco::Util::Application::instance().config();
 }
 
+void Context::updateColumnarRssAdmissionLocked() const
+{
+    if (!shared->ctx_disagg || !shared->ctx_disagg->isDisaggregatedComputeMode() || !shared->ctx_disagg->use_columnar
+        || !shared->server_info.has_value() || !shared->users_config)
+        return;
+
+    try
+    {
+        Settings profile_settings;
+        const String profile_name = shared->default_profile_name.empty() ? "default" : shared->default_profile_name;
+        profile_settings.setProfile(profile_name, *shared->users_config);
+        const auto query_memory_limit = profile_settings.max_memory_usage_for_all_queries.getActualBytes(
+            shared->server_info->memory_info.capacity);
+        columnar_rss_admission.configure(query_memory_limit, profile_settings.bytes_that_rss_larger_than_limit);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(shared->log, "Failed to update columnar RSS admission from users config");
+    }
+}
+
 void Context::setUsersConfig(const ConfigurationPtr & config)
 {
     auto lock = getLock();
@@ -644,6 +668,7 @@ void Context::setUsersConfig(const ConfigurationPtr & config)
     shared->security_manager->loadFromConfig(*shared->users_config);
     // parse "quotas.*"
     shared->quotas.loadFromConfig(*shared->users_config);
+    updateColumnarRssAdmissionLocked();
 }
 
 ConfigurationPtr Context::getUsersConfig()

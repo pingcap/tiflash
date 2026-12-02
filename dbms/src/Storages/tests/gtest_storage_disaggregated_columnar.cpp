@@ -222,7 +222,7 @@ TEST(ColumnarCancellationTest, SuccessfulLimitCancelsConcurrentRead)
 TEST(ColumnarRssAdmissionTest, PrefetchRechecksAdmissionAfterBackoff)
 {
     ColumnarRssAdmission admission;
-    admission.configureAtStartup(100, 10);
+    admission.configure(100, 10);
     PipelineExecutorContext context;
     size_t creations = 0;
     auto cancellation = std::make_shared<ColumnarCancellation>();

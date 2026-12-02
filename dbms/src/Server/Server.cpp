@@ -880,7 +880,7 @@ try
         = settings.max_memory_usage_for_all_queries.getActualBytes(server_info.memory_info.capacity);
     initStorageMemoryTracker(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
     if (is_disagg_compute_mode && disagg_opt.use_columnar)
-        columnar_rss_admission.configureAtStartup(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
+        columnar_rss_admission.configure(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
 
     if (is_disagg_compute_mode)
     {

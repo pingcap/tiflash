@@ -38,28 +38,54 @@ namespace DB
 {
 ColumnarRssAdmission columnar_rss_admission;
 
-void ColumnarRssAdmission::update(UInt64 rss, UInt64 rss_file)
+void ColumnarRssAdmission::configure(UInt64 limit_, UInt64 tolerance_)
 {
-    if (limit == 0)
+    std::lock_guard lock(mu);
+    limit = limit_;
+    tolerance = tolerance_;
+    const auto current_blocked = blocked_rss.load(std::memory_order_relaxed);
+    if (limit == 0 || (current_blocked != 0 && current_blocked <= limit))
+        blocked_rss.store(0, std::memory_order_relaxed);
+}
+
+void ColumnarRssAdmission::update(UInt64 rss, std::optional<UInt64> rss_file)
+{
+    if (rss == 0 || !rss_file.has_value())
         return;
-    const UInt64 effective_rss = rss - std::min(rss, rss_file);
+    std::lock_guard lock(mu);
+    if (limit == 0)
+    {
+        blocked_rss.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const UInt64 effective_rss = rss - std::min(rss, *rss_file);
     const bool blocked = effective_rss > limit && (isBlocked() || effective_rss - limit > tolerance);
     blocked_rss.store(blocked ? effective_rss : 0, std::memory_order_relaxed);
 }
 
 void ColumnarRssAdmission::check(const char * operation) const
 {
-    const auto rss = blocked_rss.load(std::memory_order_relaxed);
-    if (likely(rss == 0))
+    if (likely(blocked_rss.load(std::memory_order_relaxed) == 0))
         return;
+    UInt64 current_rss = 0;
+    UInt64 current_limit = 0;
+    UInt64 current_tolerance = 0;
+    {
+        std::lock_guard lock(mu);
+        current_rss = blocked_rss.load(std::memory_order_relaxed);
+        if (current_rss == 0)
+            return;
+        current_limit = limit;
+        current_tolerance = tolerance;
+    }
     GET_METRIC(tiflash_memory_exceed_quota_count).Increment();
     throw TiFlashException(
         Errors::Coprocessor::MemoryLimitExceeded,
         "Memory limit (total) exceeded during {}: effective RSS {}, query memory limit {}, RSS tolerance {}.",
         operation,
-        formatReadableSizeWithBinarySuffix(rss),
-        formatReadableSizeWithBinarySuffix(limit),
-        formatReadableSizeWithBinarySuffix(tolerance));
+        formatReadableSizeWithBinarySuffix(current_rss),
+        formatReadableSizeWithBinarySuffix(current_limit),
+        formatReadableSizeWithBinarySuffix(current_tolerance));
 }
 } // namespace DB
 

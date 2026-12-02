@@ -549,6 +549,8 @@ private:
     void scheduleCloseSession(const SessionKey & key, std::chrono::steady_clock::duration timeout);
 
     void checkIsConfigLoaded() const;
+
+    void updateColumnarRssAdmissionLocked() const;
 };
 
 
