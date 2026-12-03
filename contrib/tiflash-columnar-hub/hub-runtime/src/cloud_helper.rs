@@ -1599,7 +1599,7 @@ mod tests {
             &MasterKey::new(&[1; 32]),
             Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
-        SnapAccess::new(&shard)
+        SnapAccess::new(&shard).expect("create snapshot access for test shard")
     }
 
     #[test]
@@ -1619,7 +1619,8 @@ mod tests {
             &MasterKey::new(&[1; 32]),
             Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
-        let restored = SnapAccess::new(&shard);
+        let restored =
+            SnapAccess::new(&shard).expect("restore snapshot access from test change set");
         let entry = SnapCacheEntry::from_snapshot(&restored, 89, Bytes::from_static(b"response"));
         assert_eq!(entry.meta_seq, change_set.get_sequence());
         assert_eq!(entry.write_seq, 89);
