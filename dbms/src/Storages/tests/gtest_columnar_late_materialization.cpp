@@ -103,7 +103,10 @@ protected:
         const google::protobuf::RepeatedPtrField<tipb::Expr> & selection = {})
     {
         TiDBTableScan scan(&executor, "scan", *context->getDAGContext());
-        return RNColumnarReadTask::createForFilterTest(*context, scan, FilterConditions("selection", selection));
+        return RNColumnarReadTask::createForFilterTest(
+            *context,
+            scan,
+            FilterConditions(selection.empty() ? "" : "selection", selection));
     }
 
     static void checkSelection(FilterTransformAction & action, const Block & raw, const std::vector<UInt8> & expected)
