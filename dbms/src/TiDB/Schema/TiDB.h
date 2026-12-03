@@ -20,6 +20,7 @@
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/StorageEngineType.h>
 #include <Storages/KVStore/Types.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 #include <TiDB/Schema/TiDBTypes.h>
 #include <TiDB/Schema/TiDB_fwd.h>
 #include <TiDB/Schema/VectorIndex.h>
@@ -230,6 +231,7 @@ struct TiFlashReplicaInfo
 struct IndexColumnInfo
 {
     IndexColumnInfo() = default;
+    bool operator==(const IndexColumnInfo &) const = default;
 
     explicit IndexColumnInfo(Poco::JSON::Object::Ptr json);
 
@@ -256,11 +258,13 @@ struct IndexInfo
     std::vector<IndexColumnInfo> idx_cols;
     SchemaState state = StatePublic;
     Int32 index_type = -1;
+    Int64 ngram_gram_size = 0;
     bool is_unique = false;
     bool is_primary = false;
     bool is_invisible = false;
     bool is_global = false;
 
+    bool isNGramBloom() const;
     VectorIndexDefinitionPtr vector_index = nullptr;
 };
 
@@ -294,7 +298,7 @@ struct TableInfo
     std::vector<ColumnInfo> columns;
     /// index_infos stores the index info from TiDB. But we do not store all
     /// the index infos because most of the index info is useless in TiFlash.
-    /// Only the primary index info is stored now
+    /// Keep primary keys and TiFlash secondary indexes.
     std::vector<IndexInfo> index_infos;
     SchemaState state = StateNone;
     bool pk_is_handle = false;
@@ -314,6 +318,7 @@ struct TableInfo
     // The TiFlash replica info persisted by TiDB
     TiFlashReplicaInfo replica_info;
 
+    DB::NGramBloomColumnSizes getNGramBloomColumns() const;
     ColumnID getColumnID(const String & name) const;
     String getColumnName(ColumnID id) const;
     KeyspaceID getKeyspaceID() const;

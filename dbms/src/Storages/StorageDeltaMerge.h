@@ -179,6 +179,8 @@ public:
 
     const TiDB::TableInfo & getTableInfo() const override { return tidb_table_info; }
 
+    bool hasPendingSchemaChange() const override { return !schema_read_tso.has_value(); }
+
     void startup() override;
 
     void shutdown() override;
@@ -303,7 +305,8 @@ private:
     bool decoding_schema_changed = false;
     // internal epoch for `decoding_schema_snapshot`
     Int64 decoding_schema_epoch = 1;
-    UInt64 schema_read_tso = 0;
+    // An incomplete alter has no value. A committed schema without a known watermark has value zero.
+    std::optional<UInt64> schema_read_tso = 0;
 
     // avoid creating block every time when decoding row
     std::vector<BlockUPtr> cache_blocks;

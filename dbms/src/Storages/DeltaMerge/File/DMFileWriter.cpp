@@ -19,6 +19,8 @@
 #include <Storages/S3/S3Common.h>
 #include <sys/stat.h>
 
+#include <algorithm>
+
 #ifndef NDEBUG
 #include <sys/types.h>
 #include <unistd.h>
@@ -57,6 +59,10 @@ DMFileWriter::DMFileWriter(
         merged_file.file_info = DMFileMetaV2::MergedFile({0, 0});
     }
 
+    // The merged-file footer must retain the frame configuration for a seekable summary.
+    const auto & config = dmfile->getConfiguration();
+    const bool can_write_ngram = dmfile->useMetaV2() && config && config->getChecksumAlgorithm() != ChecksumAlgo::None
+        && config->getChecksumFrameLength() != 0;
     for (auto & cd : write_columns)
     {
         // TODO: currently we only generate index for Integers, Date, DateTime types, and this should be configurable by user.
@@ -65,6 +71,10 @@ DMFileWriter::DMFileWriter(
         bool do_index = cd.id == EXTRA_HANDLE_COLUMN_ID || type->isInteger() || type->isDateOrDateTime();
 
         addStreams(cd.id, cd.type, do_index);
+        const auto index = options.ngram_bloom_columns.find(cd.id);
+        if (can_write_ngram && type->getTypeId() == TypeIndex::String && index != options.ngram_bloom_columns.end()
+            && isSupportedNGramBloomGramSize(index->second))
+            ngram_indexes.try_emplace(cd.id, index->second);
         dmfile->meta->getColumnStats().emplace(
             cd.id,
             ColumnStat{
@@ -151,6 +161,8 @@ void DMFileWriter::write(const Block & block, const BlockProperty & block_proper
     {
         const auto & col = getByColumnId(block, cd.id).column;
         writeColumn(cd.id, *cd.type, *col, del_mark);
+        if (!ngram_indexes.empty())
+            addNGramBloomPack(cd.id, *col);
 
         if (cd.id == VERSION_COLUMN_ID)
             stat.first_version = col->get64(0);
@@ -178,6 +190,7 @@ void DMFileWriter::finalize()
     {
         auto * dmfile_meta = typeid_cast<DMFileMetaV2 *>(dmfile->meta.get());
         assert(dmfile_meta != nullptr);
+        writeNGramBloomFilters();
         dmfile_meta->finalizeSmallFiles(merged_file, file_provider, write_limiter);
     }
     finalizeMeta();

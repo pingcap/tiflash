@@ -20,18 +20,20 @@ namespace DB::DM
 DMFileBlockOutputStream::DMFileBlockOutputStream(
     const Context & context,
     const DMFilePtr & dmfile,
-    const ColumnDefines & write_columns)
+    const ColumnDefines & write_columns,
+    NGramBloomColumnSizes ngram_columns)
     : writer(
-        dmfile,
-        write_columns,
-        context.getFileProvider(),
-        context.getWriteLimiter(),
-        DMFileWriter::Options{
-            CompressionSettings(
-                context.getSettingsRef().dt_compression_method,
-                context.getSettingsRef().dt_compression_level),
-            context.getSettingsRef().min_compress_block_size,
-            context.getSettingsRef().max_compress_block_size})
+          dmfile,
+          write_columns,
+          context.getFileProvider(),
+          context.getWriteLimiter(),
+          DMFileWriter::Options{
+              CompressionSettings(
+                  context.getSettingsRef().dt_compression_method,
+                  context.getSettingsRef().dt_compression_level),
+              context.getSettingsRef().min_compress_block_size,
+              context.getSettingsRef().max_compress_block_size,
+              std::move(ngram_columns)})
 {}
 
 } // namespace DB::DM

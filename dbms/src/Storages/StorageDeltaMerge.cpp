@@ -844,7 +844,13 @@ BlockInputStreams StorageDeltaMerge::read(
         query_info.req_id,
         tracing_logger);
 
-    auto filter = PushDownFilter::build(query_info, columns_to_read, store->getTableColumns(), context, tracing_logger);
+    auto filter = PushDownFilter::build(
+        query_info,
+        columns_to_read,
+        store->getTableColumns(),
+        context,
+        tracing_logger,
+        !store->getNGramBloomColumns().empty());
 
     auto runtime_filter_list = parseRuntimeFilterList(query_info, store->getTableColumns(), context, tracing_logger);
 
@@ -931,7 +937,13 @@ void StorageDeltaMerge::read(
         query_info.req_id,
         tracing_logger);
 
-    auto filter = PushDownFilter::build(query_info, columns_to_read, store->getTableColumns(), context, tracing_logger);
+    auto filter = PushDownFilter::build(
+        query_info,
+        columns_to_read,
+        store->getTableColumns(),
+        context,
+        tracing_logger,
+        !store->getNGramBloomColumns().empty());
 
     auto runtime_filter_list = parseRuntimeFilterList(query_info, store->getTableColumns(), context, tracing_logger);
 
@@ -1206,7 +1218,7 @@ std::pair<DB::DecodingStorageSchemaSnapshotConstPtr, BlockUPtr> StorageDeltaMerg
             store->getHandle(),
             decoding_schema_epoch++,
             with_version_column,
-            schema_read_tso);
+            schema_read_tso.value_or(0));
         cache_blocks.clear();
         decoding_schema_changed = false;
     }
@@ -1404,12 +1416,12 @@ void StorageDeltaMerge::alterSchemaChange(
 {
     // Compare under the existing AlterLock. A delayed older read can use the
     // newer schema/read pair already published by another request.
-    if (read_tso != 0 && read_tso < schema_read_tso)
+    if (read_tso != 0 && read_tso < schema_read_tso.value_or(0))
         return;
 
     // Clear the previous watermark before changing schema, so a failed update
     // cannot pair the changed schema with the previous schema's read TSO.
-    schema_read_tso = 0;
+    schema_read_tso.reset();
     /// 1. update columnsDescription of ITableDeclaration
     /// 2. update table info
     /// 3. update store's columns
@@ -1871,7 +1883,8 @@ DeltaMergeStorePtr & StorageDeltaMerge::getAndMaybeInitStore(ThreadPool * thread
             rowkey_column_size,
             std::move(index_infos),
             DeltaMergeStore::Settings(),
-            thread_pool);
+            thread_pool,
+            tidb_table_info.getNGramBloomColumns());
         table_column_info.reset(nullptr);
         store_inited.store(true, std::memory_order_release);
     }

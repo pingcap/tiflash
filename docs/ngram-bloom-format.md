@@ -1,0 +1,116 @@
+# NGram Bloom summary layout
+
+A classic Stable V3 DMFile can store one `<column-id>.ngb` merged subfile per
+indexed text column. The containing DMFile supplies its physical range,
+checksum algorithm and frame length. Writers require a persisted checksum
+algorithm and a nonzero frame length. The summary consists of a fixed header,
+a directory and raw bitmaps. The header, the directory and each covered pack
+bitmap start separate DMFile checksum streams. All integer fields below use
+unsigned little-endian encoding without padding.
+
+## Header
+
+Offsets refer to the 35 plaintext bytes inside the header stream.
+
+| Offset | Bytes | Meaning |
+| ---: | ---: | --- |
+| 0 | 8 | ASCII `NGBLOOM` followed by a zero byte |
+| 8 | 1 | Layout identifier, 1 |
+| 9 | 1 | Flags, 0 |
+| 10 | 8 | Physical DMFile ID shared by references to this immutable file |
+| 18 | 4 | Keyspace ID |
+| 22 | 8 | Column ID as a 64-bit bit pattern |
+| 30 | 2 | Number of packs P, 1 through 65,535 |
+| 32 | 1 | Gram size in Unicode scalar values, 2 or 3 |
+| 33 | 1 | Hash algorithm ID, 1 for the gram hash and double hashing below |
+| 34 | 1 | Normalization ID, 1 for the TiFlash Unicode lowercase mapping |
+
+The reader accepts this single layout. All flag bits are mandatory to
+understand. Layout 1 defines no flags, so any set bit makes the reader fall
+back to ordinary scanning for the column. An unknown layout, gram size,
+hash algorithm or normalization ID also triggers this fallback. The reader also
+requires the file gram size to match the current index definition before
+loading its directory or bitmaps.
+
+Normalization ID 1 identifies the Unicode scalar-to-lowercase mapping used
+to build the bitmaps and compile patterns. A change to that mapping requires
+a new normalization ID, so readers cannot prune with incompatible bitmaps.
+
+## Directory
+
+The directory contains exactly `13*P + 8` plaintext bytes. Each pack has one
+descriptor in the same physical order as the DMFile pack statistics.
+
+| Order | Count | Layout | Meaning |
+| --- | ---: | --- | --- |
+| Pack descriptors | P | rows u32, parameters u8, digest u64 | Rows must match DMFile pack statistics. Zero parameters and a zero digest mark an uncovered pack. |
+| Trailer | 1 | digest u64 | SipHash-2-4 with zero keys over the entire plaintext header and all pack descriptors, excluding the trailer. |
+
+For a covered pack's parameter byte p, bits 0–2 store the actual number of
+hash probes k, from 1 through 7. Bits 3–7 store e, the base-2 logarithm of
+the bitmap size in bytes. The reader accepts e from 0 through 14. The payload
+contains exactly `B = 2^e` raw bytes. For example, p = 0x6f means k = 7 and
+B = 8192 bytes. The descriptor's digest is SipHash-2-4 with zero keys over p
+followed by these B plaintext bytes.
+
+Each covered pack has its own bitmap, even when another pack has identical
+contents. The first bitmap starts immediately after the framed directory.
+Each next offset is the previous offset plus the previous bitmap's framed
+size. An uncovered pack has no payload or frame. For a plaintext length L
+the framed size is `L + ceil(L / frame_length) * frame_header_bytes`. The
+final bitmap must end at the subfile boundary. With the classic cluster's
+XXH3 setting a frame header occupies 16 bytes.
+
+## Construction and lookup
+
+Within one literal run the builder lowercases each Unicode scalar and packs
+the most recent `gram_size` consecutive scalars into an unsigned integer,
+using 21 bits per scalar and placing the oldest scalar first (most significant).
+The resulting gram occupies 42 bits for size 2 or 63 bits for size 3. It applies CityHash v1.0.2 `Hash128to64` to the pair
+`(gram, 0x9e3779b97f4a7c15)`. For hash h, probe i tests bit
+`(low32(h) + i * (high32(h) | 1)) & (8*B - 1)`, with i from 0 through
+k−1. Bit 0 is the low bit of byte 0. The original LIKE expression evaluates
+the remaining rows.
+
+The writer uses k = 7 and starts with a 16,384-byte working bitmap. After
+completing a pack, it folds the upper half onto the lower half by bitwise OR
+while the resulting density is at most 50%. Each halving maps all the original
+probe positions into the smaller mask and can introduce extra positives. The
+reader probes the stored B and k directly. If the full working bitmap is
+already denser than 50%, the writer retains it at full size while the pack is
+eligible. The SQL index definition uses these construction defaults.
+
+The builder skips NULL rows. A covered pack containing no grams, including an
+all-NULL pack, stores a one-byte zero bitmap. Invalid UTF-8, a value larger
+than 1 MiB or a working bitmap with at most 808 zero bits makes the pack
+uncovered. Construction stops for that pack and its descriptor stores zero parameters and digest. The
+near-saturation cutoff is a writer cost heuristic. At this cutoff the
+independent-bit model for seven probes and 16 distinct missing grams predicts
+at least 50% pass probability. The actual skip rate depends on the workload.
+A column with no covered packs has no summary.
+
+## Bounds and failure handling
+
+Each file-column directory is limited to 1 MiB. At the wire limit of 65,535
+packs it occupies 851,963 plaintext bytes. A larger pack count cannot be
+represented, so the writer omits that file-column summary. The same pack
+count also bounds in-memory descriptors.
+
+The writer charges the allocated capacity of each retained bitmap against a
+16 MiB payload budget. The physical subfile is limited to 32 MiB including
+all frames. Before retaining a bitmap the writer accounts for physical header
+and directory bytes, reserving space for all representable pack descriptors.
+The writer allocates this budget in physical pack order. A pack exceeding
+either budget stays uncovered. Earlier packs keep their bitmaps, so coverage
+can favor the start of the file. A later, smaller bitmap can still fit the
+remaining budget. Once no payload bytes remain, construction stops for all
+subsequent packs in the column.
+
+The reader verifies the file identity, parameters, pack rows and entire
+directory. It derives every physical range and checks the 16 MiB cumulative
+bitmap limit before allocating payloads. It reads only bitmaps of surviving
+candidates. Adjacent physical ranges can be read together up to 256 KiB per
+request. A single larger framed bitmap is read on its own. Damage in metadata
+or any selected bitmap leaves all of this column's candidates on the ordinary
+scan path for that read. Unselected bitmaps remain unread. These decisions
+affect Stable payload pruning after the MVCC visibility scan.

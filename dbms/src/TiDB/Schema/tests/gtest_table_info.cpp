@@ -179,6 +179,92 @@ try
 }
 CATCH
 
+TEST(TiDBTableInfoTest, NGramBloomColumns)
+{
+    // The relevant TableInfo fields from TiDB after CREATE INDEX ... USING NGRAM_BLOOM.
+    const String json = R"json({
+        "id":113,"name":{"O":"t_plan","L":"t_plan"},"state":5,"pk_is_handle":false,"update_timestamp":0,
+        "cols":[{"id":2,"name":{"O":"label","L":"label"},"offset":0,"state":5,
+                 "type":{"Tp":15,"Flag":0,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
+        "index_info":[
+            {"id":1,"idx_name":{"O":"regular","L":"regular"},"index_type":1,"state":5,"is_unique":false,
+             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]},
+            {"id":2,"idx_name":{"O":"only_bloom","L":"only_bloom"},"index_type":7,"ngram_gram_size":3,"state":5,"is_unique":false,
+             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]}],
+        "tiflash_replica":{"Count":1}})json";
+    TableInfo table(json, NullspaceID);
+    ASSERT_EQ(table.index_infos.size(), 1);
+    ASSERT_EQ(table.index_infos.front().idx_name, "only_bloom");
+    const NGramBloomColumnSizes trigram{{2, 3}};
+    const NGramBloomColumnSizes bigram{{2, 2}};
+    auto round_trip = [](const TableInfo & info) {
+        return TableInfo(info.serialize(), NullspaceID);
+    };
+    EXPECT_EQ(round_trip(table).getNGramBloomColumns(), trigram);
+
+    auto & index = table.index_infos.front();
+    auto missing_size = index.getJSONObject();
+    missing_size->remove("ngram_gram_size");
+    index.deserialize(missing_size);
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    EXPECT_TRUE(round_trip(table).getNGramBloomColumns().empty());
+
+    for (const Int64 size : {0, 2, 3, 1, 259, -1})
+    {
+        auto index_json = index.getJSONObject();
+        index_json->set("ngram_gram_size", size);
+        index.deserialize(index_json);
+        const auto restored = round_trip(table);
+        ASSERT_EQ(restored.index_infos.size(), 1);
+        EXPECT_EQ(restored.index_infos.front().ngram_gram_size, size);
+        if (size == 3)
+            EXPECT_EQ(restored.getNGramBloomColumns(), trigram);
+        else if (size == 2)
+            EXPECT_EQ(restored.getNGramBloomColumns(), bigram);
+        else
+            EXPECT_TRUE(restored.getNGramBloomColumns().empty());
+    }
+    for (const auto & value : {Poco::Dynamic::Var("two"), Poco::Dynamic::Var(false), Poco::Dynamic::Var()})
+    {
+        auto malformed = index.getJSONObject();
+        malformed->set("ngram_gram_size", value);
+        index.deserialize(malformed);
+        EXPECT_TRUE(round_trip(table).getNGramBloomColumns().empty());
+    }
+    index.ngram_gram_size = 2;
+
+    auto duplicate = table;
+    duplicate.index_infos.emplace_back(index);
+    EXPECT_EQ(duplicate.getNGramBloomColumns(), bigram);
+    for (Int64 other_size : {3, 259})
+    {
+        duplicate.index_infos.front().ngram_gram_size = other_size;
+        EXPECT_TRUE(duplicate.getNGramBloomColumns().empty());
+        std::swap(duplicate.index_infos.front(), duplicate.index_infos.back());
+        EXPECT_TRUE(duplicate.getNGramBloomColumns().empty());
+        std::swap(duplicate.index_infos.front(), duplicate.index_infos.back());
+    }
+
+    index.state = TiDB::StateWriteOnly;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    index.state = TiDB::StatePublic;
+    index.is_invisible = true;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    index.is_invisible = false;
+    auto & ref = index.idx_cols.front();
+    ref.offset = 1;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    ref.offset = 0;
+    ref.name = "other";
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    ref.name = "label";
+    ref.length = 2;
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+    ref.length = -1;
+    table.columns.front().setGeneratedColumnFlag();
+    EXPECT_TRUE(table.getNGramBloomColumns().empty());
+}
+
 TEST(TiDBTableInfoTest, ParseVectorIndexJSON)
 try
 {

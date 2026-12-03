@@ -235,7 +235,8 @@ public:
             bool enable_del_clean_read = false,
             const std::vector<IdSetPtr> & read_packs = {},
             bool need_row_id = false,
-            BitmapFilterPtr bitmap_filter = nullptr);
+            BitmapFilterPtr bitmap_filter = nullptr,
+            const DMFilePackFilterResults & pack_filters = {});
 
         SkippableBlockInputStreamPtr getInputStreamWithPackFilterResult(
             const DMContext & dm_context, //

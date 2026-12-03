@@ -117,6 +117,7 @@ private:
         const TiDB::TableInfo & new_table_info,
         const ManageableStoragePtr & storage);
 
+    void refreshNGramBloomIndexes(DatabaseID database_id, const TiDB::TableInfoPtr & table_info);
     void applySetTiFlashReplica(DatabaseID database_id, TableID table_id);
     void updateTiFlashReplicaNumOnStorage(
         DatabaseID database_id,
