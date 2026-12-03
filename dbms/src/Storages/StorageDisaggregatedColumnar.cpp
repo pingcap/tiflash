@@ -19,11 +19,8 @@
 #include <Common/MyTime.h>
 #include <Common/RedactHelpers.h>
 #include <Common/Stopwatch.h>
-<<<<<<< HEAD
-=======
 #include <Common/SyncPoint/SyncPoint.h>
 #include <Common/TiFlashException.h>
->>>>>>> 9966c04c63 (columnar: support cancel running mpp tasks (#11304))
 #include <Core/NamesAndTypes.h>
 #include <DataStreams/AddExtraTableIDColumnTransformAction.h>
 #include <DataStreams/FilterTransformAction.h>
