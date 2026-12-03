@@ -72,6 +72,12 @@ ColumnWithTypeAndName atScanOffset(ColumnWithTypeAndName column, Int32 offset)
 class ColumnarLateMaterializationTest : public FunctionTest
 {
 protected:
+    void SetUp() override
+    {
+        FunctionTest::SetUp();
+        context->getDAGContext()->log = Logger::get();
+    }
+
     static tipb::Executor tableScan(std::initializer_list<tipb::ColumnInfo> columns, bool partition = false)
     {
         tipb::Executor executor;
