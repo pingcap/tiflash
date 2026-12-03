@@ -956,6 +956,49 @@ google::protobuf::RepeatedPtrField<tipb::Expr> RNColumnarReadTask::getLateMateri
         early_block);
 }
 
+std::unique_ptr<FilterTransformAction> RNColumnarReadTask::buildLateMaterializationFilterAction(
+    const Block & early_header) const
+{
+    // Resolve metadata by the original scan-offset names, just like predicate remapping.
+    // ColumnIDs are not projection identities (aliases can share an ID, and casts can reset it).
+    const auto conditions = getLateMaterializationFilterConditions(early_header);
+    TiDB::ColumnInfos early_scan_columns(early_header.columns());
+    size_t matched_columns = 0;
+    const auto & scan_columns = shared_reader_context->scan_columns;
+    for (size_t i = 0; i < scan_columns.size(); ++i)
+    {
+        const auto name = genNameForExchangeReceiver(static_cast<Int32>(i));
+        if (!early_header.has(name))
+            continue;
+        early_scan_columns[early_header.getPositionByName(name)] = scan_columns[i];
+        ++matched_columns;
+    }
+    RUNTIME_CHECK(matched_columns == early_header.columns(), matched_columns, early_header.columns());
+
+    DAGExpressionAnalyzer analyzer(early_header, getContext());
+    ExpressionActionsChain chain;
+    auto & step = analyzer.initAndGetLastStep(chain);
+    const auto & actions = step.actions;
+    // Match extraCast in both downstream pipelines, but only on the evaluation copy:
+    // UTC TIMESTAMP -> session time, nanosecond Int64 TIME -> MyDuration(fsp), and commit-ts casts.
+    auto [has_cast, casted_columns]
+        = analyzer.buildExtraCastsAfterTS(actions, std::vector<UInt8>(early_header.columns(), 1), early_scan_columns);
+    if (has_cast)
+    {
+        NamesWithAliases projection;
+        for (size_t i = 0; i < early_header.columns(); ++i)
+            projection.emplace_back(casted_columns[i], early_header.getByPosition(i).name);
+        actions->add(ExpressionAction::project(projection));
+    }
+
+    const auto filter_column = analyzer.buildFilterColumn(actions, conditions, true);
+    for (const auto & column : early_header)
+        step.required_output.push_back(column.name);
+    step.required_output.push_back(filter_column);
+    chain.finalize();
+    return std::make_unique<FilterTransformAction>(early_header, actions, filter_column);
+}
+
 std::unordered_set<ColumnID> RNColumnarReadTask::getExactFilterColumnIDs() const
 {
     std::unordered_set<ColumnID> column_ids;
@@ -1040,21 +1083,6 @@ bool RNColumnarReadTask::isLateMaterializationFilterEligible(String * reason) co
                 getLogicalTableID());
             return false;
         }
-        const bool needs_timezone_cast
-            = !shared_reader_context->context->getTimezoneInfo().is_utc_timezone && column.tp == TiDB::TypeTimestamp;
-        if (needs_timezone_cast || column.tp == TiDB::TypeTime)
-        {
-            setReason("unsupported_filter_column_type");
-            LOG_DEBUG(
-                shared_reader_context->log,
-                "Columnar late materialization filter is ineligible: reason=unsupported_filter_column_type, "
-                "column_id={}, timezone_cast={}, executor_id={}, table_id={}",
-                column.id,
-                needs_timezone_cast,
-                getExecutorID(),
-                getLogicalTableID());
-            return false;
-        }
     }
     setReason("eligible");
     LOG_DEBUG(
@@ -1094,6 +1122,16 @@ void RNColumnarReadTask::replaceReaderWork(
 }
 
 #ifdef DBMS_PUBLIC_GTEST
+RNColumnarReadTaskPtr RNColumnarReadTask::createForFilterTest(
+    const Context & context,
+    const TiDBTableScan & table_scan,
+    const FilterConditions & filter_conditions)
+{
+    auto shared = buildColumnarReaderSharedContext(Logger::get(), context, 0, table_scan, filter_conditions);
+    // Use the real predicate/scan setup without opening a CSE reader or contacting PD.
+    return std::make_shared<RNColumnarReadTask>(std::vector<RNColumnarReaderPlan>{{}}, 1, std::move(shared));
+}
+
 RNColumnarReadTaskPtr RNColumnarReadTask::createForCancellationTest(
     ColumnarCancellationPtr cancellation,
     PipelineExecutorContext * exec_context,
@@ -1986,21 +2024,8 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
 
     if (!late_materialization_filter_action)
     {
-        // The filter expression and action graph are invariant for one input
-        // stream. Building them for every 10K-row batch makes LM spend most of
-        // its time in planner setup instead of row filtering.
-        Block filter_header = early_block.cloneEmpty();
-        NamesAndTypes early_names_and_types;
-        early_names_and_types.reserve(filter_header.columns());
-        for (const auto & column : filter_header)
-            early_names_and_types.emplace_back(column.name, column.type);
-        DAGExpressionAnalyzer lm_analyzer(std::move(early_names_and_types), context);
-        auto filter_conditions = task->getLateMaterializationFilterConditions(filter_header);
-        auto filter_actions = lm_analyzer.buildPushDownFilter(filter_conditions, true);
-        late_materialization_filter_action = std::make_unique<FilterTransformAction>(
-            filter_header,
-            std::get<0>(filter_actions),
-            std::get<1>(filter_actions));
+        // Cache the casts and exact predicate together for all batches of this stream.
+        late_materialization_filter_action = task->buildLateMaterializationFilterAction(early_block.cloneEmpty());
     }
     auto & filter_action = *late_materialization_filter_action;
     Block evaluation_block = early_block;
