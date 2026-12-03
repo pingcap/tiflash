@@ -746,6 +746,35 @@ filters; partition scans; reordered/omitted columns; aliased scan metadata;
 all/none/partial selections; cached-action reuse; and preservation of raw output
 values and types. These are action-level tests, not evidence of L2 I/O savings.
 
+`tests/fullstack-test-next-gen-columnar/temporal_late_materialization.py` is a
+focused end-to-end regression for a disposable columnar compose stack. It creates
+32,768 rows with nullable `TIMESTAMP(6)`, `TIME(0/4/6)` and sixteen nullable,
+variable-width payload columns containing their row identities. Table-scoped flush
+and columnar major compaction prepare L2. The test compares complete, ordered
+results with TiDB late-materialization planning enabled, with it disabled, and
+with TiKV. It also checks query-local `MPPTaskStatistics`: LM must be enabled,
+multiple batches must execute, nonempty queries must load L2 late packs and gather
+late rows, and the empty-selection query must discard batches without loading late
+packs. The combined and empty cases require both Selection and TableScan predicates
+in the actual plan. Merely obtaining equal results through a fallback reader fails
+the test.
+
+Run it from `tests/fullstack-test-next-gen-columnar` after starting an isolated
+stack with the current TiFlash install tree:
+
+```bash
+python3 temporal_late_materialization.py --project "$COMPOSE_PROJECT_NAME" --output "$PWD/results"
+```
+
+For this small dataset, set the test stack's TiFlash profile settings
+`columnar_l2_late_materialization_min_late_to_early_ratio` and
+`columnar_l2_late_materialization_min_selection_skip_ratio` to zero. Do not change
+production defaults. The script uses a Docker MySQL client on the compose network
+and the TiKV status API; it requires neither exposed host ports nor Python database
+packages. Results, plans, per-query scan logs and a JSON counter/hash summary are
+saved in the output directory. This focused test does not replace concurrency,
+retry, mixed-version MVCC, sanitizer or performance testing.
+
 Further TiFlash unit and integration coverage is needed for:
 
 1. Early projection extraction and original-header reconstruction.

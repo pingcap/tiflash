@@ -81,7 +81,10 @@ protected:
         if (partition)
             executor.mutable_partition_table_scan()->set_table_id(42);
         else
+        {
             executor.mutable_tbl_scan()->set_table_id(42);
+            executor.mutable_tbl_scan()->set_keep_order(false);
+        }
         for (const auto & column : columns)
             *scan_columns->Add() = column;
         return executor;
