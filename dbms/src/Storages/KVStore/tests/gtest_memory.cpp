@@ -14,13 +14,13 @@
 
 #include <Common/Logger.h>
 #include <Common/MemoryTracker.h>
+#include <Common/MemoryTrackerSetter.h>
 #include <Debug/MockKVStore/MockSSTGenerator.h>
 #include <Debug/MockKVStore/MockUtils.h>
 #include <Debug/MockTiDB.h>
 #include <Debug/dbgTools.h>
 #include <RaftStoreProxyFFI/ColumnFamily.h>
 #include <Storages/KVStore/Decode/RegionDataRead.h>
-#include <Storages/KVStore/KVStoreMemoryTracker.h>
 #include <Storages/KVStore/MultiRaft/ApplySnapshot.h>
 #include <Storages/KVStore/Read/LearnerRead.h>
 #include <Storages/KVStore/Region.h>
@@ -29,7 +29,6 @@
 #include <Storages/RegionQueryInfo.h>
 #include <common/config_common.h> // Included for `USE_JEMALLOC`
 
-#include <ext/scope_guard.h>
 #include <thread>
 
 extern std::shared_ptr<MemoryTracker> root_of_kvstore_mem_trackers;
@@ -40,49 +39,87 @@ namespace DB::tests
 {
 using namespace DB::RecordKVFormat;
 
-TEST(KVStoreMemoryTrackerTest, BatchesAllocationsAndReleases)
+TEST(RegionDataMemoryTest, SettlesSnapshotPayloadOnHandoff)
 {
     const auto baseline = root_of_kvstore_mem_trackers->get();
-    std::thread worker([&] {
-        constexpr Int64 batch_size = 1024 * 1024;
-        KVStoreMemoryTracker::reportAlloc(1);
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + batch_size);
-        KVStoreMemoryTracker::reportDealloc(1);
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + batch_size);
-
-        KVStoreMemoryTracker::reportAlloc(1);
-        KVStoreMemoryTracker::reportDelta(batch_size);
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + 2 * batch_size);
-        KVStoreMemoryTracker::reportDealloc(batch_size + 1);
+    for (int i = 0; i < 3; ++i)
+    {
+        RegionData destination;
+        {
+            RegionData source;
+            std::thread worker([&] {
+                MemoryTrackerSetter tracker(true, root_of_kvstore_mem_trackers.get());
+                source.insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue("retained"));
+                EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+                EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), source.dataSize());
+            });
+            worker.join();
+            ASSERT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(source.dataSize()));
+            destination.mergeFrom(source);
+        }
+        ASSERT_GT(destination.dataSize(), 0);
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(destination.dataSize()));
+        destination.remove(ColumnFamilyType::Default, genKey(1, 1, 1));
         EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
-    });
-    worker.join();
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+    }
 }
 
-TEST(KVStoreMemoryTrackerTest, SettlesCrossThreadRelease)
+TEST(RegionDataMemoryTest, AccountsForPartialMerge)
 {
     const auto baseline = root_of_kvstore_mem_trackers->get();
-    std::thread allocator([&] {
-        constexpr Int64 batch_size = 1024 * 1024;
-        constexpr Int64 bytes = 4096;
-        KVStoreMemoryTracker::reportAlloc(bytes);
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + batch_size);
-
-        std::thread releaser([] { KVStoreMemoryTracker::reportDealloc(bytes); });
-        releaser.join();
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + batch_size - bytes);
-    });
-    allocator.join();
+    {
+        RegionData destination;
+        destination.insert(ColumnFamilyType::Default, genKey(1, 2, 1), TiKVValue("destination"));
+        const auto original_size = destination.dataSize();
+        {
+            RegionData source;
+            const auto inserted = source.insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue("first"));
+            source.insert(ColumnFamilyType::Default, genKey(1, 2, 1), TiKVValue("duplicate"));
+            EXPECT_THROW(destination.mergeFrom(source), Exception);
+            EXPECT_EQ(destination.dataSize(), original_size + inserted.payload);
+        }
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(destination.dataSize()));
+    }
     EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
 }
+
+TEST_F(RegionKVStoreTest, IngestSSTSettlesMemoryAccounting)
+try
+{
+    auto & ctx = TiFlashTestEnv::getGlobalContext();
+    auto & tmt = ctx.getTMTContext();
+    initStorages();
+    auto & kvs = getKVS();
+    const auto table_id = proxy_instance->bootstrapTable(ctx, kvs, tmt);
+    constexpr RegionID region_id = 1;
+    proxy_instance->bootstrapWithRegion(kvs, tmt, region_id, std::make_pair(genKey(table_id, 0), genKey(table_id, 10)));
+    auto region = kvs.getRegion(region_id);
+    ASSERT_NE(region, nullptr);
+
+    MockSSTReader::getMockSSTData().clear();
+    MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
+    const auto key = genKey(table_id, 1, 1);
+    const std::string value = "retained";
+    default_cf.insert_raw(key.getStr(), value);
+    default_cf.finish_file();
+    default_cf.freeze();
+    const auto ssts = default_cf.ssts();
+    const auto baseline = root_of_kvstore_mem_trackers->get();
+    for (int i = 0; i < 3; ++i)
+    {
+        kvs.handleIngestSST(region_id, {ssts.data(), ssts.size()}, region->appliedIndex() + 1, 1, tmt);
+        ASSERT_EQ(region->dataSize(), key.dataSize() + value.size());
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(region->dataSize()));
+        region->removeDebug("default", key);
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+    }
+}
+CATCH
 
 
 TEST_F(RegionKVStoreTest, MemoryTracker1)
 try
 {
-    KVStoreMemoryTracker::setBatchingEnabledForTest(false);
-    SCOPE_EXIT({ KVStoreMemoryTracker::setBatchingEnabledForTest(true); });
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();
     initStorages();
@@ -333,10 +370,12 @@ try
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         ASSERT_EQ(new_region->dataSize(), new_region->getData().totalSize());
         region->mergeDataFrom(*new_region);
-        ASSERT_EQ(root_of_kvstore_mem_trackers->get(), expected);
+        ASSERT_EQ(root_of_kvstore_mem_trackers->get(), expected + new_region->dataSize());
         ASSERT_EQ(region->dataSize(), expected);
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         ASSERT_EQ(new_region->dataSize(), new_region->getData().totalSize());
+        new_region.reset();
+        ASSERT_EQ(root_of_kvstore_mem_trackers->get(), expected);
         ASSERT_EQ(original_size, region_table.getTableRegionSize(NullspaceID, table_id));
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 2);
     }
@@ -378,6 +417,8 @@ try
         ASSERT_EQ(new_region->getData().totalSize(), new_region->dataSize() + decoded_lock_size);
         region->mergeDataFrom(*new_region);
         ASSERT_EQ(original_size, region_table.getTableRegionSize(NullspaceID, table_id));
+        ASSERT_EQ(root_of_kvstore_mem_trackers->get(), expected + new_region->dataSize());
+        new_region.reset();
         ASSERT_EQ(root_of_kvstore_mem_trackers->get(), expected);
         ASSERT_EQ(region->dataSize(), expected);
         ASSERT_EQ(region->getData().totalSize(), region->dataSize() + 2 * decoded_lock_size);
@@ -526,8 +567,6 @@ CATCH
 TEST_F(RegionKVStoreTest, MemoryTracker2)
 try
 {
-    KVStoreMemoryTracker::setBatchingEnabledForTest(false);
-    SCOPE_EXIT({ KVStoreMemoryTracker::setBatchingEnabledForTest(true); });
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();
     initStorages();
@@ -614,8 +653,6 @@ std::tuple<RegionPtr, PrehandleResult> genPreHandlingRegion(
 TEST_F(RegionKVStoreTest, RegionTableBeingRecreated)
 try
 {
-    KVStoreMemoryTracker::setBatchingEnabledForTest(false);
-    SCOPE_EXIT({ KVStoreMemoryTracker::setBatchingEnabledForTest(true); });
     LoggerPtr log = Logger::get();
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();

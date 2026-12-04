@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/MemoryTracker.h>
 #include <Common/TiFlashMetrics.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/FFI/ColumnFamily.h>
-#include <Storages/KVStore/KVStoreMemoryTracker.h>
 #include <Storages/KVStore/MultiRaft/RegionData.h>
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 #include <Storages/KVStore/TiKVHelpers/DecodedLockCFValue.h>
+
+#include <ext/scope_guard.h>
 
 namespace DB
 {
@@ -29,10 +31,24 @@ extern const int LOGICAL_ERROR;
 extern const int ILLFORMAT_RAFT_ROW;
 } // namespace ErrorCodes
 
+namespace
+{
+void recordPayloadMemoryChange(Int64 delta)
+{
+    if (delta == 0)
+        return;
+    if (current_memory_tracker == root_of_kvstore_mem_trackers.get())
+        CurrentMemoryTracker::alloc(delta);
+    else if (delta > 0)
+        root_of_kvstore_mem_trackers->alloc(delta, false);
+    else
+        root_of_kvstore_mem_trackers->free(-delta);
+}
+} // namespace
+
 void RegionData::recordMemChange(const RegionDataMemDiff & delta)
 {
-    if (delta.payload != 0)
-        KVStoreMemoryTracker::reportDelta(delta.payload);
+    recordPayloadMemoryChange(delta.payload);
     // A region splits and merges, but its derived region all belong to the same table.
     // So we can summarize here rather than `updateMemoryUsage`.
     if (region_table_ctx)
@@ -263,12 +279,14 @@ void RegionData::splitInto(const RegionRange & range, RegionData & new_region_da
 void RegionData::mergeFrom(const RegionData & ori_region_data)
 {
     RegionDataMemDiff size_changed;
-    size_changed.add(default_cf.mergeFrom(ori_region_data.default_cf));
-    size_changed.add(write_cf.mergeFrom(ori_region_data.write_cf));
-    // recordMemChange: Remember to track memory here if we have a region-wise metrics later.
-    size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
-    updateMemoryUsage(size_changed);
-    // `mergeFrom` won't delete from source region. So we don't update it here.
+    // Both Regions retain their entries until the source is released. Account for inserts even if a later key fails.
+    SCOPE_EXIT({
+        recordPayloadMemoryChange(size_changed.payload);
+        updateMemoryUsage(size_changed);
+    });
+    default_cf.mergeFrom(ori_region_data.default_cf, size_changed);
+    write_cf.mergeFrom(ori_region_data.write_cf, size_changed);
+    lock_cf.mergeFrom(ori_region_data.lock_cf, size_changed);
 }
 
 size_t RegionData::dataSize() const
