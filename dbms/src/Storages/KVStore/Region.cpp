@@ -25,7 +25,9 @@
 #include <Storages/KVStore/Types.h>
 #include <common/logger_useful.h>
 
+#include <atomic>
 #include <ext/scope_guard.h>
+#include <limits>
 #include <memory>
 
 extern std::atomic<Int64> real_rss;
@@ -33,6 +35,20 @@ std::atomic<UInt64> tranquil_time_rss;
 
 namespace DB
 {
+namespace
+{
+// This value is local to the cache. The proxy can return Uncertain at startup.
+constexpr auto Uninitialized = static_cast<RaftstoreVer>(std::numeric_limits<UInt8>::max());
+std::atomic<RaftstoreVer> cluster_raftstore_ver_cache{Uninitialized};
+
+RaftstoreVer fetchClusterRaftstoreVer(const TiFlashRaftProxyHelper * proxy_helper)
+{
+    if (proxy_helper && proxy_helper->fn_get_cluster_raftstore_version)
+        return proxy_helper->fn_get_cluster_raftstore_version(proxy_helper->proxy_ptr, 0, 0);
+    return RaftstoreVer::Uncertain;
+}
+} // namespace
+
 RegionData::WriteCFIter Region::removeDataByWriteIt(const RegionData::WriteCFIter & write_it)
 {
     return data.removeDataByWriteIt(write_it);
@@ -271,18 +287,25 @@ ImutRegionRangePtr Region::getRange() const
     return meta.getRange();
 }
 
+void Region::initClusterRaftstoreVer(const TiFlashRaftProxyHelper & proxy_helper)
+{
+    if (cluster_raftstore_ver_cache.load(std::memory_order_relaxed) == Uninitialized)
+        cluster_raftstore_ver_cache.store(fetchClusterRaftstoreVer(&proxy_helper), std::memory_order_relaxed);
+}
+
+#ifdef DBMS_PUBLIC_GTEST
+void Region::resetClusterRaftstoreVerForTest()
+{
+    cluster_raftstore_ver_cache.store(Uninitialized, std::memory_order_relaxed);
+}
+#endif
+
 RaftstoreVer Region::getClusterRaftstoreVer()
 {
-    // In non-debug/test mode, we should assert the proxy_ptr be always not null.
-    if (likely(proxy_helper != nullptr))
-    {
-        if (likely(proxy_helper->fn_get_cluster_raftstore_version))
-        {
-            // Make debug funcs happy.
-            return proxy_helper->fn_get_cluster_raftstore_version(proxy_helper->proxy_ptr, 0, 0);
-        }
-    }
-    return RaftstoreVer::Uncertain;
+    const auto version = cluster_raftstore_ver_cache.load(std::memory_order_relaxed);
+    if (likely(version != Uninitialized))
+        return version;
+    return fetchClusterRaftstoreVer(proxy_helper);
 }
 
 UInt64 Region::version() const
