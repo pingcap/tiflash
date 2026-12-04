@@ -43,7 +43,7 @@ use kvengine::{
             filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
         },
         file::FdCache,
-        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig},
+        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig, FtsPreparedDocCache},
         schema_file::SchemaFile,
         sstable::{BlockCache, BlockCacheType},
         vector_index::{VectorIndexCache, VectorIndexConfig},
@@ -899,6 +899,7 @@ async fn request_snapshot_from_leader(
                     columnar_file_cache: Some(columnar_file_cache),
                     fts_cache,
                     fts_delta_cache,
+                    fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
                     meta_file_cache,
                     schema_files: Some(schema_files.clone()),
                     txn_chunk_manager,
@@ -1519,7 +1520,7 @@ mod tests {
             &MasterKey::new(&[1; 32]),
             Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
-        SnapAccess::new(&shard)
+        SnapAccess::new(&shard).expect("create snapshot access for test shard")
     }
 
     #[tokio::test]
