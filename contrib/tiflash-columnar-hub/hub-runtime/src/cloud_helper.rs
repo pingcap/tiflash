@@ -43,7 +43,7 @@ use kvengine::{
             filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
         },
         file::FdCache,
-        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig},
+        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig, FtsPreparedDocCache},
         schema_file::SchemaFile,
         sstable::{BlockCache, BlockCacheType},
         vector_index::{VectorIndexCache, VectorIndexConfig},
@@ -899,6 +899,7 @@ async fn request_snapshot_from_leader(
                     columnar_file_cache: Some(columnar_file_cache),
                     fts_cache,
                     fts_delta_cache,
+                    fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
                     meta_file_cache,
                     schema_files: Some(schema_files.clone()),
                     txn_chunk_manager,
@@ -1519,7 +1520,32 @@ mod tests {
             &MasterKey::new(&[1; 32]),
             Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
-        SnapAccess::new(&shard)
+        SnapAccess::new(&shard).expect("create snapshot access for test shard")
+    }
+
+    #[test]
+    fn remote_snapshot_preserves_change_set_sequence_for_cache_validation() {
+        let (start, end) = ApiV2::get_txn_keyspace_range(1);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_sequence(73);
+        let snapshot = change_set.mut_snapshot();
+        snapshot.set_outer_start(start.to_vec());
+        snapshot.set_outer_end(end.to_vec());
+        snapshot.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+        snapshot.set_data_sequence(61);
+        let shard = kvengine::Shard::new_for_ingest(
+            0,
+            &change_set,
+            Arc::new(kvengine::Options::default()),
+            &MasterKey::new(&[1; 32]),
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        let restored =
+            SnapAccess::new(&shard).expect("restore snapshot access from test change set");
+        let entry =
+            SnapCacheEntry::new(restored.get_meta_seq(), 89, Bytes::from_static(b"response"));
+        assert_eq!(entry.meta_seq, change_set.get_sequence());
+        assert_eq!(entry.write_seq, 89);
     }
 
     #[tokio::test]

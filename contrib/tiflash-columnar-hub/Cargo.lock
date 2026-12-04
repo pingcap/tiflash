@@ -422,7 +422,7 @@ dependencies = [
  "fail 0.5.1",
  "futures 0.3.32",
  "futures-util",
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "http 0.2.12",
  "hyper 0.14.26",
  "hyper-tls",
@@ -2406,7 +2406,7 @@ dependencies = [
 name = "error_code"
 version = "0.0.1"
 dependencies = [
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "kvproto",
  "lazy_static",
  "raft",
@@ -2941,7 +2941,21 @@ checksum = "1f2506de56197d01821c2d1d21082d2dcfd6c82d7a1d6e04d33f37aab6130632"
 dependencies = [
  "futures-executor",
  "futures-util",
- "grpcio-sys",
+ "grpcio-sys 0.10.3+1.44.0-patched (registry+https://github.com/rust-lang/crates.io-index)",
+ "libc",
+ "log",
+ "parking_lot 0.11.2",
+ "protobuf 2.8.0",
+]
+
+[[package]]
+name = "grpcio"
+version = "0.10.4"
+source = "git+https://github.com/tikv/grpc-rs?branch=cse#8207398fc1e71200ee07a3a73bca57b2a8a1b15d"
+dependencies = [
+ "futures-executor",
+ "futures-util",
+ "grpcio-sys 0.10.3+1.44.0-patched (git+https://github.com/tikv/grpc-rs?branch=cse)",
  "libc",
  "log",
  "parking_lot 0.11.2",
@@ -2962,6 +2976,21 @@ name = "grpcio-sys"
 version = "0.10.3+1.44.0-patched"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f23adc509a3c4dea990e0ab8d2add4a65389ee69c288b7851d75dd1df7a6d6c6"
+dependencies = [
+ "bindgen",
+ "cc",
+ "cmake",
+ "libc",
+ "libz-sys",
+ "openssl-sys",
+ "pkg-config",
+ "walkdir",
+]
+
+[[package]]
+name = "grpcio-sys"
+version = "0.10.3+1.44.0-patched"
+source = "git+https://github.com/tikv/grpc-rs?branch=cse#8207398fc1e71200ee07a3a73bca57b2a8a1b15d"
 dependencies = [
  "bindgen",
  "cc",
@@ -3875,7 +3904,7 @@ source = "git+https://github.com/pingcap/kvproto.git?rev=d80b6c5e7821b55f78092ca
 dependencies = [
  "bytes",
  "futures 0.3.32",
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "protobuf 2.8.0",
  "protobuf-build",
  "raft-proto",
@@ -4757,7 +4786,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 [[package]]
 name = "ownedbytes"
 version = "0.7.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -4864,7 +4893,7 @@ dependencies = [
  "error_code",
  "fail 0.5.1",
  "futures 0.3.32",
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "hex 0.4.3",
  "http 0.2.12",
  "kvproto",
@@ -6126,7 +6155,7 @@ dependencies = [
  "collections",
  "encryption",
  "futures-util",
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "http 0.2.12",
  "http 1.4.0",
  "http-body 1.0.1",
@@ -6945,7 +6974,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.22.1"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "aho-corasick",
  "arc-swap 1.9.1",
@@ -6995,7 +7024,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.6.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "bitpacking",
 ]
@@ -7003,7 +7032,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -7018,7 +7047,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.7.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -7041,7 +7070,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.22.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "nom 7.1.3",
 ]
@@ -7049,7 +7078,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "tantivy-bitpacker",
  "tantivy-common",
@@ -7060,7 +7089,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "murmurhash32",
  "rand_distr",
@@ -7070,7 +7099,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#8a0e6896b0008a2e4d89888bf08f7d7e59ac30b6"
 dependencies = [
  "serde",
 ]
@@ -7288,7 +7317,7 @@ dependencies = [
  "dashmap 5.5.3",
  "fail 0.5.1",
  "futures 0.3.32",
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "hex 0.4.3",
  "hyper 0.14.26",
  "keys",
@@ -7393,6 +7422,7 @@ name = "tikv_util"
 version = "0.1.0"
 dependencies = [
  "arc-swap 1.9.1",
+ "async-channel",
  "async-speed-limit",
  "backtrace",
  "byteorder",
@@ -7403,13 +7433,14 @@ dependencies = [
  "cpu-time",
  "crc32fast",
  "crossbeam",
+ "dashmap 5.5.3",
  "derive_more",
  "error_code",
  "fail 0.5.1",
  "fs2",
  "futures 0.3.32",
  "futures-util",
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "http 0.2.12",
  "hyper 0.14.26",
  "kvproto",
@@ -7438,6 +7469,7 @@ dependencies = [
  "slog-global",
  "slog-json",
  "slog-term",
+ "static_assertions",
  "sysinfo",
  "thiserror 1.0.69",
  "tikv_alloc",
@@ -7555,7 +7587,7 @@ version = "0.0.1"
 source = "git+https://github.com/pingcap/tipb.git#7ed1acfec6949dda0395f6615671b542779e1b79"
 dependencies = [
  "futures 0.3.32",
- "grpcio",
+ "grpcio 0.10.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "protobuf 2.8.0",
  "protobuf-build",
 ]
@@ -8673,8 +8705,8 @@ dependencies = [
  "futures-task",
  "futures-util",
  "getrandom 0.2.17",
- "grpcio",
- "grpcio-sys",
+ "grpcio 0.10.4 (git+https://github.com/tikv/grpc-rs?branch=cse)",
+ "grpcio-sys 0.10.3+1.44.0-patched (git+https://github.com/tikv/grpc-rs?branch=cse)",
  "half",
  "hashbrown 0.14.5",
  "hashbrown 0.15.5",
