@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <Common/MemoryTracker.h>
 #include <Common/TiFlashMetrics.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/FFI/ColumnFamily.h>
+#include <Storages/KVStore/KVStoreMemoryTracker.h>
 #include <Storages/KVStore/MultiRaft/RegionData.h>
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 #include <Storages/KVStore/TiKVHelpers/DecodedLockCFValue.h>
-
-#include <ext/scope_guard.h>
 
 namespace DB
 {
@@ -31,59 +29,10 @@ extern const int LOGICAL_ERROR;
 extern const int ILLFORMAT_RAFT_ROW;
 } // namespace ErrorCodes
 
-namespace
-{
-constexpr Int64 payload_memory_batch_threshold = 1024 * 1024;
-
-void recordPayloadMemChange(Int64 delta)
-{
-    if (delta > 0)
-        root_of_kvstore_mem_trackers->alloc(delta, false);
-    else if (delta < 0)
-        root_of_kvstore_mem_trackers->free(-delta);
-}
-} // namespace
-
-thread_local RegionData::PayloadMemoryBatch * RegionData::PayloadMemoryBatch::current = nullptr;
-
-RegionData::PayloadMemoryBatch::PayloadMemoryBatch(const RegionData & region_data_)
-    : region_data(region_data_)
-    , previous(current)
-{
-    if (previous)
-        previous->flush();
-    current = this;
-}
-
-RegionData::PayloadMemoryBatch::~PayloadMemoryBatch()
-{
-    flush();
-    current = previous;
-}
-
-void RegionData::PayloadMemoryBatch::flush()
-{
-    recordPayloadMemChange(pending_delta);
-    pending_delta = 0;
-}
-
-void RegionData::PayloadMemoryBatch::add(Int64 delta)
-{
-    pending_delta += delta;
-    if (pending_delta >= payload_memory_batch_threshold || pending_delta <= -payload_memory_batch_threshold)
-        flush();
-}
-
 void RegionData::recordMemChange(const RegionDataMemDiff & delta)
 {
     if (delta.payload != 0)
-    {
-        auto * batch = PayloadMemoryBatch::current;
-        if (batch && &batch->region_data == this)
-            batch->add(delta.payload);
-        else
-            recordPayloadMemChange(delta.payload);
-    }
+        KVStoreMemoryTracker::reportDelta(delta.payload);
     // A region splits and merges, but its derived region all belong to the same table.
     // So we can summarize here rather than `updateMemoryUsage`.
     if (region_table_ctx)
@@ -320,26 +269,6 @@ void RegionData::mergeFrom(const RegionData & ori_region_data)
     size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
     updateMemoryUsage(size_changed);
     // `mergeFrom` won't delete from source region. So we don't update it here.
-}
-
-void RegionData::transferFrom(RegionData & source)
-{
-    RegionDataMemDiff transferred;
-    // Payload already belongs to the global tracker. Move the accounting with each successfully transferred KV.
-    SCOPE_EXIT({
-        updateMemoryUsage(transferred);
-        source.updateMemoryUsage(transferred.negative());
-        if (region_table_ctx != source.region_table_ctx)
-        {
-            if (region_table_ctx)
-                region_table_ctx->table_size += transferred.total();
-            if (source.region_table_ctx)
-                source.region_table_ctx->table_size -= transferred.total();
-        }
-    });
-    default_cf.transferFrom(source.default_cf, transferred);
-    write_cf.transferFrom(source.write_cf, transferred);
-    lock_cf.transferFrom(source.lock_cf, transferred);
 }
 
 size_t RegionData::dataSize() const

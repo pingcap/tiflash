@@ -151,7 +151,6 @@ public: // Simple Read and Write
     void clearAllData();
 
     void mergeDataFrom(const Region & other);
-    void mergeDataFrom(Region && other);
 
     // Assign data and meta by moving from `new_region`.
     void assignRegion(Region && new_region);
@@ -286,7 +285,7 @@ public: // Raft Read and Write
     UInt64 getSnapshotEventFlag() const { return snapshot_event_flag; }
 
     // IngestSST will first be applied to the `temp_region`, then we need to
-    // transfer the key-values from `temp_region` and advance the index and term.
+    // copy the key-values from `temp_region` and move forward the `index` and `term`
     void finishIngestSSTByDTFile(RegionPtr && temp_region, UInt64 index, UInt64 term);
 
     // Methods to handle orphan keys under raftstore v2.

@@ -38,27 +38,6 @@ public:
     using ConstWriteCFIter = RegionWriteCFData::Map::const_iterator;
     using LockInfoPtr = std::unique_ptr<kvrpcpb::LockInfo>;
 
-    // Batches global payload accounting for a temporary region on the current SST conversion thread.
-    class PayloadMemoryBatch
-    {
-    public:
-        explicit PayloadMemoryBatch(const RegionData &);
-        ~PayloadMemoryBatch();
-        PayloadMemoryBatch(const PayloadMemoryBatch &) = delete;
-        PayloadMemoryBatch & operator=(const PayloadMemoryBatch &) = delete;
-
-        void flush();
-
-    private:
-        friend class RegionData;
-        void add(Int64 delta);
-
-        static thread_local PayloadMemoryBatch * current;
-        const RegionData & region_data;
-        PayloadMemoryBatch * const previous;
-        Int64 pending_delta = 0;
-    };
-
     RegionDataMemDiff insert(ColumnFamilyType cf, TiKVKey && key, TiKVValue && value, DupCheck mode = DupCheck::Deny);
     RegionDataMemDiff remove(ColumnFamilyType cf, const TiKVKey & key);
 
@@ -75,8 +54,6 @@ public:
 
     void splitInto(const RegionRange & range, RegionData & new_region_data);
     void mergeFrom(const RegionData & ori_region_data);
-    // Move the remaining data and its accounting from an exclusively owned, finished SST conversion region.
-    void transferFrom(RegionData & source);
 
     // Payload size in RegionData, show how much data flows in/out of the Region.
     size_t dataSize() const;

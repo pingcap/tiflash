@@ -245,42 +245,29 @@ std::string_view getTraitName()
 }
 
 template <typename Trait>
-void RegionCFDataBase<Trait>::insertForMerge(const typename Map::value_type & entry, size_t source_key_count)
-{
-    if (!data.emplace(entry).second)
-        throw Exception(
-            ErrorCodes::LOGICAL_ERROR,
-            "{}: got duplicate key {}, cf={}, ori_key_count={}",
-            __PRETTY_FUNCTION__,
-            getTiKVKey(entry.second).toDebugString(),
-            getTraitName<Trait>(),
-            source_key_count);
-}
-
-template <typename Trait>
 RegionDataMemDiff RegionCFDataBase<Trait>::mergeFrom(const RegionCFDataBase & ori_region_data)
 {
     RegionDataMemDiff res;
-    const auto source_key_count = ori_region_data.getSize();
-    for (const auto & entry : ori_region_data.data)
-    {
-        res.add(calcTotalKVSize(entry.second));
-        insertForMerge(entry, source_key_count);
-    }
-    return res;
-}
 
-template <typename Trait>
-void RegionCFDataBase<Trait>::transferFrom(RegionCFDataBase & source, RegionDataMemDiff & transferred)
-{
-    const auto source_key_count = source.getSize();
-    for (auto it = source.data.begin(); it != source.data.end();)
+    const auto & ori_map = ori_region_data.data;
+    auto & tar_map = data;
+
+    size_t ori_key_count = ori_region_data.getSize();
+    for (auto it = ori_map.begin(); it != ori_map.end(); it++)
     {
-        const auto size = calcTotalKVSize(it->second);
-        insertForMerge(*it, source_key_count);
-        transferred.add(size);
-        it = source.data.erase(it);
+        res.add(calcTotalKVSize(it->second));
+        auto ok = tar_map.emplace(*it).second;
+        if (!ok)
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "{}: got duplicate key {}, cf={}, ori_key_count={}",
+                __PRETTY_FUNCTION__,
+                getTiKVKey(it->second).toDebugString(),
+                getTraitName<Trait>(),
+                ori_key_count);
     }
+
+    return res;
 }
 
 template <typename Trait>
