@@ -33,29 +33,21 @@ namespace tests
 {
 TEST(ProxyStateMachineTest, CachesClusterRaftstoreVersion)
 {
-    static size_t version_calls = 0;
-    static const auto startup_helper = [] {
-        TiFlashRaftProxyHelper helper{};
-        helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
-            ++version_calls;
-            return RaftstoreVer::Uncertain;
-        };
-        return helper;
-    }();
-
-    Region::initClusterRaftstoreVer(startup_helper);
-    Region::initClusterRaftstoreVer(startup_helper);
-    auto region = RegionBench::makeRegionForTable(1, 1, 0, 1, &startup_helper);
-    EXPECT_EQ(region->getClusterRaftstoreVer(), RaftstoreVer::Uncertain);
-    EXPECT_EQ(region->getClusterRaftstoreVer(), RaftstoreVer::Uncertain);
-    EXPECT_EQ(version_calls, 1);
-
-    TiFlashRaftProxyHelper mock_helper{};
-    mock_helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
-        return RaftstoreVer::V2;
+    SCOPE_EXIT({ Region::resetClusterRaftstoreVerForTest(); });
+    static size_t version_calls;
+    version_calls = 0;
+    TiFlashRaftProxyHelper helper{};
+    helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
+        return ++version_calls == 1 ? RaftstoreVer::V1 : RaftstoreVer::Uncertain;
     };
-    auto mock_region = RegionBench::makeRegionForTable(2, 1, 1, 2, &mock_helper);
-    EXPECT_EQ(mock_region->getClusterRaftstoreVer(), RaftstoreVer::V2);
+    auto region = RegionBench::makeRegionForTable(1, 1, 0, 1, &helper);
+    EXPECT_EQ(region->getClusterRaftstoreVer(), RaftstoreVer::V1);
+
+    Region::initClusterRaftstoreVer(helper);
+    Region::initClusterRaftstoreVer(helper);
+    EXPECT_EQ(region->getClusterRaftstoreVer(), RaftstoreVer::Uncertain);
+    EXPECT_EQ(region->getClusterRaftstoreVer(), RaftstoreVer::Uncertain);
+    EXPECT_EQ(version_calls, 2);
 }
 
 TEST(ProxyStateMachineTest, SetLogicalCores)

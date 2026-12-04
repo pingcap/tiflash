@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <ext/scope_guard.h>
+#include <limits>
 #include <memory>
 
 extern std::atomic<Int64> real_rss;
@@ -36,13 +37,9 @@ namespace DB
 {
 namespace
 {
-struct ClusterRaftstoreVerCache
-{
-    const TiFlashRaftProxyHelper * proxy_helper;
-    RaftstoreVer version;
-};
-
-std::atomic<const ClusterRaftstoreVerCache *> cluster_raftstore_ver_cache{nullptr};
+// This value is local to the cache. The proxy can return Uncertain at startup.
+constexpr auto Uninitialized = static_cast<RaftstoreVer>(std::numeric_limits<UInt8>::max());
+std::atomic<RaftstoreVer> cluster_raftstore_ver_cache{Uninitialized};
 
 RaftstoreVer fetchClusterRaftstoreVer(const TiFlashRaftProxyHelper * proxy_helper)
 {
@@ -292,17 +289,22 @@ ImutRegionRangePtr Region::getRange() const
 
 void Region::initClusterRaftstoreVer(const TiFlashRaftProxyHelper & proxy_helper)
 {
-    static const ClusterRaftstoreVerCache cache{&proxy_helper, fetchClusterRaftstoreVer(&proxy_helper)};
-    cluster_raftstore_ver_cache.store(&cache, std::memory_order_release);
+    if (cluster_raftstore_ver_cache.load(std::memory_order_relaxed) == Uninitialized)
+        cluster_raftstore_ver_cache.store(fetchClusterRaftstoreVer(&proxy_helper), std::memory_order_relaxed);
 }
+
+#ifdef DBMS_PUBLIC_GTEST
+void Region::resetClusterRaftstoreVerForTest()
+{
+    cluster_raftstore_ver_cache.store(Uninitialized, std::memory_order_relaxed);
+}
+#endif
 
 RaftstoreVer Region::getClusterRaftstoreVer()
 {
-    const auto * cache = cluster_raftstore_ver_cache.load(std::memory_order_acquire);
-    if (likely(cache && cache->proxy_helper == proxy_helper))
-        return cache->version;
-
-    // Mock helpers can change their reported version during a test.
+    const auto version = cluster_raftstore_ver_cache.load(std::memory_order_relaxed);
+    if (likely(version != Uninitialized))
+        return version;
     return fetchClusterRaftstoreVer(proxy_helper);
 }
 
