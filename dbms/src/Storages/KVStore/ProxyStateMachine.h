@@ -27,6 +27,7 @@
 #include <Storages/FormatVersion.h>
 #include <Storages/KVStore/FFI/ProxyFFI.h>
 #include <Storages/KVStore/KVStore.h>
+#include <Storages/KVStore/Region.h>
 #include <Storages/KVStore/TMTContext.h>
 #include <fiu.h>
 #include <fmt/ranges.h>
@@ -379,6 +380,7 @@ struct ProxyStateMachine
             LOG_INFO(log, "wait for tiflash proxy initializing");
             while (!tiflash_instance_wrap.proxy_helper)
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            Region::initClusterRaftstoreVer(*tiflash_instance_wrap.proxy_helper);
             LOG_INFO(log, "tiflash proxy is initialized");
         }
         else

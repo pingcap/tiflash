@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Common/FailPoint.h>
+#include <Debug/MockKVStore/MockUtils.h>
 #include <Interpreters/Settings.h>
 #include <Storages/KVStore/ProxyStateMachine.h>
 #include <TestUtils/ConfigTestUtils.h>
@@ -30,6 +31,33 @@ extern const char force_set_proxy_state_machine_cpu_cores[];
 
 namespace tests
 {
+TEST(ProxyStateMachineTest, CachesClusterRaftstoreVersion)
+{
+    static size_t version_calls = 0;
+    static const auto startup_helper = [] {
+        TiFlashRaftProxyHelper helper{};
+        helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
+            ++version_calls;
+            return RaftstoreVer::Uncertain;
+        };
+        return helper;
+    }();
+
+    Region::initClusterRaftstoreVer(startup_helper);
+    Region::initClusterRaftstoreVer(startup_helper);
+    auto region = RegionBench::makeRegionForTable(1, 1, 0, 1, &startup_helper);
+    EXPECT_EQ(region->getClusterRaftstoreVer(), RaftstoreVer::Uncertain);
+    EXPECT_EQ(region->getClusterRaftstoreVer(), RaftstoreVer::Uncertain);
+    EXPECT_EQ(version_calls, 1);
+
+    TiFlashRaftProxyHelper mock_helper{};
+    mock_helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
+        return RaftstoreVer::V2;
+    };
+    auto mock_region = RegionBench::makeRegionForTable(2, 1, 1, 2, &mock_helper);
+    EXPECT_EQ(mock_region->getClusterRaftstoreVer(), RaftstoreVer::V2);
+}
+
 TEST(ProxyStateMachineTest, SetLogicalCores)
 {
     {

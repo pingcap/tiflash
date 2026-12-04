@@ -235,8 +235,8 @@ public: // Stats
     std::pair<size_t, size_t> getApproxMemCacheInfo() const;
     void cleanApproxMemCacheInfo() const;
 
-    // Check the raftstore cluster version of this region.
-    // Currently, all version in the same TiFlash store should be the same.
+    // Cache the cluster version once the production proxy helper is registered.
+    static void initClusterRaftstoreVer(const TiFlashRaftProxyHelper &);
     RaftstoreVer getClusterRaftstoreVer();
     RegionData::OrphanKeysInfo & orphanKeysInfo() { return data.orphan_keys_info; }
     const RegionData::OrphanKeysInfo & orphanKeysInfo() const { return data.orphan_keys_info; }

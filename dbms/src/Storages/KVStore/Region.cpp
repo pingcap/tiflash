@@ -25,6 +25,7 @@
 #include <Storages/KVStore/Types.h>
 #include <common/logger_useful.h>
 
+#include <atomic>
 #include <ext/scope_guard.h>
 #include <memory>
 
@@ -33,6 +34,24 @@ std::atomic<UInt64> tranquil_time_rss;
 
 namespace DB
 {
+namespace
+{
+struct ClusterRaftstoreVerCache
+{
+    const TiFlashRaftProxyHelper * proxy_helper;
+    RaftstoreVer version;
+};
+
+std::atomic<const ClusterRaftstoreVerCache *> cluster_raftstore_ver_cache{nullptr};
+
+RaftstoreVer fetchClusterRaftstoreVer(const TiFlashRaftProxyHelper * proxy_helper)
+{
+    if (proxy_helper && proxy_helper->fn_get_cluster_raftstore_version)
+        return proxy_helper->fn_get_cluster_raftstore_version(proxy_helper->proxy_ptr, 0, 0);
+    return RaftstoreVer::Uncertain;
+}
+} // namespace
+
 RegionData::WriteCFIter Region::removeDataByWriteIt(const RegionData::WriteCFIter & write_it)
 {
     return data.removeDataByWriteIt(write_it);
@@ -271,18 +290,20 @@ ImutRegionRangePtr Region::getRange() const
     return meta.getRange();
 }
 
+void Region::initClusterRaftstoreVer(const TiFlashRaftProxyHelper & proxy_helper)
+{
+    static const ClusterRaftstoreVerCache cache{&proxy_helper, fetchClusterRaftstoreVer(&proxy_helper)};
+    cluster_raftstore_ver_cache.store(&cache, std::memory_order_release);
+}
+
 RaftstoreVer Region::getClusterRaftstoreVer()
 {
-    // In non-debug/test mode, we should assert the proxy_ptr be always not null.
-    if (likely(proxy_helper != nullptr))
-    {
-        if (likely(proxy_helper->fn_get_cluster_raftstore_version))
-        {
-            // Make debug funcs happy.
-            return proxy_helper->fn_get_cluster_raftstore_version(proxy_helper->proxy_ptr, 0, 0);
-        }
-    }
-    return RaftstoreVer::Uncertain;
+    const auto * cache = cluster_raftstore_ver_cache.load(std::memory_order_acquire);
+    if (likely(cache && cache->proxy_helper == proxy_helper))
+        return cache->version;
+
+    // Mock helpers can change their reported version during a test.
+    return fetchClusterRaftstoreVer(proxy_helper);
 }
 
 UInt64 Region::version() const
