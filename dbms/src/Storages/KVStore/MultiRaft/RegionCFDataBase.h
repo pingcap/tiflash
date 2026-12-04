@@ -92,6 +92,7 @@ struct RegionCFDataBase
 
     RegionDataMemDiff splitInto(const RegionRange & range, RegionCFDataBase & new_region_data);
     RegionDataMemDiff mergeFrom(const RegionCFDataBase & ori_region_data);
+    void transferFrom(RegionCFDataBase & source, RegionDataMemDiff & transferred);
 
     size_t serialize(WriteBuffer & buf) const;
     static RegionDataMemDiff deserialize(ReadBuffer & buf, RegionCFDataBase & new_region_data);
@@ -101,6 +102,7 @@ struct RegionCFDataBase
     Data & getDataMut();
 
 private:
+    void insertForMerge(const typename Map::value_type & entry, size_t source_key_count);
     static const TiKVKey & getTiKVKey(const Value & val);
     static const TiKVValue & getTiKVValue(const Value & val);
 

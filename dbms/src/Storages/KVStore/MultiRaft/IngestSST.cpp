@@ -191,7 +191,7 @@ void Region::finishIngestSSTByDTFile(RegionPtr && temp_region, UInt64 index, UIn
         {
             // Merge the uncommitted data from `temp_region`.
             // As we have taken the ownership of `temp_region`, so don't need to acquire lock on `temp_region.mutex`
-            data.mergeFrom(temp_region->data);
+            data.transferFrom(temp_region->data);
         }
 
         meta.setApplied(index, term);

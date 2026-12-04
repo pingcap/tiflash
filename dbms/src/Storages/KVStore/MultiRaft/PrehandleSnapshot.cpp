@@ -645,7 +645,7 @@ std::tuple<ReadFromStreamResult, PrehandleResult> executeParallelTransform(
             v.ingest_ids.clear();
             prehandle_result.stats.mergeFrom(v.stats);
             // Merge all uncommitted data in different splits.
-            new_region->mergeDataFrom(*parallel_ctx->gather_res[split_id].region);
+            new_region->mergeDataFrom(std::move(*parallel_ctx->gather_res[split_id].region));
         }
         else
         {

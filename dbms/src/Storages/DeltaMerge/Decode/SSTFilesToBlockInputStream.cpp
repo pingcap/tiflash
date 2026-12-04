@@ -172,6 +172,13 @@ void SSTFilesToBlockInputStream::readSuffix()
 
 Block SSTFilesToBlockInputStream::read()
 {
+    RegionData::PayloadMemoryBatch memory_batch(region->getData());
+    const auto decode_block = [&] {
+        memory_batch.flush();
+        auto block = readCommitedBlock();
+        memory_batch.flush();
+        return block;
+    };
     std::string loaded_write_cf_key;
 
     while (write_cf_reader && write_cf_reader->remained())
@@ -215,7 +222,7 @@ Block SSTFilesToBlockInputStream::read()
             loadCFDataFromSST(ColumnFamilyType::Default, &rowkey);
             loadCFDataFromSST(ColumnFamilyType::Lock, &rowkey);
 
-            auto block = readCommitedBlock();
+            auto block = decode_block();
 
             if (block.rows() != 0)
                 return block;
@@ -230,7 +237,7 @@ Block SSTFilesToBlockInputStream::read()
     loadCFDataFromSST(ColumnFamilyType::Lock, nullptr);
 
     // All uncommitted data are saved in `region`, decode the last committed rows.
-    return readCommitedBlock();
+    return decode_block();
 }
 
 void SSTFilesToBlockInputStream::loadCFDataFromSST(

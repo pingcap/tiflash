@@ -36,6 +36,95 @@ namespace DB::tests
 {
 using namespace DB::RecordKVFormat;
 
+TEST(RegionDataMemoryTest, BatchesSnapshotPayload)
+{
+    const auto baseline = root_of_kvstore_mem_trackers->get();
+    const auto key = genKey(1, 1, 1);
+    const auto table_ctx = createRegionTableCtx();
+    RegionData data;
+    data.setRegionTableCtx(table_ctx);
+
+    {
+        RegionData::PayloadMemoryBatch batch(data);
+        const auto size = data.insert(ColumnFamilyType::Default, TiKVKey::copyFrom(key), TiKVValue("value")).payload;
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+        EXPECT_EQ(data.dataSize(), size);
+        EXPECT_EQ(table_ctx->table_size.load(), size);
+
+        batch.flush();
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + size);
+        data.remove(ColumnFamilyType::Default, key);
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + size);
+        EXPECT_EQ(data.dataSize(), 0);
+        EXPECT_EQ(table_ctx->table_size.load(), 0);
+    }
+    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+
+    {
+        RegionData::PayloadMemoryBatch batch(data);
+        TiKVValue value(String(1024 * 1024, 'v'));
+        const auto size = data.insert(ColumnFamilyType::Default, TiKVKey::copyFrom(key), std::move(value)).payload;
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + size);
+        data.remove(ColumnFamilyType::Default, key);
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+    }
+}
+
+TEST(RegionDataMemoryTest, AccountsForPartialSnapshotTransfer)
+{
+    const auto baseline = root_of_kvstore_mem_trackers->get();
+    const auto destination_table = createRegionTableCtx();
+    const auto source_table = createRegionTableCtx();
+    const auto duplicate_key = genKey(1, 2, 1);
+    RegionData destination;
+    destination.setRegionTableCtx(destination_table);
+    destination.insert(ColumnFamilyType::Default, TiKVKey::copyFrom(duplicate_key), TiKVValue("destination"));
+
+    {
+        RegionData source;
+        source.setRegionTableCtx(source_table);
+        const auto transferred_size = source.insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue("source"));
+        const auto retained_size
+            = source.insert(ColumnFamilyType::Default, TiKVKey::copyFrom(duplicate_key), TiKVValue("duplicate"));
+        const auto original_size = destination.dataSize();
+        const auto before_transfer = root_of_kvstore_mem_trackers->get();
+
+        EXPECT_THROW(destination.transferFrom(source), DB::Exception);
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), before_transfer);
+        EXPECT_EQ(destination.dataSize(), original_size + transferred_size.payload);
+        EXPECT_EQ(source.dataSize(), retained_size.payload);
+        EXPECT_EQ(destination_table->table_size.load(), destination.dataSize());
+        EXPECT_EQ(source_table->table_size.load(), source.dataSize());
+    }
+    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(destination.dataSize()));
+    EXPECT_EQ(source_table->table_size.load(), 0);
+}
+
+TEST(RegionDataMemoryTest, IngestHandoffKeepsRetainedPayload)
+{
+    const auto baseline = root_of_kvstore_mem_trackers->get();
+    const auto table_ctx = createRegionTableCtx();
+    auto destination = RegionBench::makeRegionForTable(1, 1, 0, 10);
+    destination->setRegionTableCtx(table_ctx);
+
+    {
+        auto source = RegionBench::makeRegionForTable(1, 1, 0, 10);
+        {
+            RegionData::PayloadMemoryBatch batch(source->getData());
+            source->insertDebug("default", genKey(1, 1, 1), TiKVValue("retained"));
+        }
+        const auto size = source->dataSize();
+        destination->finishIngestSSTByDTFile(std::move(source), destination->appliedIndex() + 1, 1);
+        EXPECT_EQ(destination->dataSize(), size);
+    }
+
+    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(destination->dataSize()));
+    EXPECT_EQ(table_ctx->table_size.load(), destination->dataSize());
+    destination.reset();
+    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+    EXPECT_EQ(table_ctx->table_size.load(), 0);
+}
+
 
 TEST_F(RegionKVStoreTest, MemoryTracker1)
 try

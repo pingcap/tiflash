@@ -378,6 +378,12 @@ void Region::mergeDataFrom(const Region & other)
     this->data.orphan_keys_info.mergeFrom(other.data.orphan_keys_info);
 }
 
+void Region::mergeDataFrom(Region && other)
+{
+    data.transferFrom(other.data);
+    data.orphan_keys_info.mergeFrom(other.data.orphan_keys_info);
+}
+
 void Region::observeLearnerReadEvent(Timestamp read_tso) const
 {
     auto ori = last_observed_read_tso.load();
