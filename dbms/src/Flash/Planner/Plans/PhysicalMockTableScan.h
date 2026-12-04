@@ -19,6 +19,7 @@
 #include <Flash/Coprocessor/RuntimeFilterMgr.h>
 #include <Flash/Coprocessor/TiDBTableScan.h>
 #include <Flash/Planner/Plans/PhysicalLeaf.h>
+#include <Storages/DeltaMerge/MultiStageLateMaterializationTopN.h>
 #include <tipb/executor.pb.h>
 
 namespace DB
@@ -45,7 +46,10 @@ public:
         const BlockInputStreams & mock_streams_,
         Int64 table_id_,
         bool keep_order_,
-        const std::vector<Int32> & runtime_filter_ids_);
+        const std::vector<Int32> & runtime_filter_ids_,
+        const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters_,
+        const TiDB::ColumnInfos & table_scan_columns_,
+        bool use_table_scan_columns_for_delta_merge_);
 
     void finalizeImpl(const Names & parent_require) override;
 
@@ -59,6 +63,12 @@ public:
     bool hasFilterConditions() const;
 
     const String & getFilterConditionsId() const;
+
+    const TiDB::ColumnInfos & getTableScanColumns() const { return table_scan_columns; }
+
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & getPushedDownFilters() const { return pushed_down_filters; }
+
+    void setMultiStageLateMaterializationTopN(const DM::MultiStageLateMaterializationTopNDescriptionPtr & topn);
 
 private:
     void buildBlockInputStreamImpl(DAGPipeline & pipeline, Context & /*context*/, size_t /*max_streams*/) override;
@@ -84,6 +94,14 @@ private:
     const bool keep_order;
 
     std::vector<Int32> runtime_filter_ids;
+
+    google::protobuf::RepeatedPtrField<tipb::Expr> pushed_down_filters;
+
+    TiDB::ColumnInfos table_scan_columns;
+
+    DM::MultiStageLateMaterializationTopNDescriptionPtr multi_stage_late_materialization_topn;
+
+    bool use_table_scan_columns_for_delta_merge;
 
     const int rf_max_wait_time_ms = 10000;
 };
