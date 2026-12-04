@@ -1142,7 +1142,6 @@ try
                 SSTViewVec{sst_views.data(), sst_views.size()},
                 8,
                 5,
-                std::nullopt,
                 ctx.getTMTContext());
             ASSERT_EQ(kvs.getRegion(region_id)->checkIndex(8), true);
         }
@@ -1180,7 +1179,6 @@ try
                 SSTViewVec{sst_views.data(), sst_views.size()},
                 20,
                 5,
-                std::nullopt,
                 ctx.getTMTContext());
             auto region_after_snapshot = kvs.getRegion(region_id);
             ASSERT_EQ(region_after_snapshot->appliedIndex(), 20);
@@ -1274,7 +1272,6 @@ try
             SSTViewVec{sst_views.data(), sst_views.size()},
             8,
             5,
-            std::nullopt,
             ctx.getTMTContext());
         ASSERT_EQ(kvs.getRegion(region_id)->checkIndex(8), true);
     }
@@ -1290,7 +1287,6 @@ try
                 {}, // empty snap files
                 6, // smaller index
                 5,
-                std::nullopt,
                 ctx.getTMTContext());
             ASSERT_TRUE(false);
         }
@@ -1318,7 +1314,6 @@ try
             {}, // empty snap files
             1024, // larger index
             5,
-            std::nullopt,
             ctx.getTMTContext());
         ASSERT_EQ(kvs.getRegion(region_id)->checkIndex(1024), true);
     }
@@ -1338,7 +1333,7 @@ try
         {
             // create an empty region 22, range=[50,100)
             auto region = makeRegionForTable(22, table_id, 50, 100, kvs.getProxyHelper());
-            auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 9, 5, std::nullopt, ctx.getTMTContext());
+            auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 9, 5, ctx.getTMTContext());
             kvs.checkAndApplyPreHandledSnapshot<RegionPtrWithSnapshotFiles>(
                 RegionPtrWithSnapshotFiles{region, std::move(prehandle_result.ingest_ids)},
                 ctx.getTMTContext());
@@ -1351,7 +1346,7 @@ try
         {
             // try apply snapshot to region 20, range=[50, 100) that is overlapped with region 22, should be rejected
             auto region = makeRegionForTable(20, table_id, 50, 100, kvs.getProxyHelper());
-            auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 9, 5, std::nullopt, ctx.getTMTContext());
+            auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 9, 5, ctx.getTMTContext());
             kvs.checkAndApplyPreHandledSnapshot<RegionPtrWithSnapshotFiles>(
                 RegionPtrWithSnapshotFiles{region, std::move(prehandle_result.ingest_ids)},
                 ctx.getTMTContext()); // overlap, but not tombstone
@@ -1372,7 +1367,7 @@ try
         {
             auto region = makeRegionForTable(20, table_id, 50, 100, kvs.getProxyHelper());
             // preHandleSnapshotToFiles will assert proxy_ptr is not null.
-            auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 10, 5, std::nullopt, ctx.getTMTContext());
+            auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 10, 5, ctx.getTMTContext());
             proxy_helper->proxy_ptr.inner = nullptr;
             kvs.checkAndApplyPreHandledSnapshot<RegionPtrWithSnapshotFiles>(
                 RegionPtrWithSnapshotFiles{region, std::move(prehandle_result.ingest_ids)},
@@ -1393,7 +1388,7 @@ try
             s;
         }));
         auto region = makeRegionForTable(20, table_id, 50, 100, kvs.getProxyHelper());
-        auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 10, 5, std::nullopt, ctx.getTMTContext());
+        auto prehandle_result = kvs.preHandleSnapshotToFiles(region, {}, 10, 5, ctx.getTMTContext());
         kvs.checkAndApplyPreHandledSnapshot<RegionPtrWithSnapshotFiles>(
             RegionPtrWithSnapshotFiles{region, std::move(prehandle_result.ingest_ids)},
             ctx.getTMTContext()); // overlap, tombstone, remove previous one
@@ -1450,7 +1445,6 @@ try
             SSTViewVec{sst_views.data(), sst_views.size()},
             8,
             5,
-            std::nullopt,
             ctx.getTMTContext());
         ASSERT_EQ(kvs.getRegion(region_id)->checkIndex(8), true);
     }
@@ -1586,7 +1580,6 @@ protected:
                     {&view, 1},
                     8,
                     5,
-                    std::nullopt,
                     tmt);
             }
             else

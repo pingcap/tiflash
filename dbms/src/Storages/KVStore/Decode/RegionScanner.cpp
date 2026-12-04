@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <Storages/KVStore/FFI/ProxyFFI.h>
 #include <Storages/KVStore/Region.h>
 
 namespace DB
@@ -29,57 +28,16 @@ Region::CommittedScanner::CommittedScanner(const RegionPtr & region_, bool use_l
     write_map_size = data.size();
     write_map_it = data.begin();
     write_map_it_end = data.end();
-
-    hard_error = true;
-    if (region->getClusterRaftstoreVer() == DB::RaftstoreVer::V2)
-    {
-        hard_error = false;
-    }
 }
 
-bool Region::CommittedScanner::hasNext()
+bool Region::CommittedScanner::hasNext() const
 {
-    if (peeked)
-    {
-        return true;
-    }
-    else
-    {
-        if (write_map_size == 0)
-            return false;
-        while (write_map_it != write_map_it_end)
-        {
-            if (tryNext())
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-}
-
-bool Region::CommittedScanner::tryNext()
-{
-    RUNTIME_CHECK_MSG(!peeked.has_value(), "Can't call CommittedScanner::tryNext() twice");
-    assert(write_map_it != write_map_it_end);
-    auto ans = region->readDataByWriteIt(write_map_it++, need_val, hard_error);
-    if (ans)
-    {
-        peeked = std::move(ans.value());
-        return true;
-    }
-    else
-    {
-        // Returning nullopt only means we encoutered a orphan write key.
-        return false;
-    }
+    return write_map_it != write_map_it_end;
 }
 
 RegionDataReadInfo Region::CommittedScanner::next()
 {
-    RUNTIME_CHECK_MSG(peeked.has_value(), "Call CommittedScanner::next() with empty prefetched value");
-    auto res = std::move(peeked.value());
-    peeked.reset();
-    return res;
+    RUNTIME_CHECK_MSG(hasNext(), "Call CommittedScanner::next() past the end");
+    return region->readDataByWriteIt(write_map_it++, need_val);
 }
 } // namespace DB

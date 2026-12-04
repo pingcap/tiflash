@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/config.h> // for ENABLE_NEXT_GEN
 #include <Storages/KVStore/MultiRaft/ApplySnapshot.h>
 #include <Storages/KVStore/Read/LearnerRead.h>
 #include <Storages/KVStore/tests/region_kvstore_test.h>
@@ -28,17 +29,17 @@ extern const char force_release_snap_meet_null_storage[];
 
 namespace tests
 {
-class RegionKVStoreV2Test : public KVStoreTestBase
+class TabletSnapshotTest : public KVStoreTestBase
 {
 public:
-    RegionKVStoreV2Test()
+    TabletSnapshotTest()
     {
-        log = DB::Logger::get("RegionKVStoreV2Test");
-        test_path = TiFlashTestEnv::getTemporaryPath("/region_kvs_v2_test");
+        log = DB::Logger::get("TabletSnapshotTest");
+        test_path = TiFlashTestEnv::getTemporaryPath("/tablet_snapshot_test");
     }
 };
 
-TEST_F(RegionKVStoreV2Test, KVStoreSnapshotV2Extra)
+TEST_F(TabletSnapshotTest, TabletReaderFiltersOutOfRangeKeys)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
@@ -70,7 +71,7 @@ try
 }
 CATCH
 
-TEST_F(RegionKVStoreV2Test, KVStoreSnapshotV2Basic)
+TEST_F(TabletSnapshotTest, ApplyTabletSnapshot)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
@@ -117,7 +118,7 @@ try
             validateSSTGeneration(kvs, proxy_instance, region_id, write_cf, ColumnFamilyType::Write, 1, 0);
 
             proxy_helper->sst_reader_interfaces = make_mock_sst_reader_interface();
-            proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+            proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
             MockRaftStoreProxy::FailCond cond;
             {
                 auto [index, term]
@@ -148,327 +149,11 @@ try
 }
 CATCH
 
-TEST_F(RegionKVStoreV2Test, KVStoreExtraDataSnapshot1)
-try
-{
-    auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
-    ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
-    UInt64 region_id = 1;
-    TableID table_id;
-    {
-        region_id = 2;
-        initStorages();
-        KVStore & kvs = getKVS();
-        table_id = proxy_instance->bootstrapTable(ctx, kvs, ctx.getTMTContext());
-        auto start = RecordKVFormat::genKey(table_id, 0);
-        auto end = RecordKVFormat::genKey(table_id, 10);
-        proxy_instance->bootstrapWithRegion(
-            kvs,
-            ctx.getTMTContext(),
-            region_id,
-            std::make_pair(start.toString(), end.toString()));
-        auto r1 = proxy_instance->getRegion(region_id);
-
-        // See `decodeWriteCfValue`.
-        auto [value_write, value_default] = proxy_instance->generateTiKVKeyValue(111, 999);
-
-        {
-            auto k1 = RecordKVFormat::genKey(table_id, 1, 111);
-            auto k2 = RecordKVFormat::genKey(table_id, 2, 111);
-            MockSSTReader::getMockSSTData().clear();
-            MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-            default_cf.insert_raw(k1, value_default);
-            default_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            default_cf.freeze();
-            MockSSTGenerator write_cf{region_id, table_id, ColumnFamilyType::Write};
-            write_cf.insert_raw(k1, value_write);
-            write_cf.insert_raw(k2, value_write);
-            write_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            write_cf.freeze();
-
-            auto [kvr1, res]
-                = proxy_instance
-                      ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-            ASSERT_EQ(kvr1->writeCFCount(), 1); // k2
-        }
-        MockRaftStoreProxy::FailCond cond;
-        {
-            // Add a new key to trigger another row2col transform.
-            auto kvr1 = kvs.getRegion(region_id);
-            auto k = RecordKVFormat::genKey(table_id, 3, 111);
-            auto [index, term]
-                = proxy_instance
-                      ->rawWrite(region_id, {k}, {value_default}, {WriteCmdType::Put}, {ColumnFamilyType::Default});
-            auto [index2, term2]
-                = proxy_instance
-                      ->rawWrite(region_id, {k}, {value_write}, {WriteCmdType::Put}, {ColumnFamilyType::Write});
-            proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index);
-            proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index2);
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-            ASSERT_EQ(kvr1->writeCFCount(), 1); // k2
-            UNUSED(term);
-            UNUSED(term2);
-        }
-        {
-            // A normal write to "save" the orphan key.
-            auto k2 = RecordKVFormat::genKey(table_id, 2, 111);
-            auto kvr1 = kvs.getRegion(region_id);
-            auto [index, term]
-                = proxy_instance
-                      ->rawWrite(region_id, {k2}, {value_default}, {WriteCmdType::Put}, {ColumnFamilyType::Default});
-            proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index);
-            // After applied this log, the write record is not orphan any more.
-            ASSERT_EQ(kvr1->writeCFCount(), 0);
-            auto [index2, term2]
-                = proxy_instance
-                      ->rawWrite(region_id, {k2}, {value_write}, {WriteCmdType::Put}, {ColumnFamilyType::Write});
-            proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index2);
-            ASSERT_EQ(kvr1->writeCFCount(), 0);
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 0);
-            UNUSED(term);
-            UNUSED(term2);
-        }
-        {
-            // An orphan key in normal write will still trigger a hard error.
-            // TODO Enable this test again when we fix `RegionData::readDataByWriteIt`.
-
-            // auto k = RecordKVFormat::genKey(table_id, 4, 111);
-            // auto [index, term2] = proxy_instance->rawWrite(region_id, {k}, {value_write}, {WriteCmdType::Put}, {ColumnFamilyType::Write});
-            // UNUSED(term2);
-            // EXPECT_THROW(proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index), Exception);
-        }
-    }
-}
-CATCH
-
-TEST_F(RegionKVStoreV2Test, KVStoreExtraDataSnapshot2)
-try
-{
-    auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
-    UInt64 region_id = 1;
-    TableID table_id;
-    {
-        region_id = 2;
-        initStorages();
-        KVStore & kvs = getKVS();
-        table_id = proxy_instance->bootstrapTable(ctx, kvs, ctx.getTMTContext());
-        auto start = RecordKVFormat::genKey(table_id, 0);
-        auto end = RecordKVFormat::genKey(table_id, 10);
-        proxy_instance->bootstrapWithRegion(
-            kvs,
-            ctx.getTMTContext(),
-            region_id,
-            std::make_pair(start.toString(), end.toString()));
-        auto r1 = proxy_instance->getRegion(region_id);
-
-        // See `decodeWriteCfValue`.
-        auto && [value_write, value_default] = proxy_instance->generateTiKVKeyValue(111, 999);
-
-        {
-            auto k1 = RecordKVFormat::genKey(table_id, 1, 111);
-            MockSSTReader::getMockSSTData().clear();
-            MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-            default_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            default_cf.freeze();
-            MockSSTGenerator write_cf{region_id, table_id, ColumnFamilyType::Write};
-            write_cf.insert_raw(k1, value_write);
-            write_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            write_cf.freeze();
-
-            auto [kvr1, res]
-                = proxy_instance
-                      ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
-            ASSERT_FALSE(kvs.prehandling_trace.hasTask(region_id));
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-        }
-        {
-            auto k2 = RecordKVFormat::genKey(table_id, 2, 111);
-            MockSSTReader::getMockSSTData().clear();
-            MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-            default_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            default_cf.freeze();
-            MockSSTGenerator write_cf{region_id, table_id, ColumnFamilyType::Write};
-            write_cf.insert_raw(k2, value_write);
-            write_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            write_cf.freeze();
-
-            auto [kvr1, res]
-                = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, 10);
-            // Every snapshot contains a full copy of this region. So we will drop all orphan keys in the previous region.
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-        }
-        MockRaftStoreProxy::FailCond cond;
-        {
-            auto k3 = RecordKVFormat::genKey(table_id, 3, 111);
-            auto kvr1 = kvs.getRegion(region_id);
-            proxy_instance->rawWrite(
-                region_id,
-                {k3, k3},
-                {value_default, value_write},
-                {WriteCmdType::Put, WriteCmdType::Put},
-                {ColumnFamilyType::Default, ColumnFamilyType::Write},
-                8);
-            proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, 8);
-
-            auto k4 = RecordKVFormat::genKey(table_id, 4, 111);
-            proxy_instance->rawWrite(
-                region_id,
-                {k4, k4},
-                {value_default, value_write},
-                {WriteCmdType::Put, WriteCmdType::Put},
-                {ColumnFamilyType::Default, ColumnFamilyType::Write},
-                10);
-            // Remaining orphan keys of k2.
-            EXPECT_THROW(proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, 10), Exception);
-        }
-        {
-            auto k5 = RecordKVFormat::genKey(table_id, 5, 111);
-            MockSSTReader::getMockSSTData().clear();
-            MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-            default_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            default_cf.freeze();
-            MockSSTGenerator write_cf{region_id, table_id, ColumnFamilyType::Write};
-            write_cf.insert_raw(k5, value_write);
-            write_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            write_cf.freeze();
-
-            auto [kvr1, res]
-                = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 15, 0, 20);
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-        }
-        {
-            auto k6 = RecordKVFormat::genKey(table_id, 6, 111);
-            auto kvr1 = kvs.getRegion(region_id);
-            auto r1 = proxy_instance->getRegion(region_id);
-
-            // Trigger a row2col.
-            auto && [req, res] = MockRaftStoreProxy::composeCompactLog(r1, 10);
-            proxy_instance->adminCommand(region_id, std::move(req), std::move(res), 20);
-            EXPECT_THROW(proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, 20), Exception);
-        }
-    }
-}
-CATCH
-
-TEST_F(RegionKVStoreV2Test, KVStoreExtraDataSnapshot)
-try
-{
-    auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
-    UInt64 region_id = 1;
-    TableID table_id;
-    {
-        region_id = 2;
-        initStorages();
-        KVStore & kvs = getKVS();
-        table_id = proxy_instance->bootstrapTable(ctx, kvs, ctx.getTMTContext());
-        auto start = RecordKVFormat::genKey(table_id, 0);
-        auto end = RecordKVFormat::genKey(table_id, 10);
-        proxy_instance->bootstrapWithRegion(
-            kvs,
-            ctx.getTMTContext(),
-            region_id,
-            std::make_pair(start.toString(), end.toString()));
-        auto r1 = proxy_instance->getRegion(region_id);
-
-        // See `decodeWriteCfValue`.
-        auto && [value_write, value_default] = proxy_instance->generateTiKVKeyValue(111, 999);
-
-        {
-            auto k1 = RecordKVFormat::genKey(table_id, 1, 111);
-            MockSSTReader::getMockSSTData().clear();
-            MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-            default_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            default_cf.freeze();
-            MockSSTGenerator write_cf{region_id, table_id, ColumnFamilyType::Write};
-            write_cf.insert_raw(k1, value_write);
-            write_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            write_cf.freeze();
-
-            auto [kvr1, res]
-                = proxy_instance
-                      ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
-            ASSERT_FALSE(kvs.prehandling_trace.hasTask(region_id));
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-        }
-        {
-            auto k2 = RecordKVFormat::genKey(table_id, 2, 111);
-            MockSSTReader::getMockSSTData().clear();
-            MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-            default_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            default_cf.freeze();
-            MockSSTGenerator write_cf{region_id, table_id, ColumnFamilyType::Write};
-            write_cf.insert_raw(k2, value_write);
-            write_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            write_cf.freeze();
-
-            auto [kvr1, res]
-                = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, 10);
-            // Every snapshot contains a full copy of this region. So we will drop all orphan keys in the previous region.
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-        }
-        MockRaftStoreProxy::FailCond cond;
-        {
-            auto k3 = RecordKVFormat::genKey(table_id, 3, 111);
-            auto kvr1 = kvs.getRegion(region_id);
-            proxy_instance->rawWrite(
-                region_id,
-                {k3, k3},
-                {value_default, value_write},
-                {WriteCmdType::Put, WriteCmdType::Put},
-                {ColumnFamilyType::Default, ColumnFamilyType::Write},
-                8);
-            proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, 8);
-
-            auto k4 = RecordKVFormat::genKey(table_id, 4, 111);
-            proxy_instance->rawWrite(
-                region_id,
-                {k4, k4},
-                {value_default, value_write},
-                {WriteCmdType::Put, WriteCmdType::Put},
-                {ColumnFamilyType::Default, ColumnFamilyType::Write},
-                10);
-            // Remaining orphan keys of k2.
-            EXPECT_THROW(proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, 10), Exception);
-        }
-        {
-            auto k5 = RecordKVFormat::genKey(table_id, 5, 111);
-            MockSSTReader::getMockSSTData().clear();
-            MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-            default_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            default_cf.freeze();
-            MockSSTGenerator write_cf{region_id, table_id, ColumnFamilyType::Write};
-            write_cf.insert_raw(k5, value_write);
-            write_cf.finish_file(SSTFormatKind::KIND_TABLET);
-            write_cf.freeze();
-
-            auto [kvr1, res]
-                = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 15, 0, 20);
-            ASSERT_EQ(kvr1->orphanKeysInfo().remainedKeyCount(), 1);
-        }
-        {
-            auto k6 = RecordKVFormat::genKey(table_id, 6, 111);
-            auto kvr1 = kvs.getRegion(region_id);
-            auto r1 = proxy_instance->getRegion(region_id);
-
-            // Trigger a row2col.
-            auto && [req, res] = MockRaftStoreProxy::composeCompactLog(r1, 10);
-            proxy_instance->adminCommand(region_id, std::move(req), std::move(res), 20);
-            EXPECT_THROW(proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, 20), Exception);
-        }
-    }
-}
-CATCH
-
 // Test if active cancel from proxy.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnapCancel)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnapCancel)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     UInt64 region_id = 1;
@@ -517,8 +202,7 @@ try
             auto sp = SyncPointCtl::enableInScope("before_SSTFilesToDTFilesOutputStream::handle_one");
             std::thread t([&]() {
                 auto [kvr1, res]
-                    = proxy_instance
-                          ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+                    = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
             });
             sp.waitAndPause();
             kvs.abortPreHandleSnapshot(region_id, ctx.getTMTContext());
@@ -532,11 +216,10 @@ CATCH
 
 // Test when a region is cancel during releasing pre-handled snapshot.
 // And the pre-handled snapshot contains no external files.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnapReleaseNoExternalFiles)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnapReleaseNoExternalFiles)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     FailPointHelper::enableFailPoint(FailPoints::force_release_snap_meet_null_storage, static_cast<size_t>(0));
@@ -571,8 +254,7 @@ try
             region_id,
             {default_cf, write_cf},
             0,
-            0,
-            std::nullopt);
+            0);
         kvs.abortPreHandleSnapshot(region_id, ctx.getTMTContext());
         RegionPtrWithSnapshotFiles region_with_snap(prehandle_region, {});
         kvs.releasePreHandledSnapshot(region_with_snap, ctx.getTMTContext());
@@ -582,11 +264,10 @@ CATCH
 
 // Test when a region is cancel during releasing pre-handled snapshot.
 // And the pre-handled snapshot's storage is null.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnapReleaseNullStorage)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnapReleaseNullStorage)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     FailPointHelper::enableFailPoint(FailPoints::force_release_snap_meet_null_storage, static_cast<size_t>(0));
@@ -633,7 +314,6 @@ try
             {default_cf, write_cf},
             0,
             0,
-            std::nullopt,
             [] {
                 // set the function so that will call releasePreHandledSnapshot
                 // and verify the null storage handling logic
@@ -644,12 +324,12 @@ try
 }
 CATCH
 
+#if ENABLE_NEXT_GEN
 // Test several uncommitted keys with only one version.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnap1)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnap1)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     UInt64 region_id = 1;
@@ -696,15 +376,12 @@ try
             write_cf.freeze();
 
             auto [kvr1, res]
-                = proxy_instance
-                      ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+                = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
             ASSERT_EQ(res.stats.write_cf_keys, 18); // table_limit - 1 - 1(uncommitted)
             // No extra read, otherwise mergeDataFrom will also fire.
             ASSERT_EQ(res.stats.write_cf_keys + 1, res.stats.default_cf_keys);
             ASSERT_EQ(res.stats.parallels, 4);
         }
-        // Switch V1 to test if there are duplicated keys.
-        proxy_instance->cluster_ver = RaftstoreVer::V1;
         {
             auto k = RecordKVFormat::genKey(table_id, uncommitted, 111);
             auto [index, term]
@@ -729,11 +406,10 @@ try
 CATCH
 
 // Test if there is only one pk with may versions.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnap2)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnap2)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     UInt64 region_id = 1;
@@ -776,8 +452,7 @@ try
             write_cf.freeze();
 
             auto [kvr1, res]
-                = proxy_instance
-                      ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+                = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
             ASSERT_EQ(res.stats.write_cf_keys, 49); // There are 49 versions.
             ASSERT_EQ(res.stats.parallels, 4);
             ASSERT_EQ(
@@ -789,11 +464,10 @@ try
 CATCH
 
 // Test if there are too many untrimmed data.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnap3)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnap3)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     UInt64 region_id = 1;
@@ -838,8 +512,7 @@ try
             write_cf.freeze();
 
             auto [kvr1, res]
-                = proxy_instance
-                      ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+                = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
             // There must be some parallel which actually reads no write cf.
             ASSERT_EQ(res.stats.write_cf_keys, 2); // table_limit_end - table_limit_start
             ASSERT_EQ(res.stats.parallels, 4);
@@ -849,11 +522,10 @@ try
 CATCH
 
 // Test if one subtask throws.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnap4)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnap4)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     UInt64 region_id = 1;
@@ -903,8 +575,7 @@ try
                 LOG_INFO(log, "Try decode when meet the first ErrUpdateSchema");
                 fpv->store(1);
                 auto [kvr1, res]
-                    = proxy_instance
-                          ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+                    = proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
                 // After retried.
                 ASSERT_EQ(res.stats.parallels, 4);
             }
@@ -912,8 +583,7 @@ try
                 LOG_INFO(log, "Try decode when always meet ErrUpdateSchema");
                 fpv->store(2);
                 EXPECT_THROW(
-                    proxy_instance
-                        ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt),
+                    proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0),
                     Exception);
             }
         }
@@ -922,11 +592,10 @@ try
 CATCH
 
 // Test if default has significantly more kvs than write cf.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnap5)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnap5)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     UInt64 region_id = 1;
@@ -974,19 +643,17 @@ try
 
             // It could throw "got duplicate key"
             ASSERT_NO_THROW(
-                proxy_instance
-                    ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt));
+                proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0));
         }
     }
 }
 CATCH
 
 // Test if parallel limit is reached.
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnap6)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnap6)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     proxy_instance->proxy_config_string
         = R"({"raftstore":{"snap-handle-pool-size":3, "apply-low-priority-pool-size":8},"server":{"engine-addr":"123"}})";
     KVStore & kvs = getKVS();
@@ -1049,14 +716,9 @@ try
             write_cf.freeze();
 
             {
-                auto [kvr1, res] = proxy_instance->snapshot(
-                    kvs,
-                    ctx.getTMTContext(),
-                    region_ids[ths_id],
-                    {default_cf, write_cf},
-                    0,
-                    0,
-                    std::nullopt);
+                auto [kvr1, res]
+                    = proxy_instance
+                          ->snapshot(kvs, ctx.getTMTContext(), region_ids[ths_id], {default_cf, write_cf}, 0, 0);
             }
         };
         ths.push_back(std::thread(run_id, 0));
@@ -1087,11 +749,10 @@ try
 }
 CATCH
 
-TEST_F(RegionKVStoreV2Test, KVStoreSingleSnap7)
+TEST_F(TabletSnapshotTest, KVStoreSingleSnap7)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     ASSERT_NE(proxy_helper->sst_reader_interfaces.fn_key, nullptr);
     ASSERT_NE(proxy_helper->fn_get_config_json, nullptr);
     UInt64 region_id = 1;
@@ -1146,14 +807,12 @@ try
             auto sp = SyncPointCtl::enableInScope("before_MockRaftStoreProxy::snapshot_prehandle");
             std::thread t1([&]() {
                 ASSERT_NO_THROW(
-                    proxy_instance
-                        ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt));
+                    proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0));
             });
             sp.waitAndPause();
             std::thread t2([&]() {
                 ASSERT_NO_THROW(
-                    proxy_instance
-                        ->snapshot(kvs, ctx.getTMTContext(), region_id2, {default_cf, write_cf}, 0, 0, std::nullopt));
+                    proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id2, {default_cf, write_cf}, 0, 0));
             });
             sp.next();
             sp.disable();
@@ -1163,6 +822,8 @@ try
     }
 }
 CATCH
+
+#endif
 
 } // namespace tests
 } // namespace DB

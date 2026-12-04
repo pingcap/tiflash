@@ -61,11 +61,6 @@ EngineStoreApplyRes KVStore::handleWriteRaftCmdInner(
 
         std::tie(apply_res, write_result) = region->handleWriteRaftCmd(cmds, index, term, tmt);
 
-        if unlikely (region->getClusterRaftstoreVer() == RaftstoreVer::V2)
-        {
-            region->orphanKeysInfo().advanceAppliedIndex(index);
-        }
-
         if (tryRegisterEagerRaftLogGCTask(region, region_persist_lock))
         {
             /// We should execute eager RaftLog GC, persist the Region in both TiFlash and proxy
@@ -107,11 +102,6 @@ EngineStoreApplyRes KVStore::handleUselessAdminRaftCmd(
         raft_cmdpb::AdminCmdType_Name(cmd_type),
         term,
         index);
-
-    if unlikely (curr_region.getClusterRaftstoreVer() == RaftstoreVer::V2)
-    {
-        curr_region.orphanKeysInfo().advanceAppliedIndex(index);
-    }
 
     if (cmd_type == raft_cmdpb::AdminCmdType::CompactLog)
     {
@@ -213,12 +203,6 @@ EngineStoreApplyRes KVStore::handleAdminRaftCmd(
         }
 
         auto & curr_region = *curr_region_ptr;
-
-        // Admin cmd contains no normal data, we can advance orphan keys info just before handling.
-        if unlikely (curr_region.getClusterRaftstoreVer() == RaftstoreVer::V2)
-        {
-            curr_region.orphanKeysInfo().advanceAppliedIndex(index);
-        }
 
         RaftCommandResult result;
         curr_region.makeRaftCommandDelegate(task_lock)

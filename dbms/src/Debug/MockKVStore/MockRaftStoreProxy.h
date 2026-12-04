@@ -242,8 +242,7 @@ struct MockRaftStoreProxy : MutexLockWrap
         UInt64 peer_id,
         uint64_t index,
         uint64_t term,
-        std::optional<uint64_t> deadline_index,
-        std::optional<std::function<void()>> cancel_after_prehandle);
+        std::optional<std::function<void()>> cancel_after_prehandle = std::nullopt);
     std::tuple<RegionPtr, PrehandleResult> snapshot(
         KVStore & kvs,
         TMTContext & tmt,
@@ -251,7 +250,6 @@ struct MockRaftStoreProxy : MutexLockWrap
         std::vector<MockSSTGenerator> && cfs,
         uint64_t index,
         uint64_t term,
-        std::optional<uint64_t> deadline_index,
         std::optional<std::function<void()>> cancel_after_prehandle = std::nullopt);
 
     void doApply(

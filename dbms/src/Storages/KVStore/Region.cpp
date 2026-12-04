@@ -38,14 +38,11 @@ RegionData::WriteCFIter Region::removeDataByWriteIt(const RegionData::WriteCFIte
     return data.removeDataByWriteIt(write_it);
 }
 
-std::optional<RegionDataReadInfo> Region::readDataByWriteIt(
-    const RegionData::ConstWriteCFIter & write_it,
-    bool need_value,
-    bool hard_error)
+RegionDataReadInfo Region::readDataByWriteIt(const RegionData::ConstWriteCFIter & write_it, bool need_value) const
 {
     try
     {
-        return data.readDataByWriteIt(write_it, need_value, id(), appliedIndex(), hard_error);
+        return data.readDataByWriteIt(write_it, need_value, id(), appliedIndex());
     }
     catch (DB::Exception & e)
     {
@@ -79,18 +76,6 @@ void Region::insertFromSnap(TMTContext & tmt, ColumnFamilyType type, TiKVKey && 
 
 RegionDataMemDiff Region::doInsert(ColumnFamilyType type, TiKVKey && key, TiKVValue && value, DupCheck mode)
 {
-    if unlikely (getClusterRaftstoreVer() == RaftstoreVer::V2)
-    {
-        if (type == ColumnFamilyType::Write)
-        {
-            if (orphanKeysInfo().observeKeyFromNormalWrite(key))
-            {
-                // We can't assert the key exists in write_cf here,
-                // since it may be already written into DeltaTree.
-                return RegionDataMemDiff{};
-            }
-        }
-    }
     return data.insert(type, std::move(key), std::move(value), mode);
 }
 
@@ -271,20 +256,6 @@ ImutRegionRangePtr Region::getRange() const
     return meta.getRange();
 }
 
-RaftstoreVer Region::getClusterRaftstoreVer()
-{
-    // In non-debug/test mode, we should assert the proxy_ptr be always not null.
-    if (likely(proxy_helper != nullptr))
-    {
-        if (likely(proxy_helper->fn_get_cluster_raftstore_version))
-        {
-            // Make debug funcs happy.
-            return proxy_helper->fn_get_cluster_raftstore_version(proxy_helper->proxy_ptr, 0, 0);
-        }
-    }
-    return RaftstoreVer::Uncertain;
-}
-
 UInt64 Region::version() const
 {
     return meta.version();
@@ -375,7 +346,6 @@ void Region::cleanApproxMemCacheInfo() const
 void Region::mergeDataFrom(const Region & other)
 {
     this->data.mergeFrom(other.data);
-    this->data.orphan_keys_info.mergeFrom(other.data.orphan_keys_info);
 }
 
 void Region::observeLearnerReadEvent(Timestamp read_tso) const

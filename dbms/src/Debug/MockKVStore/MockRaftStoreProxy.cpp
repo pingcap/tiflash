@@ -599,7 +599,6 @@ std::tuple<RegionPtr, PrehandleResult> MockRaftStoreProxy::snapshot(
     std::vector<MockSSTGenerator> && cfs,
     uint64_t index,
     uint64_t term,
-    std::optional<uint64_t> deadline_index,
     std::optional<std::function<void()>> cancel_after_prehandle)
 {
     auto old_kv_region = kvs.getRegion(region_id);
@@ -613,7 +612,6 @@ std::tuple<RegionPtr, PrehandleResult> MockRaftStoreProxy::snapshot(
         old_kv_region->getMeta().peerId(),
         index,
         term,
-        deadline_index,
         cancel_after_prehandle);
 }
 
@@ -626,7 +624,6 @@ std::tuple<RegionPtr, PrehandleResult> MockRaftStoreProxy::snapshot(
     UInt64 peer_id,
     uint64_t index,
     uint64_t term,
-    std::optional<uint64_t> deadline_index,
     std::optional<std::function<void()>> cancel_after_prehandle)
 {
     auto region = getRegion(region_id);
@@ -658,7 +655,7 @@ std::tuple<RegionPtr, PrehandleResult> MockRaftStoreProxy::snapshot(
     SYNC_FOR("before_MockRaftStoreProxy::snapshot_prehandle");
     try
     {
-        auto prehandle_result = kvs.preHandleSnapshotToFiles(new_kv_region, snaps, index, term, deadline_index, tmt);
+        auto prehandle_result = kvs.preHandleSnapshotToFiles(new_kv_region, snaps, index, term, tmt);
         auto rg = RegionPtrWithSnapshotFiles{new_kv_region, std::vector(prehandle_result.ingest_ids)};
         if (cancel_after_prehandle)
         {

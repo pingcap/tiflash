@@ -48,6 +48,7 @@ extern const char force_set_proxy_state_machine_cpu_cores[];
 namespace ErrorCodes
 {
 extern const int INVALID_CONFIG_PARAMETER;
+extern const int SUPPORT_IS_DISABLED;
 } // namespace ErrorCodes
 
 extern "C" {
@@ -384,6 +385,17 @@ struct ProxyStateMachine
         else
         {
             LOG_WARNING(log, "Skipped initialize TiFlash Proxy");
+        }
+    }
+
+    void checkRaftstoreVersion() const
+    {
+        const auto * proxy_helper = getProxyHelper();
+        // The proxy probes the cluster version before publishing the helper.
+        if (proxy_helper && proxy_helper->fn_get_cluster_raftstore_version
+            && proxy_helper->fn_get_cluster_raftstore_version(proxy_helper->proxy_ptr, 0, 0) == RaftstoreVer::V2)
+        {
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "TiFlash does not support Raftstore V2");
         }
     }
 

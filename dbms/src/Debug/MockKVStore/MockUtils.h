@@ -148,7 +148,6 @@ void handleApplySnapshot(
     SSTViewVec,
     uint64_t index,
     uint64_t term,
-    std::optional<uint64_t>,
     TMTContext & tmt);
 
 } // namespace DB::RegionBench

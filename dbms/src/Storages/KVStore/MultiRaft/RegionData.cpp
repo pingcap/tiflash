@@ -149,12 +149,11 @@ RegionData::WriteCFIter RegionData::removeDataByWriteIt(const WriteCFIter & writ
 }
 
 /// This function is called by `ReadRegionCommitCache`.
-std::optional<RegionDataReadInfo> RegionData::readDataByWriteIt(
+RegionDataReadInfo RegionData::readDataByWriteIt(
     const ConstWriteCFIter & write_it,
     bool need_value,
     RegionID region_id,
-    UInt64 applied,
-    bool hard_error)
+    UInt64 applied) const
 {
     const auto & [key, value, decoded_val] = write_it->second;
     const auto & [pk, ts] = write_it->first;
@@ -171,7 +170,6 @@ std::optional<RegionDataReadInfo> RegionData::readDataByWriteIt(
     if (decoded_val.write_type != RecordKVFormat::CFModifyFlag::PutFlag)
         return RegionDataReadInfo{pk, decoded_val.write_type, ts, nullptr};
 
-    std::string orphan_key_debug_msg;
     if (!decoded_val.short_value)
     {
         const auto & map = default_cf.getData();
@@ -179,31 +177,15 @@ std::optional<RegionDataReadInfo> RegionData::readDataByWriteIt(
             return RegionDataReadInfo{pk, decoded_val.write_type, ts, RegionDefaultCFDataTrait::getTiKVValue(data_it)};
         else
         {
-            if (!hard_error)
-            {
-                if (orphan_keys_info.omitOrphanWriteKey(key))
-                {
-                    return std::nullopt;
-                }
-                orphan_key_debug_msg = fmt::format(
-                    "orphan_info: ({}, snapshot_index: {}, {}, orphan key size {})",
-                    hard_error ? "" : ", not orphan key",
-                    orphan_keys_info.snapshot_index.has_value()
-                        ? std::to_string(orphan_keys_info.snapshot_index.value())
-                        : "",
-                    orphan_keys_info.removed_remained_keys.contains(*key) ? "duplicated write" : "missing default",
-                    orphan_keys_info.remainedKeyCount());
-            }
             throw Exception(
                 fmt::format(
                     "Raw TiDB PK: {}, Prewrite ts: {} can not found in default cf for key: {}, region_id: {}, "
-                    "applied_index: {}{}",
+                    "applied_index: {}",
                     pk.toDebugString(),
                     decoded_val.prewrite_ts,
                     key->toDebugString(),
                     region_id,
-                    applied,
-                    orphan_key_debug_msg),
+                    applied),
                 ErrorCodes::ILLFORMAT_RAFT_ROW);
         }
     }
@@ -295,7 +277,6 @@ void RegionData::assignRegionData(RegionData && rhs)
     default_cf = std::move(rhs.default_cf);
     write_cf = std::move(rhs.write_cf);
     lock_cf = std::move(rhs.lock_cf);
-    orphan_keys_info = std::move(rhs.orphan_keys_info);
 
     updateMemoryUsage(RegionDataMemDiff{rhs.cf_data_size.load(), rhs.decoded_data_size.load()});
     setRegionTableCtx(size);

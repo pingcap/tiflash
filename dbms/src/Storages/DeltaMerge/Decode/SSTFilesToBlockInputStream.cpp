@@ -56,7 +56,7 @@ SSTFilesToBlockInputStream::SSTFilesToBlockInputStream( //
     log = Logger::get(opts.log_prefix, fmt::format("region_id={} split_id={}", region->id(), split_id));
 
     // We have to initialize sst readers at an earlier stage,
-    // due to prehandle snapshot of single region feature in raftstore v2.
+    // when prehandling a snapshot in parallel.
     std::vector<SSTView> ssts_default;
     std::vector<SSTView> ssts_write;
     std::vector<SSTView> ssts_lock;

@@ -901,7 +901,7 @@ try
     kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
     // Exception: found running scheduled fap task
     EXPECT_THROW(
-        proxy_instance->snapshot(kvs, global_context.getTMTContext(), region_id, {default_cf}, 10, 10, std::nullopt),
+        proxy_instance->snapshot(kvs, global_context.getTMTContext(), region_id, {default_cf}, 10, 10),
         Exception);
     sp.next();
     sp.disable();
@@ -942,9 +942,7 @@ try
         kv_region->cloneMetaRegion(),
         2,
         11,
-        11,
-        std::nullopt,
-        std::nullopt);
+        11);
     eventuallyPredicate([&]() {
         return !CheckpointIngestInfo::restore(global_context.getTMTContext(), proxy_helper.get(), region_id, 2333);
     });
@@ -1059,9 +1057,7 @@ try
         kv_region->cloneMetaRegion(),
         2,
         10,
-        10,
-        std::nullopt,
-        std::nullopt);
+        10);
 
     std::mutex exe_mut;
     std::unique_lock exe_lock(exe_mut);
@@ -1081,7 +1077,7 @@ try
     // Make sure prehandling will not clean fap snapshot.
     std::vector<SSTView> ssts;
     SSTViewVec snaps{ssts.data(), ssts.size()};
-    kvs.preHandleSnapshotToFiles(kv_region, snaps, 100, 100, std::nullopt, global_context.getTMTContext());
+    kvs.preHandleSnapshotToFiles(kv_region, snaps, 100, 100, global_context.getTMTContext());
 
     EXPECT_THROW(
         ApplyFapSnapshotImpl(
@@ -1160,9 +1156,7 @@ try
             kv_region->cloneMetaRegion(),
             2,
             0,
-            0,
-            std::nullopt,
-            std::nullopt);
+            0);
     }
     ASSERT_EQ(fap_context->tasks_trace->queryState(region_id), FAPAsyncTasks::TaskState::NotScheduled);
 

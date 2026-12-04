@@ -489,7 +489,7 @@ try
                 validateSSTGeneration(kvs, proxy_instance, region_id, default_cf, ColumnFamilyType::Default, 3, 6);
 
                 kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
-                proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0, std::nullopt);
+                proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0);
 
                 MockRaftStoreProxy::FailCond cond;
                 {
@@ -517,7 +517,7 @@ try
                 default_cf.freeze();
 
                 kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
-                proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0, std::nullopt);
+                proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0);
 
                 MockRaftStoreProxy::FailCond cond;
                 {
@@ -549,8 +549,7 @@ try
                 write_cf.freeze();
 
                 kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
-                proxy_instance
-                    ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+                proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
 
                 MockRaftStoreProxy::FailCond cond;
                 {
@@ -578,8 +577,7 @@ try
 
                 kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
                 // Shall not panic.
-                proxy_instance
-                    ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+                proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
             }
             {
                 // Test of ingesting duplicated key with different values.
@@ -598,8 +596,7 @@ try
                 kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
                 // Found existing key ...
                 EXPECT_THROW(
-                    proxy_instance
-                        ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt),
+                    proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0),
                     Exception);
             }
             {
@@ -624,7 +621,6 @@ try
                     {default_cf, write_cf},
                     0,
                     0,
-                    std::nullopt,
                     []() {});
             }
         }
@@ -719,7 +715,6 @@ TEST_F(RegionKVStoreTest, KVStoreApplyEmptySnapshot)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     UInt64 region_id = 1;
     TableID table_id;
     {
@@ -745,7 +740,7 @@ try
             write_cf.finish_file(SSTFormatKind::KIND_TABLET);
             write_cf.freeze();
 
-            proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
+            proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0);
         }
     }
 }
@@ -766,7 +761,6 @@ TEST_F(RegionKVStoreTest, KVStoreApplyWriteToNonExistStorage)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
-    proxy_instance->cluster_ver = RaftstoreVer::V2;
     RegionID region_id = 2;
     initStorages();
     KVStore & kvs = getKVS();
@@ -1023,17 +1017,7 @@ try
 
         // Overlap
         EXPECT_THROW(
-            proxy_instance->snapshot(
-                kvs,
-                ctx.getTMTContext(),
-                2,
-                {default_cf},
-                make_meta(),
-                peer_id,
-                0,
-                0,
-                std::nullopt,
-                std::nullopt),
+            proxy_instance->snapshot(kvs, ctx.getTMTContext(), 2, {default_cf}, make_meta(), peer_id, 0, 0),
             Exception);
 
         LOG_INFO(log, "Set to applying");
@@ -1041,17 +1025,7 @@ try
         r1->mutState().set_state(raft_serverpb::PeerState::Applying);
         ASSERT_EQ(proxy_helper->getRegionLocalState(1).state(), raft_serverpb::PeerState::Applying);
         EXPECT_THROW(
-            proxy_instance->snapshot(
-                kvs,
-                ctx.getTMTContext(),
-                2,
-                {default_cf},
-                make_meta(),
-                peer_id,
-                0,
-                0,
-                std::nullopt,
-                std::nullopt),
+            proxy_instance->snapshot(kvs, ctx.getTMTContext(), 2, {default_cf}, make_meta(), peer_id, 0, 0),
             Exception);
 
 
@@ -1060,17 +1034,7 @@ try
         r1->mutState().set_state(raft_serverpb::PeerState::Applying);
         r1->mutState().mutable_region()->set_start_key(RecordKVFormat::genKey(table_id, 0));
         r1->mutState().mutable_region()->set_end_key(RecordKVFormat::genKey(table_id, 1));
-        proxy_instance->snapshot(
-            kvs,
-            ctx.getTMTContext(),
-            2,
-            {default_cf},
-            make_meta(),
-            peer_id,
-            0,
-            0,
-            std::nullopt,
-            std::nullopt);
+        proxy_instance->snapshot(kvs, ctx.getTMTContext(), 2, {default_cf}, make_meta(), peer_id, 0, 0);
     }
 }
 CATCH

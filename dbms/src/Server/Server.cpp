@@ -718,6 +718,7 @@ try
     proxy_machine.runProxy();
 
     SCOPE_EXIT({ proxy_machine.waitProxyStopped(); });
+    proxy_machine.checkRaftstoreVersion();
 
     /// get CPU/memory/disk info of this server
     proxy_machine.getServerInfo(server_info, settings);
