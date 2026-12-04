@@ -14,7 +14,6 @@
 
 #include <Common/CurrentMetrics.h>
 #include <Common/FailPoint.h>
-#include <Common/MemoryTrackerSetter.h>
 #include <Common/TiFlashMetrics.h>
 #include <Common/config.h> // for ENABLE_NEXT_GEN
 #include <Common/setThreadName.h>
@@ -157,8 +156,6 @@ static inline std::tuple<ReadFromStreamResult, PrehandleResult> executeTransform
     });
     Stopwatch sw;
     LOG_INFO(log, "Add prehandle task split_id={} limit={}", split_id, limit_tag);
-    // Destroy conversion buffers and submit the remaining delta before publishing the Region to the caller.
-    MemoryTrackerSetter memory_tracker(true, root_of_kvstore_mem_trackers.get());
     std::shared_ptr<DM::SSTFilesToDTFilesOutputStream<DM::BoundedSSTFilesToBlockInputStreamPtr>> stream;
     // If any schema changes is detected during decoding SSTs to DTFiles, we need to cancel and recreate DTFiles with
     // the latest schema. Or we will get trouble in `BoundedSSTFilesToBlockInputStream`.
@@ -865,6 +862,8 @@ PrehandleResult KVStore::preHandleSSTsToDTFiles(
         }
     } // while
 
+    // The temporary Region is outside the periodic KVStore sweep until it is installed or merged.
+    new_region->flushPayloadMemoryUsage();
     return prehandle_result;
 }
 

@@ -37,7 +37,9 @@ BackgroundService::BackgroundService(TMTContext & tmt_)
         // compute node does not contains region
         single_thread_task_handle = background_pool.addTask(
             [this] {
-                tmt.getKVStore()->gcPersistedRegion();
+                auto kvstore = tmt.getKVStore();
+                kvstore->flushRegionPayloadMemoryUsage();
+                kvstore->gcPersistedRegion();
                 return false;
             },
             false,

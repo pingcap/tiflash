@@ -111,6 +111,12 @@ void Region::clearAllData()
     data.assignRegionData(RegionData());
 }
 
+void Region::flushPayloadMemoryUsage()
+{
+    std::unique_lock lock(mutex);
+    data.flushPayloadMemoryUsage();
+}
+
 UInt64 Region::appliedIndex() const
 {
     return meta.appliedIndex();
