@@ -1519,7 +1519,7 @@ mod tests {
             &MasterKey::new(&[1; 32]),
             Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
-        SnapAccess::new(&shard)
+        SnapAccess::new(&shard).expect("create snapshot access for test shard")
     }
 
     #[tokio::test]
