@@ -280,7 +280,7 @@ void RegionData::mergeFrom(const RegionData & ori_region_data)
     size_changed.add(default_cf.mergeFrom(ori_region_data.default_cf));
     size_changed.add(write_cf.mergeFrom(ori_region_data.write_cf));
     size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
-    // The source still holds its entries and will release its own charge on destruction.
+    // Charge the merged payload to the destination. The source releases its own charge on destruction.
     recordPayloadMemoryChange(size_changed.payload);
     updateMemoryUsage(size_changed);
 }
