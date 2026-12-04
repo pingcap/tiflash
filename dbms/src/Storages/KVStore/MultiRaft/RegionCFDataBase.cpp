@@ -245,14 +245,17 @@ std::string_view getTraitName()
 }
 
 template <typename Trait>
-void RegionCFDataBase<Trait>::mergeFrom(const RegionCFDataBase & ori_region_data, RegionDataMemDiff & size_changed)
+RegionDataMemDiff RegionCFDataBase<Trait>::mergeFrom(const RegionCFDataBase & ori_region_data)
 {
+    RegionDataMemDiff res;
+
     const auto & ori_map = ori_region_data.data;
     auto & tar_map = data;
 
     size_t ori_key_count = ori_region_data.getSize();
     for (auto it = ori_map.begin(); it != ori_map.end(); it++)
     {
+        res.add(calcTotalKVSize(it->second));
         auto ok = tar_map.emplace(*it).second;
         if (!ok)
             throw Exception(
@@ -262,8 +265,9 @@ void RegionCFDataBase<Trait>::mergeFrom(const RegionCFDataBase & ori_region_data
                 getTiKVKey(it->second).toDebugString(),
                 getTraitName<Trait>(),
                 ori_key_count);
-        size_changed.add(calcTotalKVSize(it->second));
     }
+
+    return res;
 }
 
 template <typename Trait>

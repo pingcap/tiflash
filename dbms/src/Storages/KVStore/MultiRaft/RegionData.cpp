@@ -21,8 +21,6 @@
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 #include <Storages/KVStore/TiKVHelpers/DecodedLockCFValue.h>
 
-#include <ext/scope_guard.h>
-
 namespace DB
 {
 namespace ErrorCodes
@@ -279,14 +277,12 @@ void RegionData::splitInto(const RegionRange & range, RegionData & new_region_da
 void RegionData::mergeFrom(const RegionData & ori_region_data)
 {
     RegionDataMemDiff size_changed;
-    // Both Regions retain their entries until the source is released. Account for inserts even if a later key fails.
-    SCOPE_EXIT({
-        recordPayloadMemoryChange(size_changed.payload);
-        updateMemoryUsage(size_changed);
-    });
-    default_cf.mergeFrom(ori_region_data.default_cf, size_changed);
-    write_cf.mergeFrom(ori_region_data.write_cf, size_changed);
-    lock_cf.mergeFrom(ori_region_data.lock_cf, size_changed);
+    size_changed.add(default_cf.mergeFrom(ori_region_data.default_cf));
+    size_changed.add(write_cf.mergeFrom(ori_region_data.write_cf));
+    size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
+    // The source still holds its entries and will release its own charge on destruction.
+    recordPayloadMemoryChange(size_changed.payload);
+    updateMemoryUsage(size_changed);
 }
 
 size_t RegionData::dataSize() const

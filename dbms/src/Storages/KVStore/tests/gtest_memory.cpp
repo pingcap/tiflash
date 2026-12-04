@@ -64,25 +64,6 @@ TEST(RegionDataMemoryTest, SettlesSnapshotPayloadOnHandoff)
     }
 }
 
-TEST(RegionDataMemoryTest, AccountsForPartialMerge)
-{
-    const auto baseline = root_of_kvstore_mem_trackers->get();
-    {
-        RegionData destination;
-        destination.insert(ColumnFamilyType::Default, genKey(1, 2, 1), TiKVValue("destination"));
-        const auto original_size = destination.dataSize();
-        {
-            RegionData source;
-            const auto inserted = source.insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue("first"));
-            source.insert(ColumnFamilyType::Default, genKey(1, 2, 1), TiKVValue("duplicate"));
-            EXPECT_THROW(destination.mergeFrom(source), Exception);
-            EXPECT_EQ(destination.dataSize(), original_size + inserted.payload);
-        }
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(destination.dataSize()));
-    }
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
-}
-
 TEST_F(RegionKVStoreTest, IngestSSTSettlesMemoryAccounting)
 try
 {

@@ -91,7 +91,7 @@ struct RegionCFDataBase
     RegionCFDataBase & operator=(RegionCFDataBase && region) noexcept;
 
     RegionDataMemDiff splitInto(const RegionRange & range, RegionCFDataBase & new_region_data);
-    void mergeFrom(const RegionCFDataBase & ori_region_data, RegionDataMemDiff & size_changed);
+    RegionDataMemDiff mergeFrom(const RegionCFDataBase & ori_region_data);
 
     size_t serialize(WriteBuffer & buf) const;
     static RegionDataMemDiff deserialize(ReadBuffer & buf, RegionCFDataBase & new_region_data);
