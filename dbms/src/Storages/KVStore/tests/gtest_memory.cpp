@@ -28,6 +28,8 @@
 #include <Storages/RegionQueryInfo.h>
 #include <common/config_common.h> // Included for `USE_JEMALLOC`
 
+#include <sys/mman.h>
+
 extern std::shared_ptr<MemoryTracker> root_of_kvstore_mem_trackers;
 extern std::atomic<Int64> real_rss;
 
@@ -380,7 +382,7 @@ try
         default_cf.finish_file();
         default_cf.freeze();
         kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
-        proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0, std::nullopt);
+        proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0);
         ASSERT_EQ(region->dataSize(), str_key2.dataSize() + str_val_default2.size());
         ASSERT_EQ(region->getData().totalSize(), region->dataSize());
         ASSERT_EQ(root_of_kvstore_mem_trackers->get(), str_key2.dataSize() + str_val_default2.size());
@@ -407,7 +409,7 @@ try
         default_cf.finish_file();
         default_cf.freeze();
         kvs.mutProxyHelperUnsafe()->sst_reader_interfaces = make_mock_sst_reader_interface();
-        proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0, std::nullopt, [&]() {
+        proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0, [&]() {
             ASSERT_EQ(
                 region_table.getTableRegionSize(NullspaceID, table_id),
                 str_key2.dataSize() + str_val_default2.size());
@@ -561,7 +563,7 @@ std::tuple<RegionPtr, PrehandleResult> genPreHandlingRegion(
         region_table);
     // empty snapshot
     SSTViewVec snaps{.views = nullptr, .len = 0};
-    auto prehandle_result = kvs.preHandleSnapshotToFiles(new_region, snaps, 20, RAFT_INIT_LOG_TERM, std::nullopt, tmt);
+    auto prehandle_result = kvs.preHandleSnapshotToFiles(new_region, snaps, 20, RAFT_INIT_LOG_TERM, tmt);
     return {new_region, prehandle_result};
 }
 

@@ -30,6 +30,40 @@ extern const char force_set_proxy_state_machine_cpu_cores[];
 
 namespace tests
 {
+TEST(ProxyStateMachineTest, CheckRaftstoreVersion)
+{
+    ProxyStateMachine proxy_machine{DB::Logger::get(), TiFlashProxyConfig::genForTest()};
+    ASSERT_NO_THROW(proxy_machine.checkRaftstoreVersion());
+
+    TiFlashRaftProxyHelper proxy_helper{};
+    proxy_machine.getEngineStoreServerWrap()->proxy_helper = &proxy_helper;
+    ASSERT_NO_THROW(proxy_machine.checkRaftstoreVersion());
+
+    proxy_helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
+        return RaftstoreVer::V1;
+    };
+    ASSERT_NO_THROW(proxy_machine.checkRaftstoreVersion());
+
+    proxy_helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
+        return RaftstoreVer::Uncertain;
+    };
+    ASSERT_NO_THROW(proxy_machine.checkRaftstoreVersion());
+
+    proxy_helper.fn_get_cluster_raftstore_version = [](RaftStoreProxyPtr, uint8_t, int64_t) {
+        return RaftstoreVer::V2;
+    };
+    try
+    {
+        proxy_machine.checkRaftstoreVersion();
+        FAIL() << "Raftstore V2 was accepted";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::SUPPORT_IS_DISABLED);
+        EXPECT_NE(e.message().find("TiFlash does not support Raftstore V2"), String::npos);
+    }
+}
+
 TEST(ProxyStateMachineTest, SetLogicalCores)
 {
     {

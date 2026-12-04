@@ -52,7 +52,6 @@ RegionDataMemDiff RegionCFDataBase<Trait>::insert(TiKVKey && key, TiKVValue && v
     auto [it, ok] = map.emplace(std::move(kv_pair));
 
     // We support duplicated kv pairs if they are the same in snapshot.
-    // This is because kvs in raftstore v2's snapshot may be overlapped.
     // However, we still not permit duplicated kvs from raft cmd.
 
     if (!ok)

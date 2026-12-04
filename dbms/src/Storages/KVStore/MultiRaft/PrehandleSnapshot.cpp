@@ -269,13 +269,12 @@ PrehandleResult KVStore::preHandleSnapshotToFiles(
     const SSTViewVec snaps,
     uint64_t index,
     uint64_t term,
-    std::optional<uint64_t> deadline_index,
     TMTContext & tmt)
 {
     GET_METRIC(tiflash_raft_raft_events_count, type_prehandle).Increment();
-    new_region->beforePrehandleSnapshot(new_region->id(), deadline_index);
 
     ongoing_prehandle_task_count.fetch_add(1);
+    SCOPE_EXIT({ ongoing_prehandle_task_count.fetch_sub(1); });
 
     FAIL_POINT_PAUSE(FailPoints::pause_before_prehandle_snapshot);
 
@@ -284,10 +283,6 @@ PrehandleResult KVStore::preHandleSnapshotToFiles(
               .count();
     try
     {
-        SCOPE_EXIT({
-            auto ongoing = ongoing_prehandle_task_count.fetch_sub(1) - 1;
-            new_region->afterPrehandleSnapshot(ongoing);
-        });
         new_region->resetWarnMemoryLimitByTable();
         PrehandleResult result = preHandleSSTsToDTFiles( //
             new_region,
@@ -363,7 +358,11 @@ static inline std::pair<std::vector<std::string>, size_t> getSplitKey(
     std::shared_ptr<DM::SSTFilesToBlockInputStream> sst_stream,
     DM::FileConvertJobType job_type)
 {
-    // We don't use this is the single snapshot is small, due to overhead in decoding.
+    // Only Next-Gen uses tablet SST split keys for parallel prehandling.
+    if constexpr (ENABLE_NEXT_GEN == 0)
+        return {{}, 0};
+
+    // Small snapshots do not benefit from parallel decoding.
     constexpr size_t default_parallel_prehandle_threshold = 1 * 1024 * 1024 * 1024;
     size_t parallel_prehandle_threshold = default_parallel_prehandle_threshold;
     fiu_do_on(FailPoints::force_set_parallel_prehandle_threshold, {
@@ -371,12 +370,6 @@ static inline std::pair<std::vector<std::string>, size_t> getSplitKey(
             parallel_prehandle_threshold = std::any_cast<size_t>(v.value());
     });
 
-    // Don't change the order of following checks, `getApproxBytes` involves some overhead,
-    // although it is optimized to bring about the minimum overhead.
-#if ENABLE_NEXT_GEN == 0
-    if (new_region->getClusterRaftstoreVer() != RaftstoreVer::V2)
-        return std::make_pair(std::vector<std::string>{}, 0);
-#endif
     auto approx_bytes = sst_stream->getApproxBytes();
     if (approx_bytes <= parallel_prehandle_threshold)
     {
@@ -931,32 +924,6 @@ void KVStore::releasePreHandledSnapshot<RegionPtrWithSnapshotFiles>(
         table_id);
     auto & context = tmt.getContext();
     dm_storage->cleanPreIngestFiles(s.external_files, context.getSettingsRef());
-}
-
-void Region::beforePrehandleSnapshot(uint64_t region_id, std::optional<uint64_t> deadline_index)
-{
-    if (getClusterRaftstoreVer() == RaftstoreVer::V2)
-    {
-        data.orphan_keys_info.snapshot_index = appliedIndex();
-        data.orphan_keys_info.pre_handling = true;
-        data.orphan_keys_info.deadline_index = deadline_index;
-        data.orphan_keys_info.region_id = region_id;
-    }
-}
-
-void Region::afterPrehandleSnapshot(int64_t ongoing)
-{
-    if (getClusterRaftstoreVer() == RaftstoreVer::V2)
-    {
-        data.orphan_keys_info.pre_handling = false;
-        LOG_INFO(
-            log,
-            "After prehandle, orphan keys remains={} removed={} ongoing_prehandle={} region_id={}",
-            data.orphan_keys_info.remainedKeyCount(),
-            data.orphan_keys_info.removed_remained_keys.size(),
-            ongoing,
-            id());
-    }
 }
 
 } // namespace DB

@@ -346,7 +346,6 @@ std::pair<EngineStoreApplyRes, DM::WriteResult> Region::handleWriteRaftCmd(
         GET_METRIC(tiflash_raft_entry_size, type_normal).Observe(cmds.len);
     }
 
-    auto is_v2 = this->getClusterRaftstoreVer() == RaftstoreVer::V2;
 
     // After removing the logic of the read thread writing to the storage engine during learner reads,
     // if we remove the locks before committed data written to storage,
@@ -398,9 +397,7 @@ std::pair<EngineStoreApplyRes, DM::WriteResult> Region::handleWriteRaftCmd(
             }
             try
             {
-                // There may be orphan default key in a snapshot under raftstore v2.
-                auto dup_check = is_v2 ? DupCheck::AllowSame : DupCheck::Deny;
-                auto payload = doInsert(cf, std::move(tikv_key), std::move(tikv_value), dup_check).payload;
+                auto payload = doInsert(cf, std::move(tikv_key), std::move(tikv_value), DupCheck::Deny).payload;
                 update_write_size(payload);
             }
             catch (Exception & e)

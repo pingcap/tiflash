@@ -59,7 +59,6 @@ struct SSTViewVec;
 struct TiFlashRaftProxyHelper;
 class RegionMockTest;
 struct ReadIndexResult;
-enum class RaftstoreVer : uint8_t;
 class RegionTaskLock;
 
 /// Store all kv data of one region. Including 'write', 'data' and 'lock' column families.
@@ -76,7 +75,7 @@ public:
     public:
         explicit CommittedScanner(const RegionPtr & region_, bool use_lock, bool need_value);
 
-        bool hasNext();
+        bool hasNext() const;
         RegionDataReadInfo next();
 
         RegionData::LockInfoPtr getLockInfo(const RegionLockReadQuery & query) { return region->getLockInfo(query); }
@@ -84,16 +83,9 @@ public:
         size_t writeMapSize() const { return write_map_size; }
 
     private:
-        bool tryNext();
-
-    private:
         RegionPtr region;
         std::shared_lock<std::shared_mutex> lock; // A shared_lock so that we can concurrently read committed data.
-        std::optional<RegionDataReadInfo> peeked;
         bool need_val;
-        // In raftstore v2, snapshot sent to TiFlash may contains extra keys which are from newer raft log entries than the snapshot claimed `snapshot_index`.
-        // We treat this as a soft error. Some validations may be performed elsewhere instead of blocking the main process.
-        bool hard_error;
 
         size_t write_map_size = 0;
         RegionData::ConstWriteCFIter write_map_it;
@@ -235,12 +227,6 @@ public: // Stats
     std::pair<size_t, size_t> getApproxMemCacheInfo() const;
     void cleanApproxMemCacheInfo() const;
 
-    // Check the raftstore cluster version of this region.
-    // Currently, all version in the same TiFlash store should be the same.
-    RaftstoreVer getClusterRaftstoreVer();
-    RegionData::OrphanKeysInfo & orphanKeysInfo() { return data.orphan_keys_info; }
-    const RegionData::OrphanKeysInfo & orphanKeysInfo() const { return data.orphan_keys_info; }
-
     // Bind a region to a RegionTable. It could not be bound to another table any more.
     // All memory changes to this region would reflect to the binded table.
     void setRegionTableCtx(RegionTableCtxPtr ctx) const;
@@ -288,9 +274,6 @@ public: // Raft Read and Write
     // copy the key-values from `temp_region` and move forward the `index` and `term`
     void finishIngestSSTByDTFile(RegionPtr && temp_region, UInt64 index, UInt64 term);
 
-    // Methods to handle orphan keys under raftstore v2.
-    void beforePrehandleSnapshot(uint64_t region_id, std::optional<uint64_t> deadline_index);
-    void afterPrehandleSnapshot(int64_t ongoing);
     void observeLearnerReadEvent(Timestamp read_tso) const;
     Timestamp getLastObservedReadTso() const;
 
@@ -309,10 +292,7 @@ private:
     RegionDataMemDiff doInsert(ColumnFamilyType type, TiKVKey && key, TiKVValue && value, DupCheck mode);
     void doRemove(ColumnFamilyType type, const TiKVKey & key);
 
-    std::optional<RegionDataReadInfo> readDataByWriteIt(
-        const RegionData::ConstWriteCFIter & write_it,
-        bool need_value,
-        bool hard_error);
+    RegionDataReadInfo readDataByWriteIt(const RegionData::ConstWriteCFIter & write_it, bool need_value) const;
     RegionData::WriteCFIter removeDataByWriteIt(const RegionData::WriteCFIter & write_it);
 
     RegionData::LockInfoPtr getLockInfo(const RegionLockReadQuery & query) const;
