@@ -32,7 +32,7 @@
 #include <Storages/IStorage.h>
 #include <Storages/KVStore/Decode/DecodingStorageSchemaSnapshot.h>
 #include <Storages/KVStore/StorageEngineType.h>
-#include <TiDB/Schema/TiDB_fwd.h>
+#include <TiDB/Schema/TiDB.h>
 
 #include <ext/shared_ptr_helper.h>
 
@@ -179,7 +179,11 @@ public:
 
     const TiDB::TableInfo & getTableInfo() const override { return tidb_table_info; }
 
-    bool hasPendingSchemaChange() const override { return !schema_read_tso.has_value(); }
+    void alterNGramBloomIndexes(
+        const TableLockHolder &,
+        const TiDB::TableInfo & index_schema,
+        const Context & context,
+        UInt64 read_tso) override;
 
     void startup() override;
 
@@ -307,6 +311,10 @@ private:
     Int64 decoding_schema_epoch = 1;
     // An incomplete alter has no value. A committed schema without a known watermark has value zero.
     std::optional<UInt64> schema_read_tso = 0;
+    // The latest index snapshot may precede or follow the latest complete decoding schema.
+    // Keep physical IDs for indexes whose columns have not been published locally yet.
+    UInt64 ngram_index_read_tso = 0;
+    TiDB::NGramBloomIndexes latest_ngram_indexes;
 
     // avoid creating block every time when decoding row
     std::vector<BlockUPtr> cache_blocks;

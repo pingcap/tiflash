@@ -9,11 +9,11 @@ one match, it must retain all 64, even at the same row selectivity.
 
 ## Create and use an index
 
-Configure at least one TiFlash replica on the table before adding the index.
-Index creation can proceed while the replica is catching up. With a replica
-count of zero, TiDB rejects new NGRAM_BLOOM indexes. When restoring a SQL dump
-into an empty database, create the table, configure its replica, then add the
-index. CREATE TABLE LIKE inherits the source table's replica setting.
+Configure at least one TiFlash replica before adding an index to an existing
+table. Index creation can proceed while the replica is catching up. Inline
+definitions in CREATE TABLE and restored table metadata can precede replica
+configuration. TiFlash starts building summaries when it has a replica and
+writes Stable files.
 
 ```sql
 CREATE TABLE assets (id BIGINT PRIMARY KEY, label TEXT COLLATE utf8mb4_bin);
@@ -76,12 +76,11 @@ A miss can reduce the candidate set for the next column. When all candidates
 pass, a query pays for the header, directory and framed bitmap of each covered
 candidate pack it probes, then scans the candidate data. For example, probing
 16 packs with 16 KiB bitmaps reads 256 KiB of bitmap payload plus metadata
-and checksum frames. Check the bytes read and packs skipped in
-`EXPLAIN ANALYZE` for a representative pattern.
+and checksum frames. The TiFlash profile events below count this work.
 
 The writer builds a 16 KiB working bitmap, then selects a power-of-two size
 for each covered pack by folding bits. It stops indexing the pack if its
-bitmap is nearly full or an input exceeds the supported limits. An all-NULL
+bitmap is nearly full or the indexed column exceeds 512 KiB of input in the pack. An all-NULL
 pack can use a one-byte empty bitmap. The reader verifies a bounded directory
 and reads only the surviving packs' raw bitmaps. The size limits, cutoff and
 checksums are specified in the [on-disk layout](ngram-bloom-format.md).
@@ -102,13 +101,7 @@ Compaction rewrites Stable files and consumes I/O. The TiFlash profile events
 `DMFileNGramBloomReadBytes` count pack probes, exclusions and summary bytes read.
 `DMFileNGramBloomRangeSkips` counts decisions to bypass an indexed column
 for the single-candidate guard. A file with zero candidates contributes no
-range skip. For a TiFlash table scan, `EXPLAIN ANALYZE` can report candidate
-and covered pack counts, bytes read, probes, exclusions and range skips for
-that execution. Candidate and coverage counts are per file and indexed
-column. Repeated predicates on one column can issue several probes against
-one loaded pack. Coverage includes selected entries verified by this read.
-An indexed scan with its session or statement switch disabled reports that
-setting.
+range skip.
 
 ```sql
 DROP INDEX idx_label ON assets;

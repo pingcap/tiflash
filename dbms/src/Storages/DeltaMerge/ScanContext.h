@@ -132,13 +132,6 @@ public:
 
     void deserialize(const tipb::TiFlashScanContext & tiflash_scan_context_pb)
     {
-        ngram_candidate_packs = tiflash_scan_context_pb.ngram_candidate_packs();
-        ngram_covered_packs = tiflash_scan_context_pb.ngram_covered_packs();
-        ngram_read_bytes = tiflash_scan_context_pb.ngram_read_bytes();
-        ngram_probes = tiflash_scan_context_pb.ngram_probes();
-        ngram_skipped_packs = tiflash_scan_context_pb.ngram_skipped_packs();
-        ngram_range_skips = tiflash_scan_context_pb.ngram_range_skips();
-        ngram_disabled_by_setting = tiflash_scan_context_pb.ngram_disabled_by_setting() != 0;
         dmfile_data_scanned_rows = tiflash_scan_context_pb.dmfile_data_scanned_rows();
         dmfile_data_skipped_rows = tiflash_scan_context_pb.dmfile_data_skipped_rows();
         dmfile_mvcc_scanned_rows = tiflash_scan_context_pb.dmfile_mvcc_scanned_rows();
@@ -195,17 +188,6 @@ public:
     tipb::TiFlashScanContext serialize()
     {
         tipb::TiFlashScanContext tiflash_scan_context_pb{};
-        if (ngram_disabled_by_setting)
-            tiflash_scan_context_pb.set_ngram_disabled_by_setting(1);
-        if (ngram_candidate_packs != 0)
-        {
-            tiflash_scan_context_pb.set_ngram_candidate_packs(ngram_candidate_packs);
-            tiflash_scan_context_pb.set_ngram_covered_packs(ngram_covered_packs);
-            tiflash_scan_context_pb.set_ngram_read_bytes(ngram_read_bytes);
-            tiflash_scan_context_pb.set_ngram_probes(ngram_probes);
-            tiflash_scan_context_pb.set_ngram_skipped_packs(ngram_skipped_packs);
-            tiflash_scan_context_pb.set_ngram_range_skips(ngram_range_skips);
-        }
         tiflash_scan_context_pb.set_dmfile_data_scanned_rows(dmfile_data_scanned_rows);
         tiflash_scan_context_pb.set_dmfile_data_skipped_rows(dmfile_data_skipped_rows);
         tiflash_scan_context_pb.set_dmfile_mvcc_scanned_rows(dmfile_mvcc_scanned_rows);
@@ -330,14 +312,6 @@ public:
 
     void merge(const tipb::TiFlashScanContext & other)
     {
-        ngram_candidate_packs += other.ngram_candidate_packs();
-        ngram_covered_packs += other.ngram_covered_packs();
-        ngram_read_bytes += other.ngram_read_bytes();
-        ngram_probes += other.ngram_probes();
-        ngram_skipped_packs += other.ngram_skipped_packs();
-        ngram_range_skips += other.ngram_range_skips();
-        if (other.ngram_disabled_by_setting())
-            ngram_disabled_by_setting = true;
         dmfile_data_scanned_rows += other.dmfile_data_scanned_rows();
         dmfile_data_skipped_rows += other.dmfile_data_skipped_rows();
         dmfile_mvcc_scanned_rows += other.dmfile_mvcc_scanned_rows();

@@ -49,7 +49,6 @@
 #include <boost/algorithm/string/join.hpp>
 #include <magic_enum.hpp>
 #include <mutex>
-#include <ranges>
 #include <string_view>
 #include <tuple>
 #include <unordered_set>
@@ -113,6 +112,7 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateTable(
     // Because `applyPartitionDiffOnLogicalTable` need the logical table for comparing
     // the latest partitioning and the local partitioning in table info to apply the changes.
     applyCreateStorageInstance(database_id, table_info, get_by_mvcc, action);
+    refreshPhysicalNGramBloomIndexes(table_info->id, *table_info);
 
     // Register the partition_id -> logical_table_id mapping
     for (const auto & part_def : table_info->partition.definitions)
@@ -364,7 +364,7 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
     case SchemaActionType::AlterIndexVisibility:
     case SchemaActionType::ActionMultiSchemaChange:
     {
-        refreshNGramBloomIndexes(diff.schema_id, getter.getTableInfo(diff.schema_id, diff.table_id, false));
+        refreshNGramBloomIndexes(getter.getTableInfo(diff.schema_id, diff.table_id, false));
         break;
     }
     case SchemaActionType::SetTiFlashReplica:
@@ -392,54 +392,33 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
 }
 
 template <typename Getter, typename NameMapper>
-void SchemaBuilder<Getter, NameMapper>::refreshNGramBloomIndexes(
-    DatabaseID database_id,
-    const TableInfoPtr & table_info)
+void SchemaBuilder<Getter, NameMapper>::refreshNGramBloomIndexes(const TableInfoPtr & table_info)
 {
     if (!table_info)
         return;
     // DDL may change only indexes. A table with no subsequent writes still
     // needs to publish the new definition to its readers and background merges.
-    auto refresh = [&](TableID physical_id) {
-        auto storage = context.getTMTContext().getStorages().get(keyspace_id, physical_id);
-        if (!storage || storage->isTombstone())
-            return;
-        auto lock = storage->lockForAlter(getThreadNameAndID());
-        const auto & previous = storage->getTableInfo();
-        // getTableInfo() may already reflect a failed ALTER that still needs
-        // to persist the last DROP or update the store. Always retry that case.
-        if (!storage->hasPendingSchemaChange())
-        {
-            const auto ngram = std::views::filter(&IndexInfo::isNGramBloom);
-            const auto definition = [](const IndexInfo & idx) {
-                return std::tie(idx.id, idx.idx_name, idx.state, idx.is_invisible, idx.idx_cols, idx.ngram_gram_size);
-            };
-            if (std::ranges::equal(
-                    previous.index_infos | ngram,
-                    table_info->index_infos | ngram,
-                    {},
-                    definition,
-                    definition)
-                && previous.getNGramBloomColumns() == table_info->getNGramBloomColumns())
-                return;
-        }
-        auto physical_info = physical_id == table_info->id
-            ? table_info
-            : table_info->producePartitionTableInfo(physical_id, name_mapper);
-        storage->alterSchemaChange(
-            lock,
-            *physical_info,
-            name_mapper.mapDatabaseName(database_id, keyspace_id),
-            name_mapper.mapTableName(*physical_info),
-            context,
-            getter.read_tso);
-    };
-    refresh(table_info->id);
+    refreshPhysicalNGramBloomIndexes(table_info->id, *table_info);
     if (table_info->isLogicalPartitionTable())
     {
         for (const auto & def : table_info->partition.definitions)
-            refresh(def.id);
+            refreshPhysicalNGramBloomIndexes(def.id, *table_info);
     }
+}
+
+template <typename Getter, typename NameMapper>
+void SchemaBuilder<Getter, NameMapper>::refreshPhysicalNGramBloomIndexes(
+    TableID physical_id,
+    const TableInfo & table_info)
+{
+    auto storage = context.getTMTContext().getStorages().get(keyspace_id, physical_id);
+    if (!storage)
+        return;
+    auto lock = storage->lockForAlter(getThreadNameAndID());
+    // During EXCHANGE PARTITION the remote partition may still be a different local table.
+    const auto owner = physical_id == table_info.id ? table_info.belonging_table_id : table_info.id;
+    if (!storage->isTombstone() && storage->getTableInfo().belonging_table_id == owner)
+        storage->alterNGramBloomIndexes(lock, table_info, context, getter.read_tso);
 }
 
 template <typename Getter, typename NameMapper>
@@ -506,13 +485,11 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
     const ManageableStoragePtr & storage,
     const TiDB::TableInfoPtr & table_info)
 {
-    auto local_logical_storage_table_info = storage->getTableInfo(); // copy
-    // Check whether replica_count and available changed
-    if (const auto & local_logical_storage_replica_info = local_logical_storage_table_info.replica_info;
-        local_logical_storage_replica_info.count == table_info->replica_info.count
-        && local_logical_storage_replica_info.available == table_info->replica_info.available)
     {
-        return; // nothing changed
+        auto lock = storage->lockStructureForShare(getThreadNameAndID());
+        const auto & local = storage->getTableInfo().replica_info;
+        if (local.count == table_info->replica_info.count && local.available == table_info->replica_info.available)
+            return;
     }
 
     size_t old_replica_count = 0;
@@ -559,6 +536,7 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
 
     {
         auto alter_lock = storage->lockForAlter(getThreadNameAndID());
+        auto local_logical_storage_table_info = storage->getTableInfo();
         old_replica_count = local_logical_storage_table_info.replica_info.count;
         new_replica_count = table_info->replica_info.count;
         // Only update the replica info, do not change other fields. Or it may
@@ -623,7 +601,10 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
     const TableInfoPtr & table_info,
     const ManageableStoragePtr & storage)
 {
-    const auto & local_table_info = storage->getTableInfo();
+    const auto local_table_info = [&] {
+        auto lock = storage->lockStructureForShare(getThreadNameAndID());
+        return storage->getTableInfo();
+    }();
     // ALTER TABLE t PARTITION BY ... may turn a non-partition table into partition table
     // with some partition ids in `partition.adding_definitions`/`partition.definitions`
     // and `partition.dropping_definitions`. We need to create those partitions.
@@ -669,12 +650,6 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
         return;
     }
 
-    // Copy the local table info and update fields on the copy
-    auto updated_table_info = local_table_info;
-    updated_table_info.is_partition_table = true;
-    updated_table_info.belonging_table_id = table_info->belonging_table_id;
-    updated_table_info.partition = table_info->partition;
-
     /// Apply changes to physical tables.
     auto reason = fmt::format("ApplyPartitionDiff-logical_table_id={}", local_table_info.id);
     for (const auto & local_def : local_defs)
@@ -689,11 +664,15 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
     {
         if (!local_part_id_set.contains(new_def.id))
         {
-            table_id_map.emplacePartitionTableID(new_def.id, updated_table_info.id);
+            table_id_map.emplacePartitionTableID(new_def.id, local_table_info.id);
         }
     }
 
     auto alter_lock = storage->lockForAlter(getThreadNameAndID());
+    auto updated_table_info = storage->getTableInfo();
+    updated_table_info.is_partition_table = true;
+    updated_table_info.belonging_table_id = table_info->belonging_table_id;
+    updated_table_info.partition = table_info->partition;
     storage->alterSchemaChange(
         alter_lock,
         updated_table_info,
@@ -1481,7 +1460,7 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                 // sent to TiFlash, TiFlash can create the instance by `applyTable` with force==true in the
                 // related process.
                 applyCreateStorageInstance(db_info->id, table_info, false, "SyncAllSchema");
-                refreshNGramBloomIndexes(db_info->id, table_info);
+                refreshNGramBloomIndexes(table_info);
                 if (table_info->isLogicalPartitionTable())
                 {
                     for (const auto & part_def : table_info->partition.definitions)
@@ -1771,6 +1750,8 @@ bool SchemaBuilder<Getter, NameMapper>::applyTable(
         // Create the instance with the latest table info
         // If the table info is get by mvcc, it means the table is actually in "dropped" status
         applyCreateStorageInstance(database_id, table_info, get_by_mvcc, "ApplyTable");
+        // Order the index definition from this first read, including when another request created the storage.
+        refreshPhysicalNGramBloomIndexes(physical_table_id, *table_info);
         return true;
     }
 

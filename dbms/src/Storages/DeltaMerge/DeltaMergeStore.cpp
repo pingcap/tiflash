@@ -2063,12 +2063,15 @@ NGramBloomColumnSizes DeltaMergeStore::getNGramBloomColumns() const
     return ngram_bloom_columns;
 }
 
+void DeltaMergeStore::setNGramBloomColumns(NGramBloomColumnSizes columns)
+{
+    std::unique_lock lock(mtx_local_index_infos);
+    ngram_bloom_columns.swap(columns);
+}
+
 void DeltaMergeStore::applyLocalIndexChange(const TiDB::TableInfo & new_table_info)
 {
-    {
-        std::unique_lock lock(mtx_local_index_infos);
-        ngram_bloom_columns = new_table_info.getNGramBloomColumns();
-    }
+    setNGramBloomColumns(new_table_info.getNGramBloomColumns());
     // Get a snapshot on the local_index_infos to check whether any new index is created
     auto changeset = generateLocalIndexInfos(getLocalIndexInfosSnapshot(), new_table_info, log);
 

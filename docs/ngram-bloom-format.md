@@ -81,9 +81,9 @@ already denser than 50%, the writer retains it at full size while the pack is
 eligible. The SQL index definition uses these construction defaults.
 
 The builder skips NULL rows. A covered pack containing no grams, including an
-all-NULL pack, stores a one-byte zero bitmap. Invalid UTF-8, a value larger
-than 1 MiB or a working bitmap with at most 808 zero bits makes the pack
-uncovered. Construction stops for that pack and its descriptor stores zero parameters and digest. The
+all-NULL pack, stores a one-byte zero bitmap. A pack with more than 512 KiB of non-NULL input in the indexed column
+stays uncovered. The writer checks row lengths before hashing. Invalid UTF-8
+or a working bitmap with at most 808 zero bits also makes the pack uncovered. Construction stops for that pack and its descriptor stores zero parameters and digest. The
 near-saturation cutoff is a writer cost heuristic. At this cutoff the
 independent-bit model for seven probes and 16 distinct missing grams predicts
 at least 50% pass probability. The actual skip rate depends on the workload.

@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <magic_enum.hpp>
+#include <ranges>
 #include <string>
 
 namespace DB
@@ -1295,22 +1296,79 @@ const ColumnInfo & TableInfo::getColumnInfo(const ColumnID id) const
         DB::ErrorCodes::LOGICAL_ERROR);
 }
 
+static const ColumnInfo * resolveNGramBloomColumn(const IndexInfo & index, const std::vector<ColumnInfo> & columns)
+{
+    if (!index.isNGramBloom() || index.idx_cols.size() != 1)
+        return nullptr;
+    const auto & ref = index.idx_cols.front();
+    if (ref.offset < 0 || static_cast<size_t>(ref.offset) >= columns.size())
+        return nullptr;
+    const auto & column = columns[ref.offset];
+    if (column.id <= 0 || column.name != ref.name || column.hasGeneratedColumnFlag())
+        return nullptr;
+    return &column;
+}
+
+NGramBloomIndexes TableInfo::getNGramBloomIndexes() const
+{
+    NGramBloomIndexes result;
+    for (const auto & index : index_infos)
+    {
+        if (const auto * column = resolveNGramBloomColumn(index, columns))
+            result.emplace_back(column->id, index);
+    }
+    return result;
+}
+
+std::optional<std::vector<IndexInfo>> TableInfo::mergeNGramBloomIndexes(const NGramBloomIndexes & indexes) const
+{
+    std::vector<IndexInfo> projected;
+    for (const auto & [column_id, index] : indexes)
+    {
+        const auto column = std::ranges::find(columns, column_id, &ColumnInfo::id);
+        if (column == columns.end() || column->hasGeneratedColumnFlag())
+            continue;
+        auto & ref = projected.emplace_back(index).idx_cols.front();
+        ref.offset = static_cast<Int32>(column - columns.begin());
+        ref.name = column->name;
+    }
+
+    const auto definition = [](const IndexInfo & idx) {
+        return std::tie(
+            idx.id,
+            idx.idx_name,
+            idx.idx_cols,
+            idx.state,
+            idx.ngram_gram_size,
+            idx.is_unique,
+            idx.is_primary,
+            idx.is_invisible,
+            idx.is_global);
+    };
+    if (std::ranges::equal(
+            index_infos | std::views::filter(&IndexInfo::isNGramBloom),
+            projected,
+            {},
+            definition,
+            definition))
+        return std::nullopt;
+    std::vector<IndexInfo> merged;
+    std::ranges::remove_copy_if(index_infos, std::back_inserter(merged), &IndexInfo::isNGramBloom);
+    std::move(projected.begin(), projected.end(), std::back_inserter(merged));
+    return merged;
+}
+
 DB::NGramBloomColumnSizes TableInfo::getNGramBloomColumns() const
 {
     DB::NGramBloomColumnSizes result;
     for (const auto & idx : index_infos)
     {
-        if (!idx.isNGramBloom() || idx.state != StatePublic || idx.is_invisible || idx.idx_cols.size() != 1)
-            continue;
-        const auto & ref = idx.idx_cols.front();
-        if (ref.length != -1 || ref.offset < 0 || static_cast<size_t>(ref.offset) >= columns.size())
-            continue;
-        const auto & column = columns[ref.offset];
-        if (column.name != ref.name || column.id <= 0 || column.hasGeneratedColumnFlag())
+        const auto * column = resolveNGramBloomColumn(idx, columns);
+        if (!column || idx.state != StatePublic || idx.is_invisible || idx.idx_cols.front().length != -1)
             continue;
         const UInt8 size
             = DB::isSupportedNGramBloomGramSize(idx.ngram_gram_size) ? static_cast<UInt8>(idx.ngram_gram_size) : 0;
-        const auto [it, inserted] = result.try_emplace(column.id, size);
+        const auto [it, inserted] = result.try_emplace(column->id, size);
         // A DMFile has one summary per column. Keep conflicting definitions disabled in either order.
         if (!inserted && it->second != size)
             it->second = 0;

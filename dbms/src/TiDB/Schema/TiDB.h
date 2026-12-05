@@ -268,6 +268,9 @@ struct IndexInfo
     VectorIndexDefinitionPtr vector_index = nullptr;
 };
 
+// Bind single-column NGRAM definitions to physical IDs across independent schema reads.
+using NGramBloomIndexes = std::vector<std::pair<ColumnID, IndexInfo>>;
+
 struct TableInfo
 {
     TableInfo() = default;
@@ -319,6 +322,8 @@ struct TableInfo
     TiFlashReplicaInfo replica_info;
 
     DB::NGramBloomColumnSizes getNGramBloomColumns() const;
+    NGramBloomIndexes getNGramBloomIndexes() const;
+    std::optional<std::vector<IndexInfo>> mergeNGramBloomIndexes(const NGramBloomIndexes & indexes) const;
     ColumnID getColumnID(const String & name) const;
     String getColumnName(ColumnID id) const;
     KeyspaceID getKeyspaceID() const;

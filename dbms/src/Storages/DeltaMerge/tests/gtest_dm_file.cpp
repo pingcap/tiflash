@@ -2444,6 +2444,33 @@ NGramFilterObservation observeNGramFilter(
 }
 } // namespace
 
+TEST_F(DMFileMetaV2Test, NGramBloomPackInputBudget)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("Nullable(String)"));
+    cols->push_back(label);
+    reload(cols);
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
+    Strings values(512, String(1024, 'a'));
+    writeNGramPack(*writer, label, 0, values); // Exactly 512 KiB.
+    values.emplace_back("needle");
+    writeNGramPack(*writer, label, 512, values);
+    writeNGramPack(*writer, label, 512 + values.size(), {"ordinary"});
+    writer->finalize();
+
+    auto file = restoreDMFile();
+    const auto packs = file->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr);
+    ASSERT_TRUE(packs);
+    ASSERT_EQ(packs->size(), 3);
+    EXPECT_TRUE((*packs)[0]);
+    EXPECT_FALSE((*packs)[1]);
+    EXPECT_TRUE((*packs)[2]);
+    const auto like = createLike(Attr{label.name, label.id, label.type}, Field(String("%needle%")), '\\');
+    EXPECT_EQ(observeNGramFilter(dbContext(), file, like, 3).used_packs, (std::vector<size_t>{1}));
+}
+CATCH
+
 TEST_F(DMFileMetaV2Test, NGramBloomGramSizeAcrossRewrites)
 try
 {

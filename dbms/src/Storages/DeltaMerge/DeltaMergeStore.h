@@ -603,6 +603,7 @@ public:
         const PushDownFilterPtr & filter);
 
     NGramBloomColumnSizes getNGramBloomColumns() const;
+    void setNGramBloomColumns(NGramBloomColumnSizes columns);
 
     // Get a snap of local_index_infos for checking.
     // Note that this is just a shallow copy of `local_index_infos`, do not

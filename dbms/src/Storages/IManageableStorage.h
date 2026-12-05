@@ -102,8 +102,12 @@ public:
 
     virtual const TiDB::TableInfo & getTableInfo() const = 0;
 
-    // Read under the alter lock. A failed update can leave in-memory TableInfo ahead of disk.
-    virtual bool hasPendingSchemaChange() const { return false; }
+    virtual void alterNGramBloomIndexes(
+        const TableLockHolder &,
+        const TiDB::TableInfo & index_schema,
+        const Context & context,
+        UInt64 read_tso)
+        = 0;
 
     bool isTombstone() const { return tombstone; }
     Timestamp getTombstone() const { return tombstone; }
