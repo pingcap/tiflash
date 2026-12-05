@@ -516,6 +516,7 @@ try
             write_cf.freeze();
 
             auto sp = SyncPointCtl::enableInScope("before_SSTFilesToDTFilesOutputStream::handle_one");
+            RegionData::flushThreadLocalPayloadMemory();
             const auto baseline = root_of_kvstore_mem_trackers->get();
             std::thread t([&]() {
                 auto [kvr1, res]
@@ -532,6 +533,7 @@ try
             ASSERT_NE(region, nullptr);
             EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(region->dataSize()));
             region->clearAllData();
+            RegionData::flushThreadLocalPayloadMemory();
             EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
         }
     }
@@ -703,6 +705,7 @@ try
             write_cf.finish_file(SSTFormatKind::KIND_TABLET);
             write_cf.freeze();
 
+            RegionData::flushThreadLocalPayloadMemory();
             const auto baseline = root_of_kvstore_mem_trackers->get();
             auto [kvr1, res]
                 = proxy_instance
@@ -921,6 +924,7 @@ try
             }
             {
                 LOG_INFO(log, "Try decode when always meet ErrUpdateSchema");
+                RegionData::flushThreadLocalPayloadMemory();
                 const auto baseline = root_of_kvstore_mem_trackers->get();
                 fpv->store(2);
                 EXPECT_THROW(

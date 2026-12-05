@@ -60,6 +60,8 @@ public:
     // Reflects most of bytes of memory currently occupied by this object.
     // It is `dataSize()` and the decoded data cached.
     size_t totalSize() const;
+    // Submit the current thread's pending KVStore payload changes.
+    static void flushThreadLocalPayloadMemory() noexcept;
 
     size_t serialize(WriteBuffer & buf) const;
     static void deserialize(ReadBuffer & buf, RegionData & region_data);
@@ -128,11 +130,8 @@ public:
 private:
     void recordMemoryChange(const RegionDataMemDiff &);
     void updateTableMemoryUsage(Int64 delta);
-    Int64 updateMemoryUsage(const RegionDataMemDiff &);
+    void updateMemoryUsage(const RegionDataMemDiff &);
     void resetMemoryUsage();
-    void reportPayloadSizeIfNeeded(Int64 size);
-    void reportPayloadSize(Int64 size);
-    void flushPayloadMemoryUsage();
 
 private:
     friend class Region;
@@ -147,8 +146,6 @@ private:
     std::atomic<Int64> cf_data_size = 0;
     // Size of decoded structures for convenient access, considered as amplification in memory.
     std::atomic<Int64> decoded_data_size = 0;
-    // Payload bytes charged to the KVStore root. Protected by the owning Region's mutex once registered.
-    Int64 reported_payload_size = 0;
     mutable RegionTableCtxPtr region_table_ctx;
 };
 

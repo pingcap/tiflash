@@ -446,6 +446,7 @@ RegionMap RegionPersister::restore(
         regions.emplace(page.page_id, region);
     };
     page_reader->traverse(acceptor);
+    RegionData::flushThreadLocalPayloadMemory();
 
     LOG_INFO(log, "Restore regions done, total={}", regions.size());
 

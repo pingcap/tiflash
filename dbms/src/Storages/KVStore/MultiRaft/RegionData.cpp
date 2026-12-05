@@ -21,7 +21,6 @@
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 #include <Storages/KVStore/TiKVHelpers/DecodedLockCFValue.h>
 
-#include <algorithm>
 #include <utility>
 
 namespace DB
@@ -35,33 +34,46 @@ extern const int ILLFORMAT_RAFT_ROW;
 namespace
 {
 constexpr Int64 payload_report_threshold = 64 * 1024;
+constinit thread_local Int64 pending_payload_delta = 0;
+constinit thread_local bool payload_thread_exiting = false;
+
+struct FlushPayloadOnThreadExit
+{
+    ~FlushPayloadOnThreadExit()
+    {
+        payload_thread_exiting = true;
+        RegionData::flushThreadLocalPayloadMemory();
+    }
+};
+
+void recordPayloadMemoryChange(Int64 delta) noexcept
+{
+    if (delta == 0)
+        return;
+    // A thread-local object can release RegionData after our exit handler has run.
+    if (payload_thread_exiting)
+    {
+        root_of_kvstore_mem_trackers->addSignedDelta(delta);
+        return;
+    }
+
+    static thread_local FlushPayloadOnThreadExit flush_on_exit;
+    pending_payload_delta += delta;
+    if (pending_payload_delta >= payload_report_threshold || pending_payload_delta <= -payload_report_threshold)
+        RegionData::flushThreadLocalPayloadMemory();
+}
 } // namespace
 
-void RegionData::reportPayloadSize(Int64 size)
+void RegionData::flushThreadLocalPayloadMemory() noexcept
 {
-    const auto delta = size - reported_payload_size;
-    if (delta > 0)
-        root_of_kvstore_mem_trackers->alloc(delta, false);
-    else if (delta < 0)
-        root_of_kvstore_mem_trackers->free(-delta);
-    reported_payload_size = size;
-}
-
-void RegionData::reportPayloadSizeIfNeeded(Int64 size)
-{
-    const auto delta = size - reported_payload_size;
-    if (delta >= payload_report_threshold || delta <= -payload_report_threshold)
-        reportPayloadSize(size);
-}
-
-void RegionData::flushPayloadMemoryUsage()
-{
-    reportPayloadSize(cf_data_size.load(std::memory_order_relaxed));
+    if (pending_payload_delta != 0)
+        root_of_kvstore_mem_trackers->addSignedDelta(std::exchange(pending_payload_delta, 0));
 }
 
 void RegionData::recordMemoryChange(const RegionDataMemDiff & delta)
 {
-    reportPayloadSizeIfNeeded(updateMemoryUsage(delta));
+    updateMemoryUsage(delta);
+    recordPayloadMemoryChange(delta.payload);
     updateTableMemoryUsage(delta.total());
 }
 
@@ -71,10 +83,10 @@ void RegionData::updateTableMemoryUsage(Int64 delta)
         region_table_ctx->table_size += delta;
 }
 
-Int64 RegionData::updateMemoryUsage(const RegionDataMemDiff & delta)
+void RegionData::updateMemoryUsage(const RegionDataMemDiff & delta)
 {
+    cf_data_size += delta.payload;
     decoded_data_size += delta.decoded;
-    return cf_data_size += delta.payload;
 }
 
 void RegionData::resetMemoryUsage()
@@ -284,11 +296,6 @@ void RegionData::splitInto(const RegionRange & range, RegionData & new_region_da
     size_changed.add(lock_cf.splitInto(range, new_region_data.lock_cf));
     updateMemoryUsage(size_changed);
     new_region_data.updateMemoryUsage(size_changed.negative());
-
-    // Transfer the charge for the moved payload without changing the root's total.
-    const auto transferred = std::min(reported_payload_size, -size_changed.payload);
-    reported_payload_size -= transferred;
-    new_region_data.reported_payload_size += transferred;
 }
 
 void RegionData::mergeFrom(const RegionData & ori_region_data)
@@ -297,8 +304,9 @@ void RegionData::mergeFrom(const RegionData & ori_region_data)
     size_changed.add(default_cf.mergeFrom(ori_region_data.default_cf));
     size_changed.add(write_cf.mergeFrom(ori_region_data.write_cf));
     size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
-    // The source still owns its entries and releases its reported charge on destruction.
-    reportPayloadSizeIfNeeded(updateMemoryUsage(size_changed));
+    // The source still owns its entries and deducts its payload on destruction.
+    updateMemoryUsage(size_changed);
+    recordPayloadMemoryChange(size_changed.payload);
 }
 
 size_t RegionData::dataSize() const
@@ -314,8 +322,9 @@ size_t RegionData::totalSize() const
 void RegionData::assignRegionData(RegionData && rhs)
 {
     auto table_ctx = rhs.resetRegionTableCtx();
-    updateTableMemoryUsage(-cf_data_size.load() - decoded_data_size.load());
-    reportPayloadSize(0);
+    const auto old_payload = cf_data_size.load();
+    updateTableMemoryUsage(-old_payload - decoded_data_size.load());
+    recordPayloadMemoryChange(-old_payload);
 
     default_cf = std::move(rhs.default_cf);
     write_cf = std::move(rhs.write_cf);
@@ -324,7 +333,6 @@ void RegionData::assignRegionData(RegionData && rhs)
 
     cf_data_size = rhs.cf_data_size.load();
     decoded_data_size = rhs.decoded_data_size.load();
-    reported_payload_size = std::exchange(rhs.reported_payload_size, 0);
     setRegionTableCtx(table_ctx);
     rhs.resetMemoryUsage();
 }
@@ -348,9 +356,7 @@ void RegionData::deserialize(ReadBuffer & buf, RegionData & region_data)
     size_changed.add(RegionWriteCFData::deserialize(buf, region_data.write_cf));
     size_changed.add(RegionLockCFData::deserialize(buf, region_data.lock_cf));
 
-    region_data.updateMemoryUsage(size_changed);
-    region_data.updateTableMemoryUsage(size_changed.total());
-    region_data.flushPayloadMemoryUsage();
+    region_data.recordMemoryChange(size_changed);
 }
 
 RegionWriteCFData & RegionData::writeCF()
@@ -390,7 +396,6 @@ RegionData::RegionData(RegionData && data) noexcept
     , lock_cf(std::move(data.lock_cf))
     , cf_data_size(data.cf_data_size.load())
     , decoded_data_size(data.decoded_data_size.load())
-    , reported_payload_size(std::exchange(data.reported_payload_size, 0))
     , region_table_ctx(std::move(data.region_table_ctx))
 {
     data.resetMemoryUsage();
@@ -398,8 +403,9 @@ RegionData::RegionData(RegionData && data) noexcept
 
 RegionData::~RegionData()
 {
-    updateTableMemoryUsage(-cf_data_size.load());
-    reportPayloadSize(0);
+    const auto payload = cf_data_size.load();
+    updateTableMemoryUsage(-payload);
+    recordPayloadMemoryChange(-payload);
 }
 
 String RegionData::summary() const

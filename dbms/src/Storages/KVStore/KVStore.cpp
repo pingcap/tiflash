@@ -259,24 +259,6 @@ void KVStore::gcPersistedRegion(Seconds gc_persist_period)
     region_persister->gc();
 }
 
-void KVStore::flushRegionPayloadMemoryUsage()
-{
-    std::vector<std::weak_ptr<Region>> regions;
-    {
-        auto manage_lock = genRegionMgrReadLock();
-        regions.reserve(manage_lock.regions.size());
-        for (const auto & [_, region] : manage_lock.regions)
-            regions.emplace_back(region);
-    }
-
-    // Take each Region's mutex after releasing the RegionManager lock. Removed Regions can expire during the sweep.
-    for (const auto & weak_region : regions)
-    {
-        if (auto region = weak_region.lock())
-            region->flushPayloadMemoryUsage();
-    }
-}
-
 void KVStore::removeRegion(
     RegionID region_id,
     bool remove_data,

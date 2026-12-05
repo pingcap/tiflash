@@ -177,7 +177,6 @@ public: // Stats
     size_t dataSize() const;
     // How much memory the Region consumes.
     size_t totalSize() const;
-    void flushPayloadMemoryUsage();
     size_t writeCFCount() const;
     std::string dataInfo() const;
 
