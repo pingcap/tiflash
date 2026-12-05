@@ -18,9 +18,22 @@
 #include <TestUtils/TiFlashTestBasic.h>
 #include <gtest/gtest.h>
 
+#include <sstream>
+
 
 namespace DB::tests
 {
+
+TEST(CompressionMethodByteTest, Names)
+{
+    EXPECT_EQ(magic_enum::enum_name(CompressionMethodByte::LZ4), "LZ4");
+    EXPECT_EQ(magic_enum::enum_name(CompressionMethodByte::Lightweight), "Lightweight");
+    EXPECT_TRUE(magic_enum::enum_name(static_cast<CompressionMethodByte>(0xFF)).empty());
+
+    std::ostringstream description;
+    description << CompressionMethodByte::LZ4;
+    EXPECT_EQ(description.str(), "Codec{name: LZ4}");
+}
 
 template <class T>
 inline constexpr bool is_pod_v = std::is_trivial_v<std::is_standard_layout<T>>;
