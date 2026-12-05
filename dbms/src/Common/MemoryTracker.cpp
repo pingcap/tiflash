@@ -23,6 +23,8 @@
 #include <common/likely.h>
 #include <common/logger_useful.h>
 
+#include <cassert>
+
 namespace CurrentMetrics
 {
 extern const Metric MemoryTrackingQueryStorageTask;
@@ -143,7 +145,7 @@ static String storageMemoryUsageDetail()
                                        : "0",
         root_of_kvstore_mem_trackers ? formatReadableSizeWithBinarySuffix(root_of_kvstore_mem_trackers->getPeak())
                                      : "0",
-        root_of_kvstore_mem_trackers ? formatReadableSizeWithBinarySuffix(root_of_kvstore_mem_trackers->get()) : "0",
+        formatReadableSizeWithBinarySuffix(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore)),
         sub_root_of_query_storage_task_mem_trackers
             ? formatReadableSizeWithBinarySuffix(sub_root_of_query_storage_task_mem_trackers->getPeak())
             : "0",
@@ -395,6 +397,16 @@ void MemoryTracker::free(Int64 size)
         CurrentMetrics::sub(metric, size);
 }
 
+void MemoryTracker::addSignedDelta(Int64 delta) noexcept
+{
+    assert(is_global_root);
+    const auto current = amount.fetch_add(delta, std::memory_order_relaxed) + delta;
+    CurrentMetrics::add(metric, delta);
+
+    auto previous_peak = peak.load(std::memory_order_relaxed);
+    while (current > previous_peak && !peak.compare_exchange_weak(previous_peak, current, std::memory_order_relaxed)) {}
+}
+
 
 void MemoryTracker::reset()
 {
@@ -461,8 +473,6 @@ void initStorageMemoryTracker(Int64 limit, Int64 larger_than_limit)
     shared_column_data_mem_tracker
         = MemoryTracker::create(0, sub_root_of_query_storage_task_mem_trackers.get(), log_in_destructor);
     shared_column_data_mem_tracker->setAmountMetric(CurrentMetrics::MemoryTrackingSharedColumnData);
-
-    root_of_kvstore_mem_trackers->setAmountMetric(CurrentMetrics::MemoryTrackingKVStore);
 }
 
 namespace CurrentMemoryTracker

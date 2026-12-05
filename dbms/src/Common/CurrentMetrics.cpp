@@ -15,7 +15,9 @@
 // limitations under the License.
 
 #include <Common/CurrentMetrics.h>
+#include <Common/MemoryTracker.h>
 
+#include <algorithm>
 
 /// Available metrics. Add something here as you wish.
 #define APPLY_FOR_METRICS(M)                    \
@@ -108,6 +110,13 @@ APPLY_FOR_METRICS(M)
 constexpr Metric END = __COUNTER__;
 
 std::atomic<Value> values[END]{}; /// Global variable, initialized by zeros.
+
+Value get(Metric metric)
+{
+    if (metric == MemoryTrackingKVStore)
+        return root_of_kvstore_mem_trackers ? std::max<Value>(0, root_of_kvstore_mem_trackers->get()) : 0;
+    return values[metric].load(std::memory_order_relaxed);
+}
 
 const char * getDescription(Metric event)
 {

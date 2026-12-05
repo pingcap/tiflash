@@ -131,6 +131,9 @@ public:
       */
     void free(Int64 size);
 
+    /// Submit a signed batch to a global root without discarding a temporary negative balance.
+    void addSignedDelta(Int64 delta) noexcept;
+
     /// Explicitly checks whether process RSS is already much larger than the configured limit.
     /// Unlike alloc(0), this probe does not require tracked memory growth in the current tracker.
     void checkRssLimit() const;

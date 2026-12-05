@@ -52,7 +52,7 @@ BlockInputStreams StorageSystemMetrics::read(
 
     for (size_t i = 0, end = CurrentMetrics::end(); i < end; ++i)
     {
-        Int64 value = CurrentMetrics::values[i].load(std::memory_order_relaxed);
+        Int64 value = CurrentMetrics::get(i);
 
         res_columns[0]->insert(String(CurrentMetrics::getDescription(CurrentMetrics::Metric(i))));
         res_columns[1]->insert(value);

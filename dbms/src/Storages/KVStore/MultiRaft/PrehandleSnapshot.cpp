@@ -578,7 +578,10 @@ std::tuple<ReadFromStreamResult, PrehandleResult> executeParallelTransform(
     {
         auto add_result = async_tasks.addTask(split_id, [&, split_id]() {
             std::string origin_name = getThreadName();
-            SCOPE_EXIT({ setThreadName(origin_name.c_str()); });
+            SCOPE_EXIT({
+                RegionData::flushThreadLocalPayloadMemory();
+                setThreadName(origin_name.c_str());
+            });
             setThreadName("para-pre-snap");
             auto part_limit = DM::SSTScanSoftLimit(
                 split_id,
@@ -696,6 +699,7 @@ PrehandleResult KVStore::preHandleSSTsToDTFiles(
 
     Stopwatch watch;
     SCOPE_EXIT({
+        RegionData::flushThreadLocalPayloadMemory();
         GET_METRIC(tiflash_raft_command_duration_seconds, type_apply_snapshot_predecode)
             .Observe(watch.elapsedSeconds());
     });
