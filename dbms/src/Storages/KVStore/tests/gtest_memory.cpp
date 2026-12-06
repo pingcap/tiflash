@@ -42,6 +42,11 @@ namespace DB::tests
 {
 using namespace DB::RecordKVFormat;
 
+static void initKVStoreMemoryMetric()
+{
+    root_of_kvstore_mem_trackers->setAmountMetric(CurrentMetrics::MemoryTrackingKVStore);
+}
+
 static Int64 settledKVStoreMemory()
 {
     RegionData::flushThreadLocalPayloadMemory();
@@ -50,6 +55,7 @@ static Int64 settledKVStoreMemory()
 
 TEST(RegionDataMemoryTest, CrossThreadReleaseBeforeAllocationIsReported)
 {
+    initKVStoreMemoryMetric();
     const auto baseline = settledKVStoreMemory();
     for (int i = 0; i < 3; ++i)
     {
