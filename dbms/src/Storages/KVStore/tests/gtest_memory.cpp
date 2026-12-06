@@ -138,7 +138,7 @@ try
 }
 CATCH
 
-TEST_F(RegionKVStoreTest, IngestSSTSettlesMemoryAccounting)
+TEST_F(RegionKVStoreTest, IngestSSTBatchesPayloadBelowThreshold)
 try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
@@ -164,7 +164,8 @@ try
     {
         kvs.handleIngestSST(region_id, {ssts.data(), ssts.size()}, region->appliedIndex() + 1, 1, tmt);
         ASSERT_EQ(region->dataSize(), key.dataSize() + value.size());
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(region->dataSize()));
+        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+        EXPECT_EQ(settledKVStoreMemory(), baseline + static_cast<Int64>(region->dataSize()));
         region->removeDebug("default", key);
         EXPECT_EQ(settledKVStoreMemory(), baseline);
     }

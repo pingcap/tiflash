@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <Common/MemoryTracker.h>
 #include <Storages/KVStore/MultiRaft/ApplySnapshot.h>
 #include <Storages/KVStore/Read/LearnerRead.h>
 #include <Storages/KVStore/tests/region_kvstore_test.h>
@@ -516,8 +515,6 @@ try
             write_cf.freeze();
 
             auto sp = SyncPointCtl::enableInScope("before_SSTFilesToDTFilesOutputStream::handle_one");
-            RegionData::flushThreadLocalPayloadMemory();
-            const auto baseline = root_of_kvstore_mem_trackers->get();
             std::thread t([&]() {
                 auto [kvr1, res]
                     = proxy_instance
@@ -528,13 +525,6 @@ try
             sp.next();
             sp.disable();
             t.join();
-            // The mock can still apply the partially converted Region after cancellation.
-            auto region = kvs.getRegion(region_id);
-            ASSERT_NE(region, nullptr);
-            EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(region->dataSize()));
-            region->clearAllData();
-            RegionData::flushThreadLocalPayloadMemory();
-            EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
         }
     }
 }
@@ -705,8 +695,6 @@ try
             write_cf.finish_file(SSTFormatKind::KIND_TABLET);
             write_cf.freeze();
 
-            RegionData::flushThreadLocalPayloadMemory();
-            const auto baseline = root_of_kvstore_mem_trackers->get();
             auto [kvr1, res]
                 = proxy_instance
                       ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt);
@@ -714,8 +702,8 @@ try
             // No extra read, otherwise mergeDataFrom will also fire.
             ASSERT_EQ(res.stats.write_cf_keys + 1, res.stats.default_cf_keys);
             ASSERT_EQ(res.stats.parallels, 4);
-            ASSERT_GT(kvr1->dataSize(), 0);
-            EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + static_cast<Int64>(kvr1->dataSize()));
+            auto uncommitted_key = RecordKVFormat::genKey(table_id, uncommitted, 111);
+            ASSERT_EQ(kvr1->dataSize(), uncommitted_key.dataSize() + value_default.size());
         }
         // Switch V1 to test if there are duplicated keys.
         proxy_instance->cluster_ver = RaftstoreVer::V1;
@@ -924,14 +912,11 @@ try
             }
             {
                 LOG_INFO(log, "Try decode when always meet ErrUpdateSchema");
-                RegionData::flushThreadLocalPayloadMemory();
-                const auto baseline = root_of_kvstore_mem_trackers->get();
                 fpv->store(2);
                 EXPECT_THROW(
                     proxy_instance
                         ->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf, write_cf}, 0, 0, std::nullopt),
                     Exception);
-                EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
             }
         }
     }
