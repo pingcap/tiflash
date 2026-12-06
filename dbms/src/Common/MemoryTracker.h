@@ -131,7 +131,9 @@ public:
       */
     void free(Int64 size);
 
-    /// Submit a signed batch to a global root without discarding a temporary negative balance.
+    /// Apply a signed batch to a global root. Currently used only for KVStore's thread-local payload accounting.
+    /// A release may be flushed before its matching allocation, temporarily making the root's balance negative.
+    /// The usual alloc()/free() path would lose that balance because free() clamps it to zero.
     void addSignedDelta(Int64 delta) noexcept;
 
     /// Explicitly checks whether process RSS is already much larger than the configured limit.
