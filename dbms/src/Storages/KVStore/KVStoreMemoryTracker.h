@@ -1,0 +1,66 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <Common/MemoryTracker.h>
+
+#include <utility>
+
+namespace DB
+{
+
+/// Batch signed KVStore payload changes on the thread that records them.
+class KVStoreMemoryTracker
+{
+public:
+    static void add(Int64 delta) noexcept
+    {
+        if (delta == 0)
+            return;
+
+        auto & batch = getBatch();
+        batch.pending_delta += delta;
+        if (batch.pending_delta >= payload_report_threshold || batch.pending_delta <= -payload_report_threshold)
+            batch.flushBatch();
+    }
+
+    static void flush() noexcept { getBatch().flushBatch(); }
+
+private:
+    static constexpr Int64 payload_report_threshold = 64 * 1024;
+
+    KVStoreMemoryTracker() = default;
+    ~KVStoreMemoryTracker() { flushBatch(); }
+
+    static KVStoreMemoryTracker & getBatch() noexcept
+    {
+        // Release Regions during normal execution or explicit shutdown. Keeping Region ownership
+        // in thread-local or static storage would make payload accounting depend on destruction order.
+        static thread_local KVStoreMemoryTracker batch;
+        return batch;
+    }
+
+    void flushBatch() noexcept
+    {
+        if (pending_delta != 0)
+            tracker->addSignedDelta(std::exchange(pending_delta, 0));
+    }
+
+    // Keep the tracker alive through the thread-exit flush.
+    const MemoryTrackerPtr tracker = root_of_kvstore_mem_trackers;
+    Int64 pending_delta = 0;
+};
+
+} // namespace DB

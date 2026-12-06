@@ -20,6 +20,7 @@
 #include <Debug/dbgTools.h>
 #include <RaftStoreProxyFFI/ColumnFamily.h>
 #include <Storages/KVStore/Decode/RegionDataRead.h>
+#include <Storages/KVStore/KVStoreMemoryTracker.h>
 #include <Storages/KVStore/MultiRaft/ApplySnapshot.h>
 #include <Storages/KVStore/Read/LearnerRead.h>
 #include <Storages/KVStore/Region.h>
@@ -49,7 +50,7 @@ static void initKVStoreMemoryMetric()
 
 static Int64 settledKVStoreMemory()
 {
-    RegionData::flushThreadLocalPayloadMemory();
+    KVStoreMemoryTracker::flush();
     return root_of_kvstore_mem_trackers->get();
 }
 

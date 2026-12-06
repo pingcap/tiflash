@@ -19,6 +19,7 @@
 #include <IO/Buffer/MemoryReadWriteBuffer.h>
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/StoragePool/StoragePool.h>
+#include <Storages/KVStore/KVStoreMemoryTracker.h>
 #include <Storages/KVStore/MultiRaft/RegionManager.h>
 #include <Storages/KVStore/MultiRaft/RegionPersister.h>
 #include <Storages/KVStore/Region.h>
@@ -446,7 +447,7 @@ RegionMap RegionPersister::restore(
         regions.emplace(page.page_id, region);
     };
     page_reader->traverse(acceptor);
-    RegionData::flushThreadLocalPayloadMemory();
+    KVStoreMemoryTracker::flush();
 
     LOG_INFO(log, "Restore regions done, total={}", regions.size());
 

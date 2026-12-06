@@ -60,8 +60,6 @@ public:
     // Reflects most of bytes of memory currently occupied by this object.
     // It is `dataSize()` and the decoded data cached.
     size_t totalSize() const;
-    // Submit the current thread's pending KVStore payload changes.
-    static void flushThreadLocalPayloadMemory() noexcept;
 
     size_t serialize(WriteBuffer & buf) const;
     static void deserialize(ReadBuffer & buf, RegionData & region_data);
@@ -128,8 +126,9 @@ public:
     };
 
 private:
-    void recordMemoryChange(const RegionDataMemDiff &);
-    void updateTableMemoryUsage(Int64 delta);
+    // The memory difference to the KVStore.
+    void recordMemChange(const RegionDataMemDiff &);
+    // The memory difference to this Region.
     void updateMemoryUsage(const RegionDataMemDiff &);
     void resetMemoryUsage();
 

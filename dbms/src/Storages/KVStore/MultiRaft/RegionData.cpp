@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <Common/MemoryTracker.h>
 #include <Common/TiFlashMetrics.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/FFI/ColumnFamily.h>
+#include <Storages/KVStore/KVStoreMemoryTracker.h>
 #include <Storages/KVStore/MultiRaft/RegionData.h>
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 #include <Storages/KVStore/TiKVHelpers/DecodedLockCFValue.h>
-
-#include <utility>
 
 namespace DB
 {
@@ -31,64 +29,15 @@ extern const int LOGICAL_ERROR;
 extern const int ILLFORMAT_RAFT_ROW;
 } // namespace ErrorCodes
 
-namespace
+void RegionData::recordMemChange(const RegionDataMemDiff & delta)
 {
-constexpr Int64 payload_report_threshold = 64 * 1024;
-
-struct PayloadMemoryBatch
-{
-    ~PayloadMemoryBatch() { flush(); }
-
-    void add(Int64 delta) noexcept
-    {
-        pending_delta += delta;
-        if (pending_delta >= payload_report_threshold || pending_delta <= -payload_report_threshold)
-            flush();
-    }
-
-    void flush() noexcept
-    {
-        if (pending_delta != 0)
-            tracker->addSignedDelta(std::exchange(pending_delta, 0));
-    }
-
-private:
-    // Keep the tracker alive through the thread-exit flush.
-    const MemoryTrackerPtr tracker = root_of_kvstore_mem_trackers;
-    Int64 pending_delta = 0;
-};
-
-PayloadMemoryBatch & getPayloadMemoryBatch() noexcept
-{
-    // Release Regions during normal execution or explicit shutdown. Keeping Region ownership
-    // in thread-local or static storage would make payload accounting depend on destruction order.
-    static thread_local PayloadMemoryBatch batch;
-    return batch;
-}
-
-void recordPayloadMemoryChange(Int64 delta) noexcept
-{
-    if (delta != 0)
-        getPayloadMemoryBatch().add(delta);
-}
-} // namespace
-
-void RegionData::flushThreadLocalPayloadMemory() noexcept
-{
-    getPayloadMemoryBatch().flush();
-}
-
-void RegionData::recordMemoryChange(const RegionDataMemDiff & delta)
-{
-    updateMemoryUsage(delta);
-    recordPayloadMemoryChange(delta.payload);
-    updateTableMemoryUsage(delta.total());
-}
-
-void RegionData::updateTableMemoryUsage(Int64 delta)
-{
+    KVStoreMemoryTracker::add(delta.payload);
+    // A region splits and merges, but its derived region all belong to the same table.
+    // So we can summarize here rather than `updateMemoryUsage`.
     if (region_table_ctx)
-        region_table_ctx->table_size += delta;
+    {
+        region_table_ctx->table_size += delta.total();
+    }
 }
 
 void RegionData::updateMemoryUsage(const RegionDataMemDiff & delta)
@@ -125,7 +74,8 @@ RegionDataMemDiff RegionData::insert(ColumnFamilyType cf, TiKVKey && key, TiKVVa
         break;
     }
     }
-    recordMemoryChange(delta);
+    recordMemChange(delta);
+    updateMemoryUsage(delta);
     return delta;
 }
 
@@ -158,7 +108,8 @@ RegionDataMemDiff RegionData::remove(ColumnFamilyType cf, const TiKVKey & key)
         break;
     }
     }
-    recordMemoryChange(delta);
+    recordMemChange(delta);
+    updateMemoryUsage(delta);
     return delta;
 }
 
@@ -185,7 +136,8 @@ RegionData::WriteCFIter RegionData::removeDataByWriteIt(const WriteCFIter & writ
     }
 
     delta.sub(RegionWriteCFData::calcTotalKVSize(write_it->second));
-    recordMemoryChange(delta);
+    recordMemChange(delta);
+    updateMemoryUsage(delta);
 
     return write_cf.getDataMut().erase(write_it);
 }
@@ -301,6 +253,7 @@ void RegionData::splitInto(const RegionRange & range, RegionData & new_region_da
     RegionDataMemDiff size_changed;
     size_changed.add(default_cf.splitInto(range, new_region_data.default_cf));
     size_changed.add(write_cf.splitInto(range, new_region_data.write_cf));
+    // recordMemChange: Remember to track memory here if we have a region-wise metrics later.
     size_changed.add(lock_cf.splitInto(range, new_region_data.lock_cf));
     updateMemoryUsage(size_changed);
     new_region_data.updateMemoryUsage(size_changed.negative());
@@ -312,9 +265,9 @@ void RegionData::mergeFrom(const RegionData & ori_region_data)
     size_changed.add(default_cf.mergeFrom(ori_region_data.default_cf));
     size_changed.add(write_cf.mergeFrom(ori_region_data.write_cf));
     size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
-    // The source still owns its entries and deducts its payload on destruction.
     updateMemoryUsage(size_changed);
-    recordPayloadMemoryChange(size_changed.payload);
+    // The source still owns its entries and deducts its payload on destruction.
+    KVStoreMemoryTracker::add(size_changed.payload);
 }
 
 size_t RegionData::dataSize() const
@@ -329,19 +282,17 @@ size_t RegionData::totalSize() const
 
 void RegionData::assignRegionData(RegionData && rhs)
 {
-    auto table_ctx = rhs.resetRegionTableCtx();
-    const auto old_payload = cf_data_size.load();
-    updateTableMemoryUsage(-old_payload - decoded_data_size.load());
-    recordPayloadMemoryChange(-old_payload);
+    auto size = rhs.resetRegionTableCtx();
+    recordMemChange(RegionDataMemDiff{-cf_data_size.load(), -decoded_data_size.load()});
+    resetMemoryUsage();
 
     default_cf = std::move(rhs.default_cf);
     write_cf = std::move(rhs.write_cf);
     lock_cf = std::move(rhs.lock_cf);
     orphan_keys_info = std::move(rhs.orphan_keys_info);
 
-    cf_data_size = rhs.cf_data_size.load();
-    decoded_data_size = rhs.decoded_data_size.load();
-    setRegionTableCtx(table_ctx);
+    updateMemoryUsage(RegionDataMemDiff{rhs.cf_data_size.load(), rhs.decoded_data_size.load()});
+    setRegionTableCtx(size);
     rhs.resetMemoryUsage();
 }
 
@@ -364,7 +315,8 @@ void RegionData::deserialize(ReadBuffer & buf, RegionData & region_data)
     size_changed.add(RegionWriteCFData::deserialize(buf, region_data.write_cf));
     size_changed.add(RegionLockCFData::deserialize(buf, region_data.lock_cf));
 
-    region_data.recordMemoryChange(size_changed);
+    region_data.updateMemoryUsage(size_changed);
+    region_data.recordMemChange(size_changed);
 }
 
 RegionWriteCFData & RegionData::writeCF()
@@ -411,9 +363,8 @@ RegionData::RegionData(RegionData && data) noexcept
 
 RegionData::~RegionData()
 {
-    const auto payload = cf_data_size.load();
-    updateTableMemoryUsage(-payload);
-    recordPayloadMemoryChange(-payload);
+    recordMemChange(RegionDataMemDiff{-cf_data_size, 0});
+    updateMemoryUsage(RegionDataMemDiff{-cf_data_size, 0});
 }
 
 String RegionData::summary() const
@@ -451,7 +402,8 @@ size_t RegionData::tryCompactionFilter(Timestamp safe_point)
         }
         ++write_map_it;
     }
-    recordMemoryChange(delta);
+    recordMemChange(delta);
+    updateMemoryUsage(delta);
     // No need to check default cf. Because tikv will gc default cf before write cf.
     return del_write;
 }
