@@ -328,7 +328,7 @@ void MetricsPrometheus::run()
 
     for (CurrentMetrics::Metric metric = 0; metric < CurrentMetrics::end(); ++metric)
     {
-        const auto value = CurrentMetrics::get(metric);
+        const auto value = CurrentMetrics::values[metric].load(std::memory_order_relaxed);
         tiflash_metrics.registered_current_metrics[metric]->Set(value);
     }
 

@@ -57,7 +57,10 @@ inline void set(Metric metric, Value value)
 }
 
 /// Get value of specified metric.
-Value get(Metric metric);
+inline Value get(Metric metric)
+{
+    return values[metric];
+}
 
 /// Add value for specified metric. You must subtract value later; or see class Increment below.
 inline void add(Metric metric, Value value = 1)

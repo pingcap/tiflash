@@ -145,7 +145,7 @@ static String storageMemoryUsageDetail()
                                        : "0",
         root_of_kvstore_mem_trackers ? formatReadableSizeWithBinarySuffix(root_of_kvstore_mem_trackers->getPeak())
                                      : "0",
-        formatReadableSizeWithBinarySuffix(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore)),
+        root_of_kvstore_mem_trackers ? formatReadableSizeWithBinarySuffix(root_of_kvstore_mem_trackers->get()) : "0",
         sub_root_of_query_storage_task_mem_trackers
             ? formatReadableSizeWithBinarySuffix(sub_root_of_query_storage_task_mem_trackers->getPeak())
             : "0",
@@ -402,6 +402,7 @@ void MemoryTracker::addSignedDelta(Int64 delta) noexcept
     assert(is_global_root);
     const auto current = amount.fetch_add(delta, std::memory_order_relaxed) + delta;
     CurrentMetrics::add(metric, delta);
+    reportAmount();
 
     auto previous_peak = peak.load(std::memory_order_relaxed);
     while (current > previous_peak && !peak.compare_exchange_weak(previous_peak, current, std::memory_order_relaxed)) {}
@@ -442,7 +443,11 @@ thread_local MemoryTracker * current_memory_tracker = nullptr;
 
 std::shared_ptr<MemoryTracker> root_of_non_query_mem_trackers = MemoryTracker::createGlobalRoot();
 std::shared_ptr<MemoryTracker> root_of_query_mem_trackers = MemoryTracker::createGlobalRoot();
-std::shared_ptr<MemoryTracker> root_of_kvstore_mem_trackers = MemoryTracker::createGlobalRoot();
+std::shared_ptr<MemoryTracker> root_of_kvstore_mem_trackers = [] {
+    auto tracker = MemoryTracker::createGlobalRoot();
+    tracker->setAmountMetric(CurrentMetrics::MemoryTrackingKVStore);
+    return tracker;
+}();
 
 std::shared_ptr<MemoryTracker> sub_root_of_query_storage_task_mem_trackers;
 std::shared_ptr<MemoryTracker> fetch_pages_mem_tracker;

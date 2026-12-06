@@ -28,7 +28,6 @@
 #include <Storages/RegionQueryInfo.h>
 #include <common/config_common.h> // Included for `USE_JEMALLOC`
 
-#include <algorithm>
 #include <thread>
 
 extern std::shared_ptr<MemoryTracker> root_of_kvstore_mem_trackers;
@@ -64,8 +63,9 @@ TEST(RegionDataMemoryTest, CrossThreadReleaseBeforeAllocationIsReported)
         remover.join();
         EXPECT_EQ(data.dataSize(), 0);
         EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline - payload);
-        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore), std::max<Int64>(0, baseline - payload));
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore), baseline - payload);
         EXPECT_EQ(settledKVStoreMemory(), baseline);
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore), baseline);
     }
 }
 
@@ -121,7 +121,7 @@ try
     EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
 
     apply(first_id, 2);
-    const auto reported = baseline + first->dataSize() + second->dataSize();
+    const auto reported = baseline + static_cast<Int64>(first->dataSize()) + static_cast<Int64>(second->dataSize());
     EXPECT_EQ(root_of_kvstore_mem_trackers->get(), reported);
 
     first->removeDebug("default", genKey(table_id, 1, 1));
