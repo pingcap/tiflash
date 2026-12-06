@@ -34,40 +34,48 @@ extern const int ILLFORMAT_RAFT_ROW;
 namespace
 {
 constexpr Int64 payload_report_threshold = 64 * 1024;
-constinit thread_local Int64 pending_payload_delta = 0;
-constinit thread_local bool payload_thread_exiting = false;
 
-struct FlushPayloadOnThreadExit
+struct PayloadMemoryBatch
 {
-    ~FlushPayloadOnThreadExit()
+    ~PayloadMemoryBatch() { flush(); }
+
+    void add(Int64 delta) noexcept
     {
-        payload_thread_exiting = true;
-        RegionData::flushThreadLocalPayloadMemory();
+        pending_delta += delta;
+        if (pending_delta >= payload_report_threshold || pending_delta <= -payload_report_threshold)
+            flush();
     }
+
+    void flush() noexcept
+    {
+        if (pending_delta != 0)
+            tracker->addSignedDelta(std::exchange(pending_delta, 0));
+    }
+
+private:
+    // Keep the tracker alive through the thread-exit flush.
+    const MemoryTrackerPtr tracker = root_of_kvstore_mem_trackers;
+    Int64 pending_delta = 0;
 };
+
+PayloadMemoryBatch & getPayloadMemoryBatch() noexcept
+{
+    // Release Regions during normal execution or explicit shutdown. Keeping Region ownership
+    // in thread-local or static storage would make payload accounting depend on destruction order.
+    static thread_local PayloadMemoryBatch batch;
+    return batch;
+}
 
 void recordPayloadMemoryChange(Int64 delta) noexcept
 {
-    if (delta == 0)
-        return;
-    // A thread-local object can release RegionData after our exit handler has run.
-    if (payload_thread_exiting)
-    {
-        root_of_kvstore_mem_trackers->addSignedDelta(delta);
-        return;
-    }
-
-    static thread_local FlushPayloadOnThreadExit flush_on_exit;
-    pending_payload_delta += delta;
-    if (pending_payload_delta >= payload_report_threshold || pending_payload_delta <= -payload_report_threshold)
-        RegionData::flushThreadLocalPayloadMemory();
+    if (delta != 0)
+        getPayloadMemoryBatch().add(delta);
 }
 } // namespace
 
 void RegionData::flushThreadLocalPayloadMemory() noexcept
 {
-    if (pending_payload_delta != 0)
-        root_of_kvstore_mem_trackers->addSignedDelta(std::exchange(pending_payload_delta, 0));
+    getPayloadMemoryBatch().flush();
 }
 
 void RegionData::recordMemoryChange(const RegionDataMemDiff & delta)

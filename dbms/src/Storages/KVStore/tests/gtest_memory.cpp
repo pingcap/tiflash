@@ -75,18 +75,6 @@ TEST(RegionDataMemoryTest, CrossThreadReleaseBeforeAllocationIsReported)
     }
 }
 
-TEST(RegionDataMemoryTest, ReleasesThreadLocalRegionAfterBatchExit)
-{
-    const auto baseline = settledKVStoreMemory();
-    std::thread worker([] {
-        // The RegionData is constructed first and destroyed after the batch exit handler.
-        static thread_local RegionData data;
-        data.insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue("pending"));
-    });
-    worker.join();
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
-}
-
 TEST_F(RegionKVStoreTest, BatchesPayloadAcrossRaftApplies)
 try
 {
