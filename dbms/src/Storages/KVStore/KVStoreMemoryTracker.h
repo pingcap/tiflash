@@ -21,6 +21,11 @@
 namespace DB
 {
 
+namespace tests
+{
+class ScopedKVStoreMemoryTracker;
+}
+
 /// Batch signed KVStore payload changes on the thread that records them.
 class KVStoreMemoryTracker
 {
@@ -53,6 +58,8 @@ public:
     }
 
 private:
+    friend class tests::ScopedKVStoreMemoryTracker;
+
     KVStoreMemoryTracker() = default;
     KVStoreMemoryTracker(const KVStoreMemoryTracker &) = delete;
     KVStoreMemoryTracker & operator=(const KVStoreMemoryTracker &) = delete;
@@ -62,7 +69,7 @@ private:
     ~KVStoreMemoryTracker() { flush(); }
 
     // Keep the root tracker alive through the thread-exit flush.
-    const MemoryTrackerPtr root_tracker = root_of_kvstore_mem_trackers;
+    MemoryTrackerPtr root_tracker = root_of_kvstore_mem_trackers;
     Int64 pending_delta = 0;
 };
 

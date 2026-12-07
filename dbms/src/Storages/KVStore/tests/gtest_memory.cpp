@@ -31,10 +31,11 @@
 #include <common/config_common.h> // Included for `USE_JEMALLOC`
 
 #include <array>
+#include <ext/scope_guard.h>
 #include <memory>
 #include <thread>
+#include <utility>
 
-extern std::shared_ptr<MemoryTracker> root_of_kvstore_mem_trackers;
 extern std::atomic<Int64> real_rss;
 
 namespace CurrentMetrics
@@ -56,21 +57,75 @@ static std::string makeValueForPayloadSize(const TiKVKey & key, size_t payload_s
     return std::string(payload_size - key_size, 'a');
 }
 
-static void initKVStoreMemoryMetric()
+// Only the test thread and its opted-in workers publish to this root.
+class ScopedKVStoreMemoryTracker
 {
-    root_of_kvstore_mem_trackers->setAmountMetric(CurrentMetrics::MemoryTrackingKVStore);
-}
+public:
+    ScopedKVStoreMemoryTracker()
+        : previous_root(switchRoot(root))
+    {
+        // The unit test harness leaves the production root's amount metric unset.
+        root->setAmountMetric(CurrentMetrics::MemoryTrackingKVStore);
+    }
 
-static Int64 flushLocalAndGetKVStoreMemory()
+    ScopedKVStoreMemoryTracker(const ScopedKVStoreMemoryTracker &) = delete;
+    ScopedKVStoreMemoryTracker & operator=(const ScopedKVStoreMemoryTracker &) = delete;
+
+    ~ScopedKVStoreMemoryTracker()
+    {
+        switchRoot(previous_root);
+        root->reset();
+    }
+
+    // Join bound workers before leaving the scope so their TLS destructors can flush.
+    void bindWorkerThread() const { switchRoot(root); }
+    Int64 get() const { return root->get(); }
+
+    Int64 flushLocalAndGetKVStoreMemory() const
+    {
+        KVStoreMemoryTracker::getThreadLocalTracker().flush();
+        return get();
+    }
+
+private:
+    static MemoryTrackerPtr switchRoot(const MemoryTrackerPtr & root)
+    {
+        auto & tracker = KVStoreMemoryTracker::getThreadLocalTracker();
+        tracker.flush();
+        return std::exchange(tracker.root_tracker, root);
+    }
+
+    const MemoryTrackerPtr root = MemoryTracker::createGlobalRoot();
+    const MemoryTrackerPtr previous_root;
+};
+
+class ScopedRegionKVStoreMemoryTracker : public ScopedKVStoreMemoryTracker
 {
-    KVStoreMemoryTracker::getThreadLocalTracker().flush();
-    return root_of_kvstore_mem_trackers->get();
-}
+public:
+    ScopedRegionKVStoreMemoryTracker(TMTContext & tmt_, KVStorePtr & kvstore_)
+        : tmt(tmt_)
+        , kvstore(kvstore_)
+        , previous_kvstore(tmt.getKVStore())
+    {}
+
+    ~ScopedRegionKVStoreMemoryTracker()
+    {
+        // Destroy the test's Regions while the test root is still bound.
+        if (tmt.getKVStore() != previous_kvstore)
+            tmt.debugSetKVStore(previous_kvstore);
+        kvstore.reset();
+    }
+
+private:
+    TMTContext & tmt;
+    KVStorePtr & kvstore;
+    const KVStorePtr previous_kvstore;
+};
 
 TEST(RegionDataMemoryTest, CrossThreadReleaseBeforeAllocationIsReported)
 {
-    initKVStoreMemoryMetric();
-    const auto baseline = flushLocalAndGetKVStoreMemory();
+    const ScopedKVStoreMemoryTracker memory;
+    const auto baseline = memory.flushLocalAndGetKVStoreMemory();
     const auto key = genKey(1, 1, 1);
     const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
     for (int i = 0; i < 3; ++i)
@@ -79,23 +134,26 @@ TEST(RegionDataMemoryTest, CrossThreadReleaseBeforeAllocationIsReported)
         data.insert(ColumnFamilyType::Default, TiKVKey::copyFrom(key), TiKVValue::copyFrom(value));
         EXPECT_EQ(data.dataSize(), subthreshold_payload_size);
         const auto payload = static_cast<Int64>(data.dataSize());
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+        EXPECT_EQ(memory.get(), baseline);
 
         // The worker exits and submits its negative delta while the allocation is still pending here.
-        std::thread remover([&] { data.remove(ColumnFamilyType::Default, key); });
+        std::thread remover([&] {
+            memory.bindWorkerThread();
+            data.remove(ColumnFamilyType::Default, key);
+        });
         remover.join();
         EXPECT_EQ(data.dataSize(), 0);
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline - payload);
+        EXPECT_EQ(memory.get(), baseline - payload);
         EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore), baseline - payload);
-        EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline);
+        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline);
         EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore), baseline);
     }
 }
 
 TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
 {
-    initKVStoreMemoryMetric();
-    const auto baseline = flushLocalAndGetKVStoreMemory();
+    const ScopedKVStoreMemoryTracker memory;
+    const auto baseline = memory.flushLocalAndGetKVStoreMemory();
     constexpr size_t worker_count = 4;
     const auto key = genKey(1, 1, 1);
     const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
@@ -104,13 +162,19 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
 
     for (size_t i = 0; i < worker_count; ++i)
     {
-        workers[i] = std::thread([&region = regions[i], &key, &value] {
+        workers[i] = std::thread([&region = regions[i], &key, &value, &memory] {
+            memory.bindWorkerThread();
             region = std::make_unique<RegionData>();
             region->insert(ColumnFamilyType::Default, TiKVKey::copyFrom(key), TiKVValue::copyFrom(value));
         });
     }
     for (auto & worker : workers)
         worker.join();
+
+    // An unrelated worker can submit a residual delta between the baseline and the assertions.
+    constexpr Int64 unrelated_delta = 1;
+    std::thread([] { KVStoreMemoryTracker::add(unrelated_delta); }).join();
+    SCOPE_EXIT({ root_of_kvstore_mem_trackers->addSignedDelta(-unrelated_delta); });
 
     Int64 total_payload = 0;
     for (const auto & region : regions)
@@ -120,32 +184,36 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
         total_payload += static_cast<Int64>(region->dataSize());
     }
     // Each producer exits with a pending positive delta. Verify it was submitted before releasing the data.
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + total_payload);
+    EXPECT_EQ(memory.get(), baseline + total_payload);
 
     for (size_t i = 0; i < worker_count - 1; ++i)
     {
-        workers[i] = std::thread([region = std::move(regions[i])]() mutable { region.reset(); });
+        workers[i] = std::thread([region = std::move(regions[i]), &memory]() mutable {
+            memory.bindWorkerThread();
+            region.reset();
+        });
     }
     for (size_t i = 0; i < worker_count - 1; ++i)
         workers[i].join();
 
     const auto last_payload = static_cast<Int64>(regions.back()->dataSize());
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline + last_payload);
+    EXPECT_EQ(memory.get(), baseline + last_payload);
 
     // Submit a final nonzero delta after all workers exit to publish a fresh metric snapshot.
     regions.back().reset();
-    EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline);
+    EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline);
     EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore), baseline);
 }
 
 TEST(RegionDataMemoryTest, MoveTransfersPayloadAccounting)
 {
-    const auto baseline = flushLocalAndGetKVStoreMemory();
+    const ScopedKVStoreMemoryTracker memory;
+    const auto baseline = memory.flushLocalAndGetKVStoreMemory();
     auto source = std::make_unique<RegionData>();
     source->insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue("payload"));
     const auto payload = static_cast<Int64>(source->dataSize());
     ASSERT_GT(payload, 0);
-    EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline + payload);
+    EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline + payload);
 
     {
         RegionData destination(std::move(*source));
@@ -153,9 +221,9 @@ TEST(RegionDataMemoryTest, MoveTransfersPayloadAccounting)
         EXPECT_EQ(static_cast<Int64>(destination.dataSize()), payload);
 
         source.reset();
-        EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline + payload);
+        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline + payload);
     }
-    EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline);
+    EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline);
 }
 
 TEST_F(RegionKVStoreTest, BatchesPayloadAcrossRaftApplies)
@@ -163,6 +231,7 @@ try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();
+    const ScopedRegionKVStoreMemoryTracker memory(tmt, kvstore);
     initStorages();
     auto & kvs = getKVS();
     const auto table_id = proxy_instance->bootstrapTable(ctx, kvs, tmt);
@@ -179,7 +248,7 @@ try
     ASSERT_NE(second, nullptr);
 
     MockRaftStoreProxy::FailCond cond;
-    const auto baseline = flushLocalAndGetKVStoreMemory();
+    const auto baseline = memory.flushLocalAndGetKVStoreMemory();
     // Cross the threshold on the third apply.
     constexpr size_t payload_per_apply = subthreshold_payload_size + 1;
     auto apply = [&](RegionID region_id, HandleID handle) {
@@ -197,17 +266,17 @@ try
     apply(second_id, 11);
     ASSERT_EQ(first->dataSize(), payload_per_apply);
     ASSERT_EQ(second->dataSize(), payload_per_apply);
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+    EXPECT_EQ(memory.get(), baseline);
 
     apply(first_id, 2);
     const auto reported = baseline + static_cast<Int64>(first->dataSize()) + static_cast<Int64>(second->dataSize());
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), reported);
+    EXPECT_EQ(memory.get(), reported);
 
     first->removeDebug("default", genKey(table_id, 1, 1));
     second->removeDebug("default", genKey(table_id, 11, 1));
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), reported);
+    EXPECT_EQ(memory.get(), reported);
     first->removeDebug("default", genKey(table_id, 2, 1));
-    EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
+    EXPECT_EQ(memory.get(), baseline);
 }
 CATCH
 
@@ -216,6 +285,7 @@ try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();
+    const ScopedRegionKVStoreMemoryTracker memory(tmt, kvstore);
     initStorages();
     auto & kvs = getKVS();
     const auto table_id = proxy_instance->bootstrapTable(ctx, kvs, tmt);
@@ -233,15 +303,15 @@ try
     default_cf.finish_file();
     default_cf.freeze();
     const auto ssts = default_cf.ssts();
-    const auto baseline = flushLocalAndGetKVStoreMemory();
+    const auto baseline = memory.flushLocalAndGetKVStoreMemory();
     for (int i = 0; i < 3; ++i)
     {
         kvs.handleIngestSST(region_id, {ssts.data(), ssts.size()}, region->appliedIndex() + 1, 1, tmt);
         ASSERT_EQ(region->dataSize(), subthreshold_payload_size);
-        EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
-        EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline + static_cast<Int64>(region->dataSize()));
+        EXPECT_EQ(memory.get(), baseline);
+        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline + static_cast<Int64>(region->dataSize()));
         region->removeDebug("default", key);
-        EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline);
+        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline);
     }
 }
 CATCH
@@ -252,6 +322,7 @@ try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();
+    const ScopedRegionKVStoreMemoryTracker memory(tmt, kvstore);
     initStorages();
     KVStore & kvs = getKVS();
     ctx.getTMTContext().debugSetKVStore(kvstore);
@@ -279,7 +350,7 @@ try
     kvs.setKVStoreMemoryLimit(1);
     {
         // default
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         RegionID region_id = 4100;
         auto [start, end] = getStartEnd(region_id);
         auto str_key = pickKey(region_id, 1);
@@ -292,15 +363,15 @@ try
                   ->rawWrite(region_id, {str_key}, {str_val_default}, {WriteCmdType::Put}, {ColumnFamilyType::Default});
         UNUSED(term);
         proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
-        ASSERT_EQ(kvr1->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(kvr1->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
         ASSERT_EQ(kvr1->dataSize(), kvr1->getData().totalSize());
         ASSERT_EQ(kvr1->getData().totalSize(), region_table.getTableRegionSize(NullspaceID, table_id));
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 1);
     }
     {
         // lock
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         RegionID region_id = 4200;
         auto [start, end] = getStartEnd(region_id);
         auto str_key = pickKey(region_id, 1);
@@ -314,7 +385,7 @@ try
                   ->rawWrite(region_id, {str_key}, {str_lock_value}, {WriteCmdType::Put}, {ColumnFamilyType::Lock});
         UNUSED(term);
         proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_lock_value.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_lock_value.size());
         ASSERT_EQ(kvr2->dataSize(), str_key.dataSize() + str_lock_value.size());
         ASSERT_EQ(kvr2->dataSize() + decoded_lock_size, kvr2->getData().totalSize());
         ASSERT_EQ(
@@ -324,7 +395,7 @@ try
     }
     {
         // lock with large txn
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         RegionID region_id = 4300;
         auto [start, end] = getStartEnd(region_id);
         auto str_key = pickKey(region_id, 1);
@@ -356,8 +427,8 @@ try
                   ->rawWrite(region_id, {str_key}, {str_lock_value}, {WriteCmdType::Put}, {ColumnFamilyType::Lock});
         UNUSED(term);
         proxy_instance->doApply(kvs, ctx.getTMTContext(), cond, region_id, index);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_lock_value.size());
-        ASSERT_EQ(kvr3->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_lock_value.size());
+        ASSERT_EQ(kvr3->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
         ASSERT_EQ(kvr3->dataSize() + decoded_lock_size, kvr3->getData().totalSize());
         ASSERT_EQ(
             kvr3->getData().totalSize() + kvr2->getData().totalSize() + kvr1->getData().totalSize(),
@@ -366,7 +437,7 @@ try
     }
     {
         // insert & remove
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         RegionID region_id = 5000;
         auto origin_table_size = region_table.getTableRegionSize(NullspaceID, table_id);
         auto [start, end] = getStartEnd(region_id);
@@ -377,11 +448,11 @@ try
         RegionPtr region = kvs.getRegion(region_id);
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
         auto delta = str_key.dataSize() + str_val_default.size();
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, delta);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, delta);
         ASSERT_EQ(region_table.getTableRegionSize(NullspaceID, table_id), origin_table_size + delta);
         region->removeDebug("default", TiKVKey::copyFrom(str_key));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, 0);
-        ASSERT_EQ(region->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, 0);
+        ASSERT_EQ(region->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         ASSERT_EQ(region_table.getTableRegionSize(NullspaceID, table_id), origin_table_size);
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 1);
@@ -389,7 +460,7 @@ try
     {
         // insert
         RegionID region_id = 6000;
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
         auto [start, end] = getStartEnd(region_id);
         auto str_key = pickKey(region_id, 1);
@@ -398,14 +469,14 @@ try
         proxy_instance->debugAddRegions(kvs, ctx.getTMTContext(), {region_id}, {{start, end}});
         RegionPtr region = kvs.getRegion(region_id);
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
-        ASSERT_EQ(region->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(region->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 1);
     }
     {
         // commit
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
 
         RegionID region_id = 8000;
@@ -416,7 +487,7 @@ try
         proxy_instance->debugAddRegions(kvs, ctx.getTMTContext(), {region_id}, {{start, end}});
         RegionPtr region = kvs.getRegion(region_id);
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
         region->insertFromSnap(tmt, "write", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_write));
         ASSERT_EQ(
             str_key.dataSize() * 2 + str_val_default.size() + str_val_write.size(),
@@ -425,15 +496,15 @@ try
         ASSERT_TRUE(data_list_read);
         ASSERT_EQ(1, data_list_read->size());
         RemoveRegionCommitCache(region, *data_list_read);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, 0);
-        ASSERT_EQ(region->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, 0);
+        ASSERT_EQ(region->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         ASSERT_EQ(0, region_table.getTableRegionSize(NullspaceID, table_id));
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 1);
     }
     {
         // commit by handleWriteRaftCmd
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
 
         RegionID region_id = 8100;
@@ -450,8 +521,8 @@ try
                 {WriteCmdType::Put, WriteCmdType::Put},
                 {ColumnFamilyType::Default, ColumnFamilyType::Write});
             region->handleWriteRaftCmd(view, 66, 6, ctx.getTMTContext());
-            ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, 0);
-            ASSERT_EQ(region->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+            ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, 0);
+            ASSERT_EQ(region->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
             ASSERT_EQ(region->dataSize(), region->getData().totalSize());
             ASSERT_EQ(0, region_table.getTableRegionSize(NullspaceID, table_id));
             ASSERT_EQ(kvs.debug_memory_limit_warning_count, 1);
@@ -468,7 +539,7 @@ try
     }
     {
         // split & merge
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         RegionID region_id = 12000;
         RegionID region_id2 = 12002;
         auto [start, end] = getStartEnd(region_id);
@@ -479,7 +550,7 @@ try
         proxy_instance->debugAddRegions(kvs, ctx.getTMTContext(), {region_id}, {{start, end}});
         RegionPtr region = kvs.getRegion(region_id);
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
-        flushLocalAndGetKVStoreMemory();
+        memory.flushLocalAndGetKVStoreMemory();
         const auto reported = region->dataSize();
         auto str_key2 = pickKey(region_id, 80);
         auto [str_val_write2, str_val_default2] = pickWriteDefault(region_id, 80);
@@ -487,7 +558,7 @@ try
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key2), TiKVValue::copyFrom(str_val_default2));
         auto original_size = region_table.getTableRegionSize(NullspaceID, table_id);
         auto expected = str_key.dataSize() + str_val_default.size() + str_key2.dataSize() + str_val_default2.size();
-        ASSERT_EQ(root_of_kvstore_mem_trackers->get() - baseline, reported);
+        ASSERT_EQ(memory.get() - baseline, reported);
         ASSERT_EQ(region->dataSize(), expected);
         auto new_region = splitRegion(
             region,
@@ -496,25 +567,25 @@ try
                 RegionBench::createMetaRegion(region_id2, table_id, 12050, 12099),
                 initialApplyState()));
         ASSERT_EQ(original_size, region_table.getTableRegionSize(NullspaceID, table_id));
-        ASSERT_EQ(root_of_kvstore_mem_trackers->get() - baseline, reported);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected);
+        ASSERT_EQ(memory.get() - baseline, reported);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected);
         ASSERT_EQ(region->dataSize(), str_key.dataSize() + str_val_default.size());
         ASSERT_EQ(new_region->dataSize(), str_key2.dataSize() + str_val_default2.size());
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         ASSERT_EQ(new_region->dataSize(), new_region->getData().totalSize());
         region->mergeDataFrom(*new_region);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected + new_region->dataSize());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected + new_region->dataSize());
         ASSERT_EQ(region->dataSize(), expected);
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         ASSERT_EQ(new_region->dataSize(), new_region->getData().totalSize());
         new_region.reset();
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected);
         ASSERT_EQ(original_size, region_table.getTableRegionSize(NullspaceID, table_id));
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 2);
     }
     {
         // split & merge with lock
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
         RegionID region_id = 13100;
         RegionID region_id2 = 13102;
@@ -526,7 +597,7 @@ try
         RegionPtr region = kvs.getRegion(region_id);
         region->insertFromSnap(tmt, "lock", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_lock_value));
         auto expected = str_key.dataSize() + str_lock_value.size();
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected);
         auto str_key2 = pickKey(region_id, 80);
         std::string short_value(97, 'a');
         auto str_lock_value2
@@ -535,7 +606,7 @@ try
         region->insertFromSnap(tmt, "lock", TiKVKey::copyFrom(str_key2), TiKVValue::copyFrom(str_lock_value2));
         auto original_size = region_table.getTableRegionSize(NullspaceID, table_id);
         expected += str_key2.dataSize() + str_lock_value2.size();
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected);
         auto new_region = splitRegion(
             region,
             RegionMeta(
@@ -543,16 +614,16 @@ try
                 RegionBench::createMetaRegion(region_id2, table_id, 13150, 13199),
                 initialApplyState()));
         ASSERT_EQ(original_size, region_table.getTableRegionSize(NullspaceID, table_id));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected);
         ASSERT_EQ(region->dataSize(), str_key.dataSize() + str_lock_value.size());
         ASSERT_EQ(region->getData().totalSize(), region->dataSize() + decoded_lock_size);
         ASSERT_EQ(new_region->dataSize(), str_key2.dataSize() + str_lock_value2.size());
         ASSERT_EQ(new_region->getData().totalSize(), new_region->dataSize() + decoded_lock_size);
         region->mergeDataFrom(*new_region);
         ASSERT_EQ(original_size, region_table.getTableRegionSize(NullspaceID, table_id));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected + new_region->dataSize());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected + new_region->dataSize());
         new_region.reset();
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected);
         ASSERT_EQ(region->dataSize(), expected);
         ASSERT_EQ(region->getData().totalSize(), region->dataSize() + 2 * decoded_lock_size);
 
@@ -563,7 +634,7 @@ try
         region->insertFromSnap(tmt, "lock", TiKVKey::copyFrom(str_key2), TiKVValue::copyFrom(str_lock_value2_2));
         expected -= short_value.size();
         expected -= 2; // Short value prefix and length
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, expected);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, expected);
         ASSERT_EQ(region->dataSize(), expected);
         ASSERT_EQ(region->getData().totalSize(), region->dataSize() + 2 * decoded_lock_size);
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 2);
@@ -572,7 +643,7 @@ try
         // insert & snapshot
         UInt64 region_id = 14100;
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         auto [start, end] = getStartEnd(region_id);
         proxy_instance->debugAddRegions(kvs, ctx.getTMTContext(), {region_id}, {{start, end}});
         RegionPtr region = kvs.getRegion(region_id);
@@ -587,7 +658,7 @@ try
         auto str_lock_value3 = pickLock(region_id, 80);
 
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key3), TiKVValue::copyFrom(str_val_default3));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key3.dataSize() + str_val_default3.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key3.dataSize() + str_val_default3.size());
         ASSERT_EQ(region->dataSize(), str_key3.dataSize() + str_val_default3.size());
         ASSERT_EQ(region->getData().totalSize(), region->dataSize());
 
@@ -600,7 +671,7 @@ try
         proxy_instance->snapshot(kvs, ctx.getTMTContext(), region_id, {default_cf}, 0, 0, std::nullopt);
         ASSERT_EQ(region->dataSize(), str_key2.dataSize() + str_val_default2.size());
         ASSERT_EQ(region->getData().totalSize(), region->dataSize());
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key2.dataSize() + str_val_default2.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key2.dataSize() + str_val_default2.size());
         ASSERT_EQ(region->dataSize(), region_table.getTableRegionSize(NullspaceID, table_id));
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 3);
     }
@@ -608,7 +679,7 @@ try
         // prehandle snapshot and drop
         UInt64 region_id = 14200;
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         auto [start, end] = getStartEnd(region_id);
         proxy_instance->debugAddRegions(kvs, ctx.getTMTContext(), {region_id}, {{start, end}});
         RegionPtr region = kvs.getRegion(region_id);
@@ -631,13 +702,13 @@ try
         });
         ASSERT_EQ(region->dataSize(), 0);
         ASSERT_EQ(region->getData().totalSize(), 0);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, 0);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, 0);
         ASSERT_EQ(region_table.getTableRegionSize(NullspaceID, table_id), 0);
         ASSERT_EQ(kvs.debug_memory_limit_warning_count, 4);
     }
     {
         // assign
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
         RegionID region_id = 15100;
         RegionID region_id2 = 15200;
@@ -653,7 +724,7 @@ try
         auto str_lock_value = pickLock(region_id, 70);
 
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
 
         auto str_key2 = pickKey(region_id, 80);
         auto [str_val_write2, str_val_default2] = pickWriteDefault(region_id, 80);
@@ -663,9 +734,9 @@ try
 
         region->assignRegion(std::move(*region2));
         ASSERT_EQ(
-            flushLocalAndGetKVStoreMemory() - baseline,
+            memory.flushLocalAndGetKVStoreMemory() - baseline,
             str_key.dataSize() + str_val_default.size() + str_key2.dataSize() + str_val_default2.size());
-        ASSERT_EQ(region->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+        ASSERT_EQ(region->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
         ASSERT_EQ(region->dataSize(), region_table.getTableRegionSize(NullspaceID, table_id));
         ASSERT_EQ(
             region->dataSize(),
@@ -701,6 +772,7 @@ try
 {
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();
+    const ScopedRegionKVStoreMemoryTracker memory(tmt, kvstore);
     initStorages();
     KVStore & kvs = getKVS();
     ctx.getTMTContext().debugSetKVStore(kvstore);
@@ -725,7 +797,7 @@ try
     {
         // reload
         RegionID region_id = 7000;
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
         auto [start, end] = getStartEnd(region_id);
         auto str_key = pickKey(region_id, 1);
@@ -734,7 +806,7 @@ try
         proxy_instance->debugAddRegions(kvs, ctx.getTMTContext(), {region_id}, {{start, end}});
         RegionPtr region = kvs.getRegion(region_id);
         region->insertFromSnap(tmt, "default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
         tryPersistRegion(kvs, region_id);
         region.reset();
         auto & restored_kvs = reloadKVSFromDisk(false);
@@ -742,8 +814,8 @@ try
         region_table.restore();
         region = restored_kvs.getRegion(region_id);
         ASSERT_NE(region, nullptr);
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
-        ASSERT_EQ(region->dataSize(), flushLocalAndGetKVStoreMemory() - baseline);
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(region->dataSize(), memory.flushLocalAndGetKVStoreMemory() - baseline);
         ASSERT_EQ(region->dataSize(), region->getData().totalSize());
         // Only this region is persisted.
         ASSERT_EQ(region->dataSize(), region_table.getTableRegionSize(NullspaceID, table_id));
@@ -788,6 +860,7 @@ try
     LoggerPtr log = Logger::get();
     auto & ctx = TiFlashTestEnv::getGlobalContext();
     auto & tmt = ctx.getTMTContext();
+    const ScopedRegionKVStoreMemoryTracker memory(tmt, kvstore);
     initStorages();
     KVStore & kvs = getKVS();
     ctx.getTMTContext().debugSetKVStore(kvstore);
@@ -802,7 +875,7 @@ try
     {
         // Step 1: Generate a Region with region_id = 7000, range[100, 200)
         LOG_INFO(log, "Step 1");
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         region_table.debugClearTableRegionSize(NullspaceID, table_id);
         auto [start, end] = get_start_end(100, 200);
         proxy_instance->debugAddRegions(kvs, tmt, {region_id_0}, {{start, end}});
@@ -814,7 +887,7 @@ try
             = RecordKVFormat::encodeLockCfValue(RecordKVFormat::CFModifyFlag::PutFlag, "PK", region_id_0, 999)
                   .toString();
         region->insertDebug("default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
         tryPersistRegion(kvs, region_id_0);
         LOG_INFO(log, "Step 1: table_size: {}", region->getRegionTableSize());
     }
@@ -891,7 +964,7 @@ try
     }
     {
         // Step 7: If we insert some data into Region 7003, the size of table_ctx of all Region should be updated
-        const auto baseline = flushLocalAndGetKVStoreMemory();
+        const auto baseline = memory.flushLocalAndGetKVStoreMemory();
         RegionPtr region = kvs.getRegion(region_id_3);
         auto str_key = RecordKVFormat::genKey(table_id, 105, 120);
         auto [str_val_write, str_val_default] = proxy_instance->generateTiKVKeyValue(120, 999);
@@ -900,7 +973,7 @@ try
                   .toString();
         region->insertDebug("default", TiKVKey::copyFrom(str_key), TiKVValue::copyFrom(str_val_default));
         LOG_INFO(log, "Step 7: table_size: {}", region->getRegionTableSize());
-        ASSERT_EQ(flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
+        ASSERT_EQ(memory.flushLocalAndGetKVStoreMemory() - baseline, str_key.dataSize() + str_val_default.size());
         {
             // check that Region 7001, 7002, 7003 should share the same table_ctx
             auto region_1 = kvs.getRegion(pre_handle_region_id_1);
