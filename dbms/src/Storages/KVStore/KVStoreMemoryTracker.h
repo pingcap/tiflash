@@ -54,6 +54,9 @@ private:
     static constexpr Int64 payload_report_threshold = 128 * 1024;
 
     KVStoreMemoryTracker() = default;
+    KVStoreMemoryTracker(const KVStoreMemoryTracker &) = delete;
+    KVStoreMemoryTracker & operator=(const KVStoreMemoryTracker &) = delete;
+
     // Workers can exit while TiFlash is still running. Flush the remaining delta
     // to prevent accounting errors from accumulating across worker exits.
     ~KVStoreMemoryTracker() { flush(); }
