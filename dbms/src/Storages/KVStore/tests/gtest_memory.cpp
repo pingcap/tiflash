@@ -205,7 +205,7 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
     EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::MemoryTrackingKVStore), baseline);
 }
 
-TEST(RegionDataMemoryTest, MoveTransfersPayloadAccounting)
+TEST(RegionDataMemoryTest, AssignTransfersPayloadAccounting)
 {
     const ScopedKVStoreMemoryTracker memory;
     const auto baseline = memory.flushLocalAndGetKVStoreMemory();
@@ -216,7 +216,8 @@ TEST(RegionDataMemoryTest, MoveTransfersPayloadAccounting)
     EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline + payload);
 
     {
-        RegionData destination(std::move(*source));
+        RegionData destination;
+        destination.assignRegionData(std::move(*source));
         EXPECT_EQ(source->dataSize(), 0);
         EXPECT_EQ(static_cast<Int64>(destination.dataSize()), payload);
 

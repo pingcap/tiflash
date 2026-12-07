@@ -77,7 +77,6 @@ public:
     RegionData() = default;
     ~RegionData();
 
-    RegionData(RegionData && data) noexcept;
     RegionData & operator=(RegionData &&) = delete; // explicit use `assignRegionData` instead
     void assignRegionData(RegionData && rhs);
 

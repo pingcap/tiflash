@@ -350,19 +350,6 @@ bool RegionData::isEqual(const RegionData & r2) const
         && cf_data_size == r2.cf_data_size;
 }
 
-RegionData::RegionData(RegionData && data) noexcept
-    : write_cf(std::move(data.write_cf))
-    , default_cf(std::move(data.default_cf))
-    , lock_cf(std::move(data.lock_cf))
-    , cf_data_size(data.cf_data_size.load())
-    , decoded_data_size(data.decoded_data_size.load())
-    , region_table_ctx(std::move(data.region_table_ctx))
-{
-    // The destination owns the tracked payload after the move. Clear the source counters so only
-    // the destination deducts the payload when destroyed.
-    data.resetMemoryUsage();
-}
-
 RegionData::~RegionData()
 {
     recordMemChange(RegionDataMemDiff{-cf_data_size, 0});
