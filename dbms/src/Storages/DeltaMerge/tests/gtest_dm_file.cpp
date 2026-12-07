@@ -2553,7 +2553,7 @@ try
         EXPECT_EQ(two.used_packs, file_gram_size == 2 ? match : either);
         EXPECT_EQ(two.probes, file_gram_size == 2 ? 2U : 0U);
         // Reuse this LIKE object under both schema snapshots. Mixed files can
-        // still contain a real match after DROP/ADD with a different gram size.
+        // still contain a real match after SET with a different gram size.
         const auto same = observe(long_like, file_gram_size);
         EXPECT_EQ(same.used_packs, match);
         EXPECT_EQ(same.probes, 2U);

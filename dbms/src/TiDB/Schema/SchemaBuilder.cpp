@@ -113,7 +113,6 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateTable(
     // Because `applyPartitionDiffOnLogicalTable` need the logical table for comparing
     // the latest partitioning and the local partitioning in table info to apply the changes.
     applyCreateStorageInstance(database_id, table_info, get_by_mvcc, action);
-    refreshPhysicalNGramBloomIndexes(table_info->id, *table_info);
 
     // Register the partition_id -> logical_table_id mapping
     for (const auto & part_def : table_info->partition.definitions)
@@ -128,6 +127,8 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateTable(
             action);
         table_id_map.emplacePartitionTableID(part_def.id, table_id);
     }
+    if (!get_by_mvcc)
+        refreshNGramBloomColumns(table_info);
 }
 
 template <typename Getter, typename NameMapper>
@@ -181,7 +182,7 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
         partition_logical_table_id,
         partition_physical_table_id);
 
-    // Earlier index diffs read the final snapshot, but may have seen the pre-exchange ID map.
+    // Earlier configuration diffs read the final snapshot, but may have seen the pre-exchange ID map.
     // Reconcile only the two existing storages, using the same reads for cross-database renames.
     const bool cross_database = non_partition_database_id != partition_database_id;
     auto reconcile = [&](DatabaseID database_id, TableID logical_id, TableID physical_id) {
@@ -214,9 +215,9 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
                 info = info->producePartitionTableInfo(physical_id, name_mapper);
             applyRenamePhysicalTable(database_id, tryGetDatabaseDisplayNameFromLocal(database_id), *info, storage);
         }
-        // Historical metadata may be needed for rename, but cannot establish the current index definition.
+        // Historical metadata may be needed for rename, but cannot establish the current Bloom configuration.
         if (!from_history)
-            refreshPhysicalNGramBloomIndexes(physical_id, *info);
+            refreshPhysicalNGramBloomColumns(physical_id, *info);
     };
     reconcile(partition_database_id, partition_logical_table_id, non_partition_table_id);
     reconcile(non_partition_database_id, partition_physical_table_id, partition_physical_table_id);
@@ -339,14 +340,12 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         applyExchangeTablePartition(diff);
         break;
     }
-    case SchemaActionType::AddNGramBloomIndex:
-    case SchemaActionType::DropIndex:
-    case SchemaActionType::DropIndexes:
-    case SchemaActionType::RenameIndex:
-    case SchemaActionType::AlterIndexVisibility:
+    case SchemaActionType::ModifyTiFlashNgramBloom:
+    case SchemaActionType::DropColumn:
+    case SchemaActionType::DropColumns:
     case SchemaActionType::ActionMultiSchemaChange:
     {
-        refreshNGramBloomIndexes(getter.getTableInfo(diff.schema_id, diff.table_id, false));
+        refreshNGramBloomColumns(getter.getTableInfo(diff.schema_id, diff.table_id, false));
         break;
     }
     case SchemaActionType::SetTiFlashReplica:
@@ -374,22 +373,21 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
 }
 
 template <typename Getter, typename NameMapper>
-void SchemaBuilder<Getter, NameMapper>::refreshNGramBloomIndexes(const TableInfoPtr & table_info)
+void SchemaBuilder<Getter, NameMapper>::refreshNGramBloomColumns(const TableInfoPtr & table_info)
 {
     if (!table_info)
         return;
-    // DDL may change only indexes. A table with no subsequent writes still
-    // needs to publish the new definition to its readers and background merges.
-    refreshPhysicalNGramBloomIndexes(table_info->id, *table_info);
+    // Publish configuration even when the table has no subsequent writes.
+    refreshPhysicalNGramBloomColumns(table_info->id, *table_info);
     if (table_info->isLogicalPartitionTable())
     {
         for (const auto & def : table_info->partition.definitions)
-            refreshPhysicalNGramBloomIndexes(def.id, *table_info);
+            refreshPhysicalNGramBloomColumns(def.id, *table_info);
     }
 }
 
 template <typename Getter, typename NameMapper>
-void SchemaBuilder<Getter, NameMapper>::refreshPhysicalNGramBloomIndexes(
+void SchemaBuilder<Getter, NameMapper>::refreshPhysicalNGramBloomColumns(
     TableID physical_id,
     const TableInfo & table_info)
 {
@@ -407,17 +405,17 @@ void SchemaBuilder<Getter, NameMapper>::refreshPhysicalNGramBloomIndexes(
         owner = storage->getTableInfo().belonging_table_id; // Lazy creation before registration.
     if (owner == InvalidTableID)
         owner = physical_id;
-    // A lazy applyTable supplies a physical TableInfo, while index DDL supplies the logical one.
+    // A lazy applyTable supplies a physical TableInfo, while configuration DDL supplies the logical one.
     const auto expected
         = table_info.belonging_table_id == InvalidTableID ? table_info.id : table_info.belonging_table_id;
     if (owner == expected)
-        storage->alterNGramBloomIndexes(lock, table_info, context, getter.read_tso);
+        storage->alterNGramBloomColumns(lock, table_info, context, getter.read_tso);
 }
 
 template <typename Getter, typename NameMapper>
 void SchemaBuilder<Getter, NameMapper>::applySetTiFlashReplica(DatabaseID database_id, TableID table_id)
 {
-    auto table_info = getter.getTableInfo(database_id, table_id);
+    auto [table_info, from_history] = getter.getTableInfoAndCheckMvcc(database_id, table_id);
     if (unlikely(table_info == nullptr))
     {
         LOG_WARNING(log, "table is not exist in TiKV, applySetTiFlashReplica is ignored, table_id={}", table_id);
@@ -465,10 +463,13 @@ void SchemaBuilder<Getter, NameMapper>::applySetTiFlashReplica(DatabaseID databa
     if (storage->isTombstone())
     {
         applyRecoverLogicalTable(database_id, table_info, action);
-        return;
     }
-
-    updateTiFlashReplicaNumOnStorage(database_id, table_id, storage, table_info);
+    else
+    {
+        updateTiFlashReplicaNumOnStorage(database_id, table_id, storage, table_info);
+    }
+    if (!from_history)
+        refreshNGramBloomColumns(table_info);
 }
 
 template <typename Getter, typename NameMapper>
@@ -557,7 +558,7 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
 template <typename Getter, typename NameMapper>
 void SchemaBuilder<Getter, NameMapper>::applyPartitionDiff(DatabaseID database_id, TableID table_id)
 {
-    auto table_info = getter.getTableInfo(database_id, table_id);
+    auto [table_info, from_history] = getter.getTableInfoAndCheckMvcc(database_id, table_id);
     if (unlikely(table_info == nullptr))
     {
         LOG_WARNING(log, "table is not exist in TiKV, applyPartitionDiff is ignored, table_id={}", table_id);
@@ -586,6 +587,8 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiff(DatabaseID database_i
     }
 
     applyPartitionDiffOnLogicalTable(database_id, table_info, storage);
+    if (!from_history)
+        refreshNGramBloomColumns(table_info);
 }
 
 template <typename Getter, typename NameMapper>
@@ -649,6 +652,11 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
     {
         if (!new_part_id_set.contains(local_def.id))
         {
+            // EXCHANGE can move a partition before the cached partition list is updated.
+            const auto [found, _, logical_id] = table_id_map.findDatabaseIDAndLogicalTableID(local_def.id);
+            const auto owner = found ? logical_id : table_id_map.findTableIDInPartitionMap(local_def.id);
+            if (owner != InvalidTableID && owner != local_table_info.id)
+                continue;
             applyDropPhysicalTable(name_mapper.mapDatabaseName(database_id, keyspace_id), local_def.id, reason);
         }
     }
@@ -710,7 +718,7 @@ void SchemaBuilder<Getter, NameMapper>::applyRenameTable(DatabaseID database_id,
     String new_db_display_name = tryGetDatabaseDisplayNameFromLocal(database_id);
     applyRenameLogicalTable(database_id, new_db_display_name, new_table_info, storage);
     if (!from_history)
-        refreshNGramBloomIndexes(new_table_info);
+        refreshNGramBloomColumns(new_table_info);
 }
 
 template <typename Getter, typename NameMapper>
@@ -825,7 +833,7 @@ void SchemaBuilder<Getter, NameMapper>::applyRecoverTable(DatabaseID database_id
 
     applyRecoverLogicalTable(database_id, table_info, "RecoverTable");
     if (!from_history)
-        refreshNGramBloomIndexes(table_info);
+        refreshNGramBloomColumns(table_info);
 }
 
 template <typename Getter, typename NameMapper>
@@ -1032,7 +1040,7 @@ void SchemaBuilder<Getter, NameMapper>::applyRecoverDatabase(DatabaseID database
                 continue;
             applyRecoverLogicalTable(database_id, table_info, action);
             if (!from_history)
-                refreshNGramBloomIndexes(table_info);
+                refreshNGramBloomColumns(table_info);
         }
     }
 
@@ -1192,6 +1200,8 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateStorageInstance(
     if (is_tombstone)
     {
         tombstone_ts = PDClientHelper::getTSO(context.getTMTContext().getPDClient(), PDClientHelper::get_tso_maxtime);
+        // MVCC fallback provides the decoding schema of a dropped table, not a current configuration.
+        table_info->tiflash_ngram_bloom.clear();
     }
 
     String stmt = createTableStmt(keyspace_id, database_id, *table_info, name_mapper, tombstone_ts, log);
@@ -1477,9 +1487,18 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                         table_id_map.emplacePartitionTableID(part_def.id, table_info->id);
                         if (table_id_map.tableIDInDatabaseIdMap(part_def.id))
                             table_id_map.eraseFromTableIDToDatabaseID(part_def.id);
+
+                        // A missed FLASHBACK can leave an existing partition tombstoned after its parent recovers.
+                        // Only revive members of the current snapshot. Missing storage remains lazy.
+                        auto part = context.getTMTContext().getStorages().get(keyspace_id, part_def.id);
+                        if (part && part->isTombstone())
+                            tryRecoverPhysicalTable(
+                                db_info->id,
+                                table_info->producePartitionTableInfo(part_def.id, name_mapper),
+                                "SyncAllSchema");
                     }
                 }
-                refreshNGramBloomIndexes(table_info);
+                refreshNGramBloomColumns(table_info);
             }
         };
         sync_all_schema_wait_group->schedule(task);
@@ -1756,8 +1775,9 @@ bool SchemaBuilder<Getter, NameMapper>::applyTable(
         // Create the instance with the latest table info
         // If the table info is get by mvcc, it means the table is actually in "dropped" status
         applyCreateStorageInstance(database_id, table_info, get_by_mvcc, "ApplyTable");
-        // Order the index definition from this first read, including when another request created the storage.
-        refreshPhysicalNGramBloomIndexes(physical_table_id, *table_info);
+        // Order the first current read even if another request created the storage.
+        if (!get_by_mvcc)
+            refreshPhysicalNGramBloomColumns(physical_table_id, *table_info);
         return true;
     }
 
@@ -1776,7 +1796,8 @@ bool SchemaBuilder<Getter, NameMapper>::applyTable(
         name_mapper.mapDatabaseName(database_id, keyspace_id),
         name_mapper.mapTableName(*table_info),
         context,
-        getter.read_tso);
+        getter.read_tso,
+        get_by_mvcc);
 
     LOG_INFO(
         log,

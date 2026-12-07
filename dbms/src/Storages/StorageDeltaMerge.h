@@ -171,7 +171,8 @@ public:
         const String & database_name,
         const String & table_name,
         const Context & context,
-        UInt64 read_tso) override;
+        UInt64 read_tso,
+        bool from_history = false) override;
 
     void setTableInfo(const TiDB::TableInfo & table_info_) override { tidb_table_info = table_info_; }
 
@@ -179,9 +180,9 @@ public:
 
     const TiDB::TableInfo & getTableInfo() const override { return tidb_table_info; }
 
-    void alterNGramBloomIndexes(
+    void alterNGramBloomColumns(
         const TableLockHolder &,
-        const TiDB::TableInfo & index_schema,
+        const TiDB::TableInfo & table_info,
         const Context & context,
         UInt64 read_tso) override;
 
@@ -311,10 +312,8 @@ private:
     Int64 decoding_schema_epoch = 1;
     // An incomplete alter has no value. A committed schema without a known watermark has value zero.
     std::optional<UInt64> schema_read_tso = 0;
-    // The latest index snapshot may precede or follow the latest complete decoding schema.
-    // Keep physical IDs for indexes whose columns have not been published locally yet.
-    UInt64 ngram_index_read_tso = 0;
-    TiDB::NGramBloomIndexes latest_ngram_indexes;
+    // A configuration-only refresh may be newer than the local decoding schema.
+    UInt64 ngram_read_tso = 0;
 
     // avoid creating block every time when decoding row
     std::vector<BlockUPtr> cache_blocks;

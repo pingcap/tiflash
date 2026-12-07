@@ -231,7 +231,6 @@ struct TiFlashReplicaInfo
 struct IndexColumnInfo
 {
     IndexColumnInfo() = default;
-    bool operator==(const IndexColumnInfo &) const = default;
 
     explicit IndexColumnInfo(Poco::JSON::Object::Ptr json);
 
@@ -258,18 +257,13 @@ struct IndexInfo
     std::vector<IndexColumnInfo> idx_cols;
     SchemaState state = StatePublic;
     Int32 index_type = -1;
-    Int64 ngram_gram_size = 0;
     bool is_unique = false;
     bool is_primary = false;
     bool is_invisible = false;
     bool is_global = false;
 
-    bool isNGramBloom() const;
     VectorIndexDefinitionPtr vector_index = nullptr;
 };
-
-// Bind single-column NGRAM definitions to physical IDs across independent schema reads.
-using NGramBloomIndexes = std::vector<std::pair<ColumnID, IndexInfo>>;
 
 struct TableInfo
 {
@@ -301,7 +295,7 @@ struct TableInfo
     std::vector<ColumnInfo> columns;
     /// index_infos stores the index info from TiDB. But we do not store all
     /// the index infos because most of the index info is useless in TiFlash.
-    /// Keep primary keys and TiFlash secondary indexes.
+    /// Keep primary keys and vector indexes.
     std::vector<IndexInfo> index_infos;
     SchemaState state = StateNone;
     bool pk_is_handle = false;
@@ -321,9 +315,9 @@ struct TableInfo
     // The TiFlash replica info persisted by TiDB
     TiFlashReplicaInfo replica_info;
 
+    // Desired configuration may include columns not yet available in the local decoding schema.
+    DB::NGramBloomColumnSizes tiflash_ngram_bloom;
     DB::NGramBloomColumnSizes getNGramBloomColumns() const;
-    NGramBloomIndexes getNGramBloomIndexes() const;
-    std::optional<std::vector<IndexInfo>> mergeNGramBloomIndexes(const NGramBloomIndexes & indexes) const;
     ColumnID getColumnID(const String & name) const;
     String getColumnName(ColumnID id) const;
     KeyspaceID getKeyspaceID() const;

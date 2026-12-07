@@ -1,7 +1,7 @@
 # NGram Bloom summary layout
 
 A classic Stable V3 DMFile can store one `<column-id>.ngb` merged subfile per
-indexed text column. The containing DMFile supplies its physical range,
+configured text column. The containing DMFile supplies its physical range,
 checksum algorithm and frame length. Writers require a persisted checksum
 algorithm and a nonzero frame length. The summary consists of a fixed header,
 a directory and raw bitmaps. The header, the directory and each covered pack
@@ -29,7 +29,7 @@ The reader accepts this single layout. All flag bits are mandatory to
 understand. Layout 1 defines no flags, so any set bit makes the reader fall
 back to ordinary scanning for the column. An unknown layout, gram size,
 hash algorithm or normalization ID also triggers this fallback. The reader also
-requires the file gram size to match the current index definition before
+requires the file gram size to match the current column configuration before
 loading its directory or bitmaps.
 
 Normalization ID 1 identifies the Unicode scalar-to-lowercase mapping used

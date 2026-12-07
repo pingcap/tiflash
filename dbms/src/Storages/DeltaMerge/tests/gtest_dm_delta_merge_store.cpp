@@ -4215,15 +4215,6 @@ try
         "partition":null,"comment":"","id":100,"schema_version":-1,"state":0,
         "tiflash_replica":{"Count":1},"update_timestamp":0})json";
     TiDB::TableInfo table_info(table_json, NullspaceID);
-    TiDB::IndexInfo index;
-    index.id = 9;
-    index.idx_name = "idx_label";
-    index.index_type = 7;
-    index.ngram_gram_size = 2;
-    index.idx_cols.emplace_back();
-    index.idx_cols[0].name = label.name;
-    index.idx_cols[0].offset = 0;
-    index.idx_cols[0].length = -1;
     auto scan = [&](UInt64 tso, bool pruned) {
         auto filter = generatePushDownFilter(
             *db_context,
@@ -4267,7 +4258,12 @@ try
         if (pruned)
             EXPECT_GT(stats->ngram_skipped_packs.load(), 0);
         else
+        {
             EXPECT_EQ(stats->ngram_skipped_packs.load(), 0);
+            EXPECT_EQ(stats->ngram_probes.load(), 0);
+            if (indexed_columns.empty())
+                EXPECT_EQ(stats->ngram_read_bytes.load(), 0);
+        }
         return keys;
     };
     Strings labels(128, "ordinary");
@@ -4277,15 +4273,16 @@ try
     write(0, labels, 10);
     store->mergeDeltaAll(*db_context);
 
-    table_info.index_infos = {index};
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
     store->applySchemaChanges(table_info);
-    // ADD registers the column. The existing Stable predates the index.
+    // SET registers the column. The existing Stable predates the configuration.
     EXPECT_EQ(scan(10, false), (std::vector<Int64>{0, 17}));
     // Manual compaction can populate the index even with no new writes.
     ASSERT_TRUE(store->mergeDeltaAll(*db_context));
     EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
 
     // Keep the first match in the original k=7 file and rewrite only the second segment with k=3.
+    const auto split_key = RowKeyRange::fromHandleRange(HandleRange{0, 17}).end;
     {
         auto dm_context = store->newDMContext(*db_context, settings);
         const auto original = store->segments.begin()->second;
@@ -4293,7 +4290,7 @@ try
             *dm_context,
             original,
             DeltaMergeStore::SegmentSplitReason::ForegroundWrite,
-            RowKeyRange::fromHandleRange(HandleRange{0, 17}).end,
+            split_key,
             DeltaMergeStore::SegmentSplitMode::Logical);
         ASSERT_TRUE(left && right);
         auto writer_context = *db_context;
@@ -4312,6 +4309,15 @@ try
     }
     EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
 
+    // Only the right segment gets trigrams. The old bigram file must still return its match.
+    table_info.tiflash_ngram_bloom = {{label.id, 3}};
+    store->applySchemaChanges(table_info);
+    ASSERT_TRUE(store->mergeDeltaBySegment(*db_context, split_key));
+    EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
+    store->applySchemaChanges(table_info);
+    ASSERT_TRUE(store->mergeDeltaBySegment(*db_context, split_key));
+
     // The newer Delta versions shadow matches in Stable. Delta can also introduce matches
     // for a key in a pruned Stable pack, and for a key absent from the Stable file.
     write(0, {"ordinary"}, 20);
@@ -4325,25 +4331,25 @@ try
     };
     check_snapshots(true);
 
-    table_info.index_infos.clear();
+    table_info.tiflash_ngram_bloom.clear();
     store->applySchemaChanges(table_info);
     check_snapshots(false);
 
-    ++index.id;
-    index.idx_name = "new_label_index";
-    table_info.index_infos = {index};
-    table_info.index_infos[0].is_invisible = true;
+    // A different gram size cannot probe the old Stable files. Restoring the original size can.
+    table_info.tiflash_ngram_bloom = {{label.id, 3}};
     store->applySchemaChanges(table_info);
     check_snapshots(false);
-    table_info.index_infos[0].is_invisible = false;
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
     store->applySchemaChanges(table_info);
-    // The immutable summary describes the same physical column and algorithm.
     check_snapshots(true);
 
-    // Recreating with a different gram size cannot probe the old Stable file.
-    table_info.index_infos[0].ngram_gram_size = 3;
+    // After UNSET the next rewrite creates no summary, even if a subsequent SET requests the old size.
+    table_info.tiflash_ngram_bloom.clear();
     store->applySchemaChanges(table_info);
-    check_snapshots(false);
+    ASSERT_TRUE(store->mergeDeltaAll(*db_context));
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
+    store->applySchemaChanges(table_info);
+    EXPECT_EQ(scan(20, false), (std::vector<Int64>{50, 130}));
 }
 CATCH
 

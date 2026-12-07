@@ -104,7 +104,7 @@ enum class SchemaActionType : UInt8
     ActionAlterTablePartitioning = 71,
     ActionRemovePartitioning = 72,
     ActionAddVectorIndex = 73,
-    AddNGramBloomIndex = 201,
+    ModifyTiFlashNgramBloom = 201,
 
 
     // End of the contiguous range of recognized upstream actions.

@@ -181,88 +181,75 @@ CATCH
 
 TEST(TiDBTableInfoTest, NGramBloomColumns)
 {
-    // The relevant TableInfo fields from TiDB after CREATE INDEX ... USING NGRAM_BLOOM.
+    // The column order and the order of the configuration entries need not match.
     const String json = R"json({
         "id":113,"name":{"O":"t_plan","L":"t_plan"},"state":5,"pk_is_handle":false,"update_timestamp":0,
-        "cols":[{"id":2,"name":{"O":"label","L":"label"},"offset":0,"state":5,
+        "cols":[{"id":7,"name":{"O":"body","L":"body"},"offset":0,"state":5,
+                 "type":{"Tp":15,"Flag":0,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}},
+                {"id":2,"name":{"O":"label","L":"label"},"offset":1,"state":5,
                  "type":{"Tp":15,"Flag":0,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
-        "index_info":[
-            {"id":1,"idx_name":{"O":"regular","L":"regular"},"index_type":1,"state":5,"is_unique":false,
-             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]},
-            {"id":2,"idx_name":{"O":"only_bloom","L":"only_bloom"},"index_type":7,"ngram_gram_size":3,"state":5,"is_unique":false,
-             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":0,"length":-1}]}],
+        "index_info":[{"id":1,"idx_name":{"O":"regular","L":"regular"},"index_type":1,"state":5,"is_unique":false,
+             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":1,"length":-1}]}],
+        "tiflash_ngram_bloom":[{"column_id":2,"gram_size":3},{"column_id":7,"gram_size":2}],
         "tiflash_replica":{"Count":1}})json";
+    const NGramBloomColumnSizes both{{2, 3}, {7, 2}};
+    const NGramBloomColumnSizes label{{2, 3}};
     TableInfo table(json, NullspaceID);
-    ASSERT_EQ(table.index_infos.size(), 1);
-    ASSERT_EQ(table.index_infos.front().idx_name, "only_bloom");
-    const NGramBloomColumnSizes trigram{{2, 3}};
-    const NGramBloomColumnSizes bigram{{2, 2}};
-    auto round_trip = [](const TableInfo & info) {
-        return TableInfo(info.serialize(), NullspaceID);
+    EXPECT_TRUE(table.index_infos.empty());
+    EXPECT_EQ(table.getNGramBloomColumns(), both);
+    const auto serialized = table.serialize();
+    const auto entries
+        = Poco::JSON::Parser().parse(serialized).extract<Poco::JSON::Object::Ptr>()->getArray("tiflash_ngram_bloom");
+    ASSERT_TRUE(entries);
+    ASSERT_EQ(entries->size(), 2);
+    EXPECT_EQ(entries->getObject(0)->getValue<Int64>("column_id"), 2);
+    EXPECT_EQ(entries->getObject(1)->getValue<Int64>("column_id"), 7);
+    EXPECT_EQ(TableInfo(serialized, NullspaceID).getNGramBloomColumns(), both);
+
+    auto copy = table;
+    copy.columns.front().name = "renamed";
+    EXPECT_EQ(copy.getNGramBloomColumns(), both);
+    copy.columns.front().setGeneratedColumnFlag();
+    EXPECT_EQ(copy.getNGramBloomColumns(), label);
+    copy.tiflash_ngram_bloom.clear();
+    EXPECT_EQ(copy.serialize().find("tiflash_ngram_bloom"), String::npos);
+    EXPECT_EQ(table.tiflash_ngram_bloom, both);
+
+    // A lazy local schema can be missing a configured ID. It must survive a metadata round-trip.
+    copy = table;
+    copy.columns.front().id = 42;
+    const TableInfo restored(copy.serialize(), NullspaceID);
+    EXPECT_EQ(restored.tiflash_ngram_bloom, both);
+    EXPECT_EQ(restored.getNGramBloomColumns(), label);
+
+    auto obj = Poco::JSON::Parser().parse(json).extract<Poco::JSON::Object::Ptr>();
+    obj->set("tiflash_ngram_bloom", Poco::JSON::Array::Ptr(new Poco::JSON::Array()));
+    table.deserialize(obj);
+    EXPECT_TRUE(table.tiflash_ngram_bloom.empty());
+    obj->remove("tiflash_ngram_bloom");
+    table.tiflash_ngram_bloom = both;
+    table.deserialize(obj);
+    EXPECT_TRUE(table.tiflash_ngram_bloom.empty());
+
+    // Reject invalid entries before narrowing. A conflicting duplicate disables that ID in either order.
+    const auto parse = [&](const String & extra) {
+        auto malformed = json;
+        malformed.insert(malformed.find("],", malformed.find("tiflash_ngram_bloom")), "," + extra);
+        return TableInfo(TableInfo(malformed, NullspaceID).serialize(), NullspaceID).tiflash_ngram_bloom;
     };
-    EXPECT_EQ(round_trip(table).getNGramBloomColumns(), trigram);
-
-    auto & index = table.index_infos.front();
-    auto missing_size = index.getJSONObject();
-    missing_size->remove("ngram_gram_size");
-    index.deserialize(missing_size);
-    EXPECT_TRUE(table.getNGramBloomColumns().empty());
-    EXPECT_TRUE(round_trip(table).getNGramBloomColumns().empty());
-
-    for (const Int64 size : {0, 2, 3, 1, 259, -1})
+    EXPECT_EQ(parse(R"({"column_id":7,"gram_size":2})"), both);
+    for (const auto * size : {"0", "1", "3", "259", "-1", "2.5", "false", "null", R"("2")"})
     {
-        auto index_json = index.getJSONObject();
-        index_json->set("ngram_gram_size", size);
-        index.deserialize(index_json);
-        const auto restored = round_trip(table);
-        ASSERT_EQ(restored.index_infos.size(), 1);
-        EXPECT_EQ(restored.index_infos.front().ngram_gram_size, size);
-        if (size == 3)
-            EXPECT_EQ(restored.getNGramBloomColumns(), trigram);
-        else if (size == 2)
-            EXPECT_EQ(restored.getNGramBloomColumns(), bigram);
-        else
-            EXPECT_TRUE(restored.getNGramBloomColumns().empty());
+        SCOPED_TRACE(size);
+        EXPECT_EQ(parse(fmt::format(R"({{"column_id":7,"gram_size":{}}})", size)), label);
     }
-    for (const auto & value : {Poco::Dynamic::Var("two"), Poco::Dynamic::Var(false), Poco::Dynamic::Var()})
+    EXPECT_EQ(parse(R"({"column_id":7})"), label);
+    EXPECT_EQ(parse(R"({"column_id":7,"gram_size":3},{"column_id":7,"gram_size":2})"), label);
+    for (const auto * id : {"0", "-1", "9223372036854775808", "7.1", "true", "null", R"("7")"})
     {
-        auto malformed = index.getJSONObject();
-        malformed->set("ngram_gram_size", value);
-        index.deserialize(malformed);
-        EXPECT_TRUE(round_trip(table).getNGramBloomColumns().empty());
+        SCOPED_TRACE(id);
+        EXPECT_EQ(parse(fmt::format(R"({{"column_id":{},"gram_size":3}})", id)), both);
     }
-    index.ngram_gram_size = 2;
-
-    auto duplicate = table;
-    duplicate.index_infos.emplace_back(index);
-    EXPECT_EQ(duplicate.getNGramBloomColumns(), bigram);
-    for (Int64 other_size : {3, 259})
-    {
-        duplicate.index_infos.front().ngram_gram_size = other_size;
-        EXPECT_TRUE(duplicate.getNGramBloomColumns().empty());
-        std::swap(duplicate.index_infos.front(), duplicate.index_infos.back());
-        EXPECT_TRUE(duplicate.getNGramBloomColumns().empty());
-        std::swap(duplicate.index_infos.front(), duplicate.index_infos.back());
-    }
-
-    index.state = TiDB::StateWriteOnly;
-    EXPECT_TRUE(table.getNGramBloomColumns().empty());
-    index.state = TiDB::StatePublic;
-    index.is_invisible = true;
-    EXPECT_TRUE(table.getNGramBloomColumns().empty());
-    index.is_invisible = false;
-    auto & ref = index.idx_cols.front();
-    ref.offset = 1;
-    EXPECT_TRUE(table.getNGramBloomColumns().empty());
-    ref.offset = 0;
-    ref.name = "other";
-    EXPECT_TRUE(table.getNGramBloomColumns().empty());
-    ref.name = "label";
-    ref.length = 2;
-    EXPECT_TRUE(table.getNGramBloomColumns().empty());
-    ref.length = -1;
-    table.columns.front().setGeneratedColumnFlag();
-    EXPECT_TRUE(table.getNGramBloomColumns().empty());
 }
 
 TEST(TiDBTableInfoTest, ParseVectorIndexJSON)
