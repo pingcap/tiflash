@@ -264,8 +264,16 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
     }
     case SchemaActionType::RenameTables:
     {
-        for (auto && opt : diff.affected_opts)
-            applyRenameTable(opt.schema_id, opt.table_id);
+        auto it = diff.affected_opts.begin();
+        if (diff.table_id > 0)
+        {
+            applyRenameTable(diff.schema_id, diff.table_id);
+            // Older TiDB versions repeated the first rename. Later moves can legitimately revisit the same destination.
+            if (it != diff.affected_opts.end() && it->schema_id == diff.schema_id && it->table_id == diff.table_id)
+                ++it;
+        }
+        for (; it != diff.affected_opts.end(); ++it)
+            applyRenameTable(it->schema_id, it->table_id);
         break;
     }
     case SchemaActionType::CreateTable:
@@ -692,7 +700,7 @@ void SchemaBuilder<Getter, NameMapper>::applyRenameTable(DatabaseID database_id,
         return;
     }
 
-    auto new_table_info = getter.getTableInfo(database_id, table_id);
+    auto [new_table_info, from_history] = getter.getTableInfoAndCheckMvcc(database_id, table_id);
     if (unlikely(new_table_info == nullptr))
     {
         LOG_WARNING(log, "table is not exist in TiKV, applyRenameTable is ignored, table_id={}", table_id);
@@ -701,6 +709,8 @@ void SchemaBuilder<Getter, NameMapper>::applyRenameTable(DatabaseID database_id,
 
     String new_db_display_name = tryGetDatabaseDisplayNameFromLocal(database_id);
     applyRenameLogicalTable(database_id, new_db_display_name, new_table_info, storage);
+    if (!from_history)
+        refreshNGramBloomIndexes(new_table_info);
 }
 
 template <typename Getter, typename NameMapper>
@@ -802,7 +812,7 @@ void SchemaBuilder<Getter, NameMapper>::applyRenamePhysicalTable(
 template <typename Getter, typename NameMapper>
 void SchemaBuilder<Getter, NameMapper>::applyRecoverTable(DatabaseID database_id, TiDB::TableID table_id)
 {
-    auto table_info = getter.getTableInfo(database_id, table_id);
+    auto [table_info, from_history] = getter.getTableInfoAndCheckMvcc(database_id, table_id);
     if (unlikely(table_info == nullptr))
     {
         // this table is dropped.
@@ -814,6 +824,8 @@ void SchemaBuilder<Getter, NameMapper>::applyRecoverTable(DatabaseID database_id
     }
 
     applyRecoverLogicalTable(database_id, table_info, "RecoverTable");
+    if (!from_history)
+        refreshNGramBloomIndexes(table_info);
 }
 
 template <typename Getter, typename NameMapper>
@@ -1015,8 +1027,12 @@ void SchemaBuilder<Getter, NameMapper>::applyRecoverDatabase(DatabaseID database
         auto table_ids = table_id_map.findTablesByDatabaseID(database_id);
         for (auto table_id : table_ids)
         {
-            auto table_info = getter.getTableInfo(database_id, table_id);
+            auto [table_info, from_history] = getter.getTableInfoAndCheckMvcc(database_id, table_id);
+            if (!table_info)
+                continue;
             applyRecoverLogicalTable(database_id, table_info, action);
+            if (!from_history)
+                refreshNGramBloomIndexes(table_info);
         }
     }
 
