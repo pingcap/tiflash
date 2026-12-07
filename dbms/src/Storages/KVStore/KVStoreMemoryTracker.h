@@ -30,36 +30,36 @@ public:
         if (delta == 0)
             return;
 
-        auto & batch = getBatch();
-        batch.pending_delta += delta;
-        if (batch.pending_delta >= payload_report_threshold || batch.pending_delta <= -payload_report_threshold)
-            batch.flushBatch();
+        auto & tracker = getTracker();
+        tracker.pending_delta += delta;
+        if (tracker.pending_delta >= payload_report_threshold || tracker.pending_delta <= -payload_report_threshold)
+            tracker.flushPendingDelta();
     }
 
-    static void flush() noexcept { getBatch().flushBatch(); }
+    static void flush() noexcept { getTracker().flushPendingDelta(); }
 
 private:
     static constexpr Int64 payload_report_threshold = 64 * 1024;
 
     KVStoreMemoryTracker() = default;
-    ~KVStoreMemoryTracker() { flushBatch(); }
+    ~KVStoreMemoryTracker() { flushPendingDelta(); }
 
-    static KVStoreMemoryTracker & getBatch() noexcept
+    static KVStoreMemoryTracker & getTracker() noexcept
     {
         // Release Regions during normal execution or explicit shutdown. Keeping Region ownership
         // in thread-local or static storage would make payload accounting depend on destruction order.
-        static thread_local KVStoreMemoryTracker batch;
-        return batch;
+        static thread_local KVStoreMemoryTracker tracker;
+        return tracker;
     }
 
-    void flushBatch() noexcept
+    void flushPendingDelta() noexcept
     {
         if (pending_delta != 0)
-            tracker->addSignedDelta(std::exchange(pending_delta, 0));
+            root_tracker->addSignedDelta(std::exchange(pending_delta, 0));
     }
 
-    // Keep the tracker alive through the thread-exit flush.
-    const MemoryTrackerPtr tracker = root_of_kvstore_mem_trackers;
+    // Keep the root tracker alive through the thread-exit flush.
+    const MemoryTrackerPtr root_tracker = root_of_kvstore_mem_trackers;
     Int64 pending_delta = 0;
 };
 
