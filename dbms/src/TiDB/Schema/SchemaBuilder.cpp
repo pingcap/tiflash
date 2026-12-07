@@ -132,7 +132,9 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateTable(
 }
 
 template <typename Getter, typename NameMapper>
-void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const SchemaDiff & diff)
+void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(
+    const SchemaDiff & diff,
+    std::unordered_set<TableID> * exchanged)
 {
     if (diff.old_table_id == diff.table_id && diff.old_schema_id == diff.schema_id)
     {
@@ -182,49 +184,14 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
         partition_logical_table_id,
         partition_physical_table_id);
 
-    // Earlier configuration diffs read the final snapshot, but may have seen the pre-exchange ID map.
-    // Reconcile only the two existing storages, using the same reads for cross-database renames.
-    const bool cross_database = non_partition_database_id != partition_database_id;
-    auto reconcile = [&](DatabaseID database_id, TableID logical_id, TableID physical_id) {
-        auto storage = context.getTMTContext().getStorages().get(keyspace_id, physical_id);
-        if (!storage)
-            return;
-
-        TableInfoPtr info;
-        bool from_history = false;
-        if (cross_database)
-            std::tie(info, from_history) = getter.getTableInfoAndCheckMvcc(database_id, logical_id);
-        else
-            info = getter.getTableInfo(database_id, logical_id, /*try_mvcc=*/false);
-        if (!info)
-            return;
-
-        // A later exchange in this batch may already have moved this ID out of the partitioned table.
-        const bool is_partition = physical_id != logical_id;
-        if (is_partition)
-        {
-            const auto & defs = info->partition.definitions;
-            if (!info->isLogicalPartitionTable()
-                || std::ranges::find(defs, physical_id, &PartitionDefinition::id) == defs.end())
-                return;
-        }
-
-        if (cross_database || storage->getDatabaseName() != name_mapper.mapDatabaseName(database_id, keyspace_id))
-        {
-            if (is_partition)
-                info = info->producePartitionTableInfo(physical_id, name_mapper);
-            applyRenamePhysicalTable(database_id, tryGetDatabaseDisplayNameFromLocal(database_id), *info, storage);
-        }
-        // Historical metadata may be needed for rename, but cannot establish the current Bloom configuration.
-        if (!from_history)
-        {
-            if (!is_partition && !info->isLogicalPartitionTable() && storage->isTombstone())
-                tryRecoverPhysicalTable(database_id, info, "ExchangeTablePartition");
-            refreshPhysicalNGramBloomColumns(physical_id, *info);
-        }
-    };
-    reconcile(partition_database_id, partition_logical_table_id, non_partition_table_id);
-    reconcile(non_partition_database_id, partition_physical_table_id, partition_physical_table_id);
+    for (const auto id : {non_partition_table_id, partition_physical_table_id})
+    {
+        if (exchanged)
+            exchanged->insert(id);
+        // Later DDLs may already need the file in the new database. A standalone diff is its own batch.
+        if (!exchanged || non_partition_database_id != partition_database_id)
+            reconcileExchange(id, /*rename_only=*/exchanged != nullptr);
+    }
 
     LOG_INFO(
         log,
@@ -238,7 +205,59 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
 }
 
 template <typename Getter, typename NameMapper>
-void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
+void SchemaBuilder<Getter, NameMapper>::reconcileExchange(TableID physical_id, bool rename_only)
+{
+    auto storage = context.getTMTContext().getStorages().get(keyspace_id, physical_id);
+    if (!storage)
+        return; // Keep lazy creation lazy.
+
+    const auto [found, database_id, logical_id] = table_id_map.findDatabaseIDAndLogicalTableID(physical_id);
+    if (!found)
+        return;
+    const bool move = storage->getDatabaseName() != name_mapper.mapDatabaseName(database_id, keyspace_id);
+    if (rename_only && !move)
+        return;
+
+    TableInfoPtr info;
+    bool from_history = false;
+    if (move)
+        std::tie(info, from_history) = getter.getTableInfoAndCheckMvcc(database_id, logical_id);
+    else
+        info = getter.getTableInfo(database_id, logical_id, /*try_mvcc=*/false);
+    const bool is_partition = physical_id != logical_id;
+    const bool current = info && !from_history && info->state == StatePublic;
+    // An incoming ID may not yet be in the local partition list when its owner is dropped.
+    // A lookup miss by itself cannot establish a DROP.
+    if (is_partition && !rename_only && !current && !storage->isTombstone())
+    {
+        auto owner = context.getTMTContext().getStorages().get(keyspace_id, logical_id);
+        if (owner && owner->isTombstone())
+            applyDropPhysicalTable(storage->getDatabaseName(), physical_id, "ExchangeTablePartition");
+    }
+    if (!info || info->id != logical_id || info->belonging_table_id != InvalidTableID
+        || is_partition != info->isLogicalPartitionTable())
+        return;
+    if (is_partition)
+    {
+        const auto & defs = info->partition.definitions;
+        if (std::ranges::find(defs, physical_id, &PartitionDefinition::id) == defs.end())
+            return;
+        if (move || storage->isTombstone())
+            info = info->producePartitionTableInfo(physical_id, name_mapper);
+    }
+
+    if (move)
+        applyRenamePhysicalTable(database_id, tryGetDatabaseDisplayNameFromLocal(database_id), *info, storage);
+    // Only a current definition confirms that a partition removed from an earlier owner's list is still live.
+    if (rename_only || !current)
+        return;
+    if (storage->isTombstone())
+        tryRecoverPhysicalTable(database_id, info, "ExchangeTablePartition");
+    refreshPhysicalNGramBloomColumns(physical_id, *info);
+}
+
+template <typename Getter, typename NameMapper>
+void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff, std::unordered_set<TableID> * exchanged)
 {
     LOG_TRACE(log, "applyDiff accept type={}", magic_enum::enum_name(diff.type));
     switch (diff.type)
@@ -317,6 +336,23 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
     case SchemaActionType::ActionReorganizePartition:
     {
         applyPartitionDiff(diff.schema_id, diff.table_id);
+        // A removed partition can be absent from both the cached and final lists. TiDB identifies
+        // the retired physical IDs explicitly, even when the logical list was persisted on a prior attempt.
+        if (exchanged && !exchanged->empty())
+        {
+            for (const auto & opt : diff.affected_opts)
+            {
+                if (!exchanged->contains(opt.old_table_id)
+                    || table_id_map.findTableIDInPartitionMap(opt.old_table_id) != diff.table_id)
+                    continue;
+                auto storage = context.getTMTContext().getStorages().get(keyspace_id, opt.old_table_id);
+                if (storage && !storage->isTombstone())
+                    applyDropPhysicalTable(
+                        storage->getDatabaseName(),
+                        opt.old_table_id,
+                        magic_enum::enum_name(diff.type));
+            }
+        }
         break;
     }
     case SchemaActionType::ActionAlterTablePartitioning:
@@ -341,7 +377,7 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
     }
     case SchemaActionType::ExchangeTablePartition:
     {
-        applyExchangeTablePartition(diff);
+        applyExchangeTablePartition(diff, exchanged);
         break;
     }
     case SchemaActionType::ModifyTiFlashNgramBloom:

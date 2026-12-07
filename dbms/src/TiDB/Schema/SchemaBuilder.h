@@ -20,6 +20,8 @@
 #include <TiDB/Schema/SchemaGetter.h>
 #include <TiDB/Schema/TableIDMap.h>
 
+#include <unordered_set>
+
 namespace DB
 {
 class IManageableStorage;
@@ -53,7 +55,8 @@ public:
         , log(Logger::get(fmt::format("keyspace={}", keyspace_id)))
     {}
 
-    void applyDiff(const SchemaDiff & diff);
+    void applyDiff(const SchemaDiff & diff, std::unordered_set<TableID> * exchanged = nullptr);
+    void reconcileExchange(TableID physical_id, bool rename_only = false);
 
     void syncAllSchema();
 
@@ -132,7 +135,7 @@ private:
         const ManageableStoragePtr & storage,
         const TiDB::TableInfoPtr & table_info);
 
-    void applyExchangeTablePartition(const SchemaDiff & diff);
+    void applyExchangeTablePartition(const SchemaDiff & diff, std::unordered_set<TableID> * exchanged);
 
     String tryGetDatabaseDisplayNameFromLocal(DatabaseID database_id);
 
