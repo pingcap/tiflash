@@ -21,7 +21,7 @@
 #include <Debug/dbgTools.h>
 #include <RaftStoreProxyFFI/ColumnFamily.h>
 #include <Storages/KVStore/Decode/RegionDataRead.h>
-#include <Storages/KVStore/KVStoreMemoryTracker.h>
+#include <Storages/KVStore/KVStorePayloadDeltaBatcher.h>
 #include <Storages/KVStore/MultiRaft/ApplySnapshot.h>
 #include <Storages/KVStore/Read/LearnerRead.h>
 #include <Storages/KVStore/Region.h>
@@ -48,7 +48,7 @@ namespace DB::tests
 using namespace DB::RecordKVFormat;
 
 static constexpr auto subthreshold_payload_size
-    = static_cast<size_t>(KVStoreMemoryTracker::payload_report_threshold / 3);
+    = static_cast<size_t>(KVStorePayloadDeltaBatcher::payload_report_threshold / 3);
 
 static std::string makeValueForPayloadSize(const TiKVKey & key, size_t payload_size)
 {
@@ -83,16 +83,16 @@ public:
 
     Int64 flushLocalAndGetKVStoreMemory() const
     {
-        KVStoreMemoryTracker::getThreadLocalTracker().flush();
+        KVStorePayloadDeltaBatcher::getThreadLocalBatcher().flush();
         return get();
     }
 
 private:
     static MemoryTrackerPtr switchRoot(const MemoryTrackerPtr & root)
     {
-        auto & tracker = KVStoreMemoryTracker::getThreadLocalTracker();
-        tracker.flush();
-        return std::exchange(tracker.root_tracker, root);
+        auto & batcher = KVStorePayloadDeltaBatcher::getThreadLocalBatcher();
+        batcher.flush();
+        return std::exchange(batcher.root_tracker, root);
     }
 
     const MemoryTrackerPtr root = MemoryTracker::createGlobalRoot();
@@ -173,7 +173,7 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
 
     // An unrelated worker can submit a residual delta between the baseline and the assertions.
     constexpr Int64 unrelated_delta = 1;
-    std::thread([] { KVStoreMemoryTracker::add(unrelated_delta); }).join();
+    std::thread([] { KVStorePayloadDeltaBatcher::add(unrelated_delta); }).join();
     SCOPE_EXIT({ root_of_kvstore_mem_trackers->addSignedDelta(-unrelated_delta); });
 
     Int64 total_payload = 0;

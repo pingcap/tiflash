@@ -16,7 +16,7 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/FFI/ColumnFamily.h>
-#include <Storages/KVStore/KVStoreMemoryTracker.h>
+#include <Storages/KVStore/KVStorePayloadDeltaBatcher.h>
 #include <Storages/KVStore/MultiRaft/RegionData.h>
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 #include <Storages/KVStore/TiKVHelpers/DecodedLockCFValue.h>
@@ -31,7 +31,7 @@ extern const int ILLFORMAT_RAFT_ROW;
 
 void RegionData::recordMemChange(const RegionDataMemDiff & delta)
 {
-    KVStoreMemoryTracker::add(delta.payload);
+    KVStorePayloadDeltaBatcher::add(delta.payload);
     // A region splits and merges, but its derived region all belong to the same table.
     // So we can summarize here rather than `updateMemoryUsage`.
     if (region_table_ctx)
@@ -267,7 +267,7 @@ void RegionData::mergeFrom(const RegionData & ori_region_data)
     size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
     updateMemoryUsage(size_changed);
     // The source still owns its entries and deducts its payload on destruction.
-    KVStoreMemoryTracker::add(size_changed.payload);
+    KVStorePayloadDeltaBatcher::add(size_changed.payload);
 }
 
 size_t RegionData::dataSize() const

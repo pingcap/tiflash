@@ -27,7 +27,7 @@ class ScopedKVStoreMemoryTracker;
 }
 
 /// Batch signed KVStore payload changes on the thread that records them.
-class KVStoreMemoryTracker
+class KVStorePayloadDeltaBatcher
 {
 public:
     static constexpr Int64 payload_report_threshold = 128 * 1024;
@@ -37,18 +37,18 @@ public:
         if (delta == 0)
             return;
 
-        auto & tracker = getThreadLocalTracker();
-        tracker.pending_delta += delta;
-        if (tracker.pending_delta >= payload_report_threshold || tracker.pending_delta <= -payload_report_threshold)
-            tracker.flush();
+        auto & batcher = getThreadLocalBatcher();
+        batcher.pending_delta += delta;
+        if (batcher.pending_delta >= payload_report_threshold || batcher.pending_delta <= -payload_report_threshold)
+            batcher.flush();
     }
 
-    static KVStoreMemoryTracker & getThreadLocalTracker() noexcept
+    static KVStorePayloadDeltaBatcher & getThreadLocalBatcher() noexcept
     {
         // Release Regions during normal execution or explicit shutdown. Keeping Region ownership
         // in thread-local or static storage would make payload accounting depend on destruction order.
-        static thread_local KVStoreMemoryTracker tracker;
-        return tracker;
+        static thread_local KVStorePayloadDeltaBatcher batcher;
+        return batcher;
     }
 
     void flush() noexcept
@@ -60,13 +60,13 @@ public:
 private:
     friend class tests::ScopedKVStoreMemoryTracker;
 
-    KVStoreMemoryTracker() = default;
-    KVStoreMemoryTracker(const KVStoreMemoryTracker &) = delete;
-    KVStoreMemoryTracker & operator=(const KVStoreMemoryTracker &) = delete;
+    KVStorePayloadDeltaBatcher() = default;
+    KVStorePayloadDeltaBatcher(const KVStorePayloadDeltaBatcher &) = delete;
+    KVStorePayloadDeltaBatcher & operator=(const KVStorePayloadDeltaBatcher &) = delete;
 
     // Workers can exit while TiFlash is still running. Flush the remaining delta
     // to prevent accounting errors from accumulating across worker exits.
-    ~KVStoreMemoryTracker() { flush(); }
+    ~KVStorePayloadDeltaBatcher() { flush(); }
 
     // Keep the root tracker alive through the thread-exit flush.
     MemoryTrackerPtr root_tracker = root_of_kvstore_mem_trackers;
