@@ -1207,6 +1207,22 @@ private:
 class WatermarkMetadataService : public tikvpb::Tikv::Service
 {
 public:
+    static String stringKey(const String & name)
+    {
+        WriteBufferFromOwnString key;
+        key.write("m", 1);
+        EncodeBytes(name, key);
+        EncodeUInt<UInt64>('s', key);
+        return key.releaseStr();
+    }
+
+    grpc::Status KvScan(grpc::ServerContext *, const kvrpcpb::ScanRequest *, kvrpcpb::ScanResponse *) override
+    {
+        return grpc::Status::OK; // Empty keyspace at bootstrap.
+    }
+
+    std::function<void(const kvrpcpb::GetRequest &)> after_get;
+
     static String tableKey(DatabaseID db_id, TableID table_id)
     {
         WriteBufferFromOwnString key;
@@ -1250,6 +1266,8 @@ public:
         ++snapshot_reads;
         if (const auto it = current.find(request->key()); it != current.end())
             response->set_value(it->second);
+        if (after_get)
+            after_get(*request);
         return grpc::Status::OK;
     }
 
@@ -1282,6 +1300,116 @@ public:
     std::atomic<UInt64> historical_reads{0};
 };
 } // namespace
+
+class NGramBloomLazyPublicationTest
+    : public SchemaSyncTest
+    , public testing::WithParamInterface<std::tuple<int, int, bool, bool>>
+{
+};
+
+TEST_P(NGramBloomLazyPublicationTest, FirstRegistration)
+try
+{
+    const auto [before, after, partitioned, create_first] = GetParam();
+    auto & mock = MockTiDB::instance();
+    const auto db = mock.newDataBase("lazy");
+    const auto logical = mock.newTable("lazy", "t", ColumnsDescription({{"label", typeFromString("String")}}), 10, "");
+    const auto physical = partitioned ? mock.newPartition(logical, "p0", 20, true) : logical;
+    auto & info = mock.getTableByName("lazy", "t")->table_info;
+    info.replica_info.count = 1;
+    WatermarkMetadataService service;
+    const auto table_key = service.tableKey(db, logical);
+    const auto version_key = service.stringKey("SchemaVersionKey");
+    const auto last_diff = service.stringKey("Diff:4");
+    auto prepare = [&](int version, SchemaActionType type, int size) {
+        info.tiflash_ngram_bloom.clear();
+        if (size)
+            info.tiflash_ngram_bloom = {{info.columns.front().id, static_cast<UInt8>(size)}};
+        service.current[table_key] = info.serialize();
+        service.current[service.stringKey(SchemaGetter::getSchemaDiffKey(version))] = fmt::format(
+            R"({{"version":{},"type":{},"schema_id":{},"table_id":{},"old_schema_id":0,"old_table_id":0}})",
+            version,
+            static_cast<int>(type),
+            db,
+            logical);
+    };
+
+    std::promise<void> captured;
+    std::promise<void> resume;
+    std::atomic<bool> block{false};
+    std::atomic<UInt64> delayed_tso{0};
+    TiDBSchemaSyncer<false, false> syncer(KVClusterPtr(&service.cluster, [](auto *) {}), NullspaceID);
+    std::future<bool> create;
+    service.after_get = [&](const kvrpcpb::GetRequest & request) {
+        const auto & key = request.key();
+        if (key == table_key && block.exchange(false))
+        {
+            // The old snapshot is already in the RPC response, but applyTable has not seen it yet.
+            delayed_tso = request.version();
+            captured.set_value();
+            EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        }
+        else if (key == table_key)
+            EXPECT_GT(request.version(), delayed_tso.load());
+        if (key == last_diff)
+        {
+            // Diff 3 skipped the missing storage. Finish creation before cur_version can advance.
+            resume.set_value();
+            EXPECT_EQ(create.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        }
+    };
+
+    // Bootstrap an empty keyspace, then register the mapping without creating the physical storage.
+    service.current[version_key] = "1";
+    service.current[service.stringKey("Diff:1")] = "1";
+    service.start();
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    prepare(2, SchemaActionType::CreateTable, before);
+    service.current[version_key] = "2";
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    ASSERT_FALSE(global_ctx.getTMTContext().getStorages().get(NullspaceID, physical));
+
+    if (create_first)
+    {
+        ASSERT_TRUE(syncer.syncTableSchema(global_ctx, physical));
+    }
+    else
+    {
+        block = true;
+        create = std::async(std::launch::async, [&] { return syncer.syncTableSchema(global_ctx, physical); });
+        ASSERT_EQ(captured.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    }
+    prepare(3, SchemaActionType::ModifyTiFlashNgramBloom, after);
+    prepare(4, SchemaActionType::None, after);
+    service.current[version_key] = create_first ? "3" : "4";
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    if (!create_first)
+        ASSERT_TRUE(create.get());
+
+    const auto expected = info.getNGramBloomColumns();
+    for (auto id : {physical, logical})
+    {
+        auto storage = std::dynamic_pointer_cast<StorageDeltaMerge>(mustGetSyncedTable(id));
+        ASSERT_TRUE(storage);
+        EXPECT_FALSE(storage->isTombstone());
+        EXPECT_EQ(storage->getTableInfo().getNGramBloomColumns(), expected);
+        EXPECT_EQ(storage->getStore()->getNGramBloomColumns(), expected);
+        EXPECT_EQ(persistedNGramBloomColumns(storage), expected);
+        if (!partitioned)
+            break;
+    }
+}
+CATCH
+
+INSTANTIATE_TEST_CASE_P(
+    ConfigChanges,
+    NGramBloomLazyPublicationTest,
+    testing::Values(
+        std::tuple{3, 0, true, false},
+        std::tuple{0, 3, true, false},
+        std::tuple{3, 2, true, false},
+        std::tuple{3, 0, false, false},
+        std::tuple{3, 0, true, true}));
 
 TEST_F(SchemaWatermarkBoundaryTest, HistoricalMVCCFallbackPublishesLatestSchema)
 {
@@ -2092,6 +2220,124 @@ try
     auto storage = mustGetSyncedTable(id);
     auto lock = storage->lockStructureForShare(getThreadNameAndID());
     EXPECT_EQ(storage->getSchemaSnapshotAndBlockForDecoding(lock, false, true).first->schema_read_tso, 300);
+}
+CATCH
+
+class NGramBloomExchangeReplayTest
+    : public SchemaSyncTest
+    , public testing::WithParamInterface<bool>
+{
+};
+
+TEST_P(NGramBloomExchangeReplayTest, OfflineFlashbackThenCrossDatabaseExchange)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam(), /*cross_database=*/true);
+    if (GetParam())
+    {
+        auto & nt = tables.table("nt");
+        nt.tiflash_ngram_bloom = {{nt.columns.front().id, 2}};
+        tables.replayDDL(tables.incoming);
+    }
+    tables.table("pt").replica_info.count = 0;
+    tables.table("nt").replica_info.count = 0;
+    tables.replayDDL(tables.logical, SchemaActionType::SetTiFlashReplica);
+    tables.replayDDL(tables.incoming, SchemaActionType::SetTiFlashReplica);
+    tables.replayDDL(tables.incoming, SchemaActionType::DropTable);
+    auto storage = mustGetSyncedTable(tables.incoming);
+    ASSERT_TRUE(storage->isTombstone());
+    const auto old_path = getTiFlashDatabase(tables.nt_db)->getTableMetadataPath(storage->getTableName());
+    const auto new_path = getTiFlashDatabase(tables.db)->getTableMetadataPath(storage->getTableName());
+    ASSERT_TRUE(std::filesystem::exists(old_path));
+    ASSERT_FALSE(std::filesystem::exists(new_path));
+
+    // FLASHBACK and EXCHANGE happened offline. The restored partition's file is still in the old database.
+    tables.exchangeInTiDB();
+    tables.mapping.clear();
+    DatabaseInfoCache fresh;
+    SchemaBuilder<MockSchemaGetter, SchemaNameMapper> restore(tables.getter, global_ctx, fresh, tables.mapping);
+    for (auto tso : {300, 400})
+    {
+        tables.getter.read_tso = tso;
+        ASSERT_NO_THROW(restore.syncAllSchema());
+        EXPECT_FALSE(storage->isTombstone());
+        EXPECT_EQ(storage->getDatabaseName(), fmt::format("db_{}", tables.db_id));
+        EXPECT_FALSE(std::filesystem::exists(old_path));
+        EXPECT_TRUE(std::filesystem::exists(new_path));
+        tables.checkAfterExchange(tables.table("pt").tiflash_ngram_bloom, tables.table("nt").tiflash_ngram_bloom);
+    }
+
+    const auto [other, parts] = tables.mock.newPartitionTable(
+        tables.db,
+        "other",
+        ColumnsDescription({{"s", typeFromString("String")}}),
+        50,
+        "",
+        {"p0"});
+    const auto create = tables.mock.getSchemaDiff(tables.mock.getVersion());
+    ASSERT_TRUE(create);
+    restore.applyDiff(*create);
+    EXPECT_FALSE(mustGetSyncedTable(other)->isTombstone());
+    EXPECT_EQ(tables.mapping.findTableIDInPartitionMap(parts.front()), other);
+}
+CATCH
+
+TEST_P(NGramBloomExchangeReplayTest, DropPartitionThenExchange)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, GetParam());
+    const auto removed = tables.mock.newPartition(tables.logical, "p2", 30, true);
+    tables.replayDDL(tables.logical, SchemaActionType::AddTablePartition);
+    ASSERT_TRUE(tables.builder.applyTable(tables.db_id, tables.logical, removed, false));
+    tables.checkConfig(removed, tables.table("pt").tiflash_ngram_bloom);
+
+    // All three diffs see the final snapshot. Only p2 has actually been dropped.
+    tables.mock.dropPartition(tables.db, "pt", removed);
+    const auto exchange = tables.exchangeInTiDB();
+    tables.table("nt").tiflash_ngram_bloom.clear();
+    tables.getter.read_tso = 300;
+    tables.replayDDL(tables.logical, SchemaActionType::DropTablePartition);
+    tables.builder.applyDiff(exchange);
+    if (GetParam())
+        tables.replayDDL(tables.outgoing);
+    EXPECT_TRUE(mustGetSyncedTable(removed)->isTombstone());
+    for (auto id : {tables.outgoing, tables.incoming, tables.unchanged})
+        EXPECT_FALSE(mustGetSyncedTable(id)->isTombstone());
+    tables.checkAfterExchange(tables.table("pt").tiflash_ngram_bloom, {});
+}
+CATCH
+
+INSTANTIATE_TEST_CASE_P(WithAndWithoutConfig, NGramBloomExchangeReplayTest, testing::Bool());
+
+TEST_F(SchemaSyncTest, NGramBloomAddPartitionThenCrossDatabaseExchangeAndUnset)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, true, /*cross_database=*/true);
+    tables.mock.newPartition(tables.logical, "p2", 30, true);
+    const auto exchange = tables.exchangeInTiDB();
+    tables.table("nt").tiflash_ngram_bloom.clear();
+    tables.replayDDL(tables.logical, SchemaActionType::AddTablePartition);
+    tables.builder.applyDiff(exchange);
+    tables.replayDDL(tables.outgoing);
+    const auto storage = mustGetSyncedTable(tables.outgoing);
+    EXPECT_FALSE(storage->isTombstone());
+    EXPECT_EQ(storage->getDatabaseName(), fmt::format("db_{}", tables.nt_db_id));
+    tables.checkAfterExchange(tables.trigram, {});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeDoesNotReviveDroppedTable)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, true);
+    tables.mock.newPartition(tables.logical, "p2", 30, true);
+    const auto exchange = tables.exchangeInTiDB();
+    tables.mock.dropTable(global_ctx, tables.nt_db, "nt", false);
+    tables.replayDDL(tables.logical, SchemaActionType::AddTablePartition);
+    ASSERT_TRUE(mustGetSyncedTable(tables.outgoing)->isTombstone());
+    tables.builder.applyDiff(exchange);
+    EXPECT_TRUE(mustGetSyncedTable(tables.outgoing)->isTombstone());
+    tables.checkConfig(tables.incoming, tables.trigram);
 }
 CATCH
 

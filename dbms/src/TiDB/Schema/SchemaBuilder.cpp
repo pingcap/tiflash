@@ -217,7 +217,11 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
         }
         // Historical metadata may be needed for rename, but cannot establish the current Bloom configuration.
         if (!from_history)
+        {
+            if (!is_partition && !info->isLogicalPartitionTable() && storage->isTombstone())
+                tryRecoverPhysicalTable(database_id, info, "ExchangeTablePartition");
             refreshPhysicalNGramBloomColumns(physical_id, *info);
+        }
     };
     reconcile(partition_database_id, partition_logical_table_id, non_partition_table_id);
     reconcile(non_partition_database_id, partition_physical_table_id, partition_physical_table_id);
@@ -902,13 +906,7 @@ bool SchemaBuilder<Getter, NameMapper>::tryRecoverPhysicalTable(
         commands.emplace_back(std::move(command));
     }
     auto alter_lock = storage->lockForAlter(getThreadNameAndID());
-    storage->updateTombstone(
-        alter_lock,
-        commands,
-        name_mapper.mapDatabaseName(database_id, keyspace_id),
-        *table_info,
-        name_mapper,
-        context);
+    storage->updateTombstone(alter_lock, commands, storage->getDatabaseName(), *table_info, name_mapper, context);
     LOG_INFO(
         log,
         "Create table {} by recover end, database_id={} table_id={} action={}",
@@ -1680,7 +1678,8 @@ bool SchemaBuilder<Getter, NameMapper>::applyTable(
     DatabaseID database_id,
     TableID logical_table_id,
     TableID physical_table_id,
-    bool force)
+    bool force,
+    bool * created)
 {
     // When `force==false`, we get table info without mvcc. So we can detect that whether
     // the table has been renamed to another database or dropped.
@@ -1777,7 +1776,11 @@ bool SchemaBuilder<Getter, NameMapper>::applyTable(
         applyCreateStorageInstance(database_id, table_info, get_by_mvcc, "ApplyTable");
         // Order the first current read even if another request created the storage.
         if (!get_by_mvcc)
+        {
             refreshPhysicalNGramBloomColumns(physical_table_id, *table_info);
+            if (created)
+                *created = true;
+        }
         return true;
     }
 

@@ -63,7 +63,14 @@ public:
       */
     void dropAllSchema();
 
-    bool applyTable(DatabaseID database_id, TableID logical_table_id, TableID physical_table_id, bool force);
+    bool applyTable(
+        DatabaseID database_id,
+        TableID logical_table_id,
+        TableID physical_table_id,
+        bool force,
+        bool * created = nullptr);
+
+    void refreshPhysicalNGramBloomColumns(TableID physical_id, const TiDB::TableInfo & table_info);
 
 private:
     void applyDropDatabase(DatabaseID database_id);
@@ -118,7 +125,6 @@ private:
         const ManageableStoragePtr & storage);
 
     void refreshNGramBloomColumns(const TiDB::TableInfoPtr & table_info);
-    void refreshPhysicalNGramBloomColumns(TableID physical_id, const TiDB::TableInfo & table_info);
     void applySetTiFlashReplica(DatabaseID database_id, TableID table_id);
     void updateTiFlashReplicaNumOnStorage(
         DatabaseID database_id,
