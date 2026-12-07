@@ -30,13 +30,13 @@ public:
         if (delta == 0)
             return;
 
-        auto & tracker = getTracker();
+        auto & tracker = getThreadLocalTracker();
         tracker.pending_delta += delta;
         if (tracker.pending_delta >= payload_report_threshold || tracker.pending_delta <= -payload_report_threshold)
             tracker.flush();
     }
 
-    static KVStoreMemoryTracker & getTracker() noexcept
+    static KVStoreMemoryTracker & getThreadLocalTracker() noexcept
     {
         // Release Regions during normal execution or explicit shutdown. Keeping Region ownership
         // in thread-local or static storage would make payload accounting depend on destruction order.
