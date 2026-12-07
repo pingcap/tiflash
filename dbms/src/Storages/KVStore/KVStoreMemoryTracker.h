@@ -51,7 +51,7 @@ public:
     }
 
 private:
-    static constexpr Int64 payload_report_threshold = 64 * 1024;
+    static constexpr Int64 payload_report_threshold = 128 * 1024;
 
     KVStoreMemoryTracker() = default;
     // Workers can exit while TiFlash is still running. Flush the remaining delta

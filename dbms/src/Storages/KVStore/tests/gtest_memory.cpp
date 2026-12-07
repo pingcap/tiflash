@@ -98,7 +98,7 @@ try
 
     MockRaftStoreProxy::FailCond cond;
     const auto baseline = settledKVStoreMemory();
-    const TiKVValue value(std::string(24 * 1024, 'a'));
+    const TiKVValue value(std::string(48 * 1024, 'a'));
     auto apply = [&](RegionID region_id, HandleID handle) {
         auto [index, term] = proxy_instance->rawWrite(
             region_id,
