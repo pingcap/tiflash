@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/Exception.h>
 #include <Common/Logger.h>
 #include <Common/MemoryTracker.h>
 #include <Debug/MockKVStore/MockSSTGenerator.h>
@@ -45,6 +46,16 @@ namespace DB::tests
 {
 using namespace DB::RecordKVFormat;
 
+static constexpr auto subthreshold_payload_size
+    = static_cast<size_t>(KVStoreMemoryTracker::payload_report_threshold / 3);
+
+static std::string makeValueForPayloadSize(const TiKVKey & key, size_t payload_size)
+{
+    const auto key_size = key.dataSize();
+    RUNTIME_CHECK_MSG(payload_size > key_size, "Payload size {} must exceed key size {}", payload_size, key_size);
+    return std::string(payload_size - key_size, 'a');
+}
+
 static void initKVStoreMemoryMetric()
 {
     root_of_kvstore_mem_trackers->setAmountMetric(CurrentMetrics::MemoryTrackingKVStore);
@@ -60,15 +71,18 @@ TEST(RegionDataMemoryTest, CrossThreadReleaseBeforeAllocationIsReported)
 {
     initKVStoreMemoryMetric();
     const auto baseline = flushLocalAndGetKVStoreMemory();
+    const auto key = genKey(1, 1, 1);
+    const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
     for (int i = 0; i < 3; ++i)
     {
         RegionData data;
-        data.insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue(std::string(40 * 1024, 'a')));
+        data.insert(ColumnFamilyType::Default, TiKVKey::copyFrom(key), TiKVValue::copyFrom(value));
+        EXPECT_EQ(data.dataSize(), subthreshold_payload_size);
         const auto payload = static_cast<Int64>(data.dataSize());
         EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
 
         // The worker exits and submits its negative delta while the allocation is still pending here.
-        std::thread remover([&] { data.remove(ColumnFamilyType::Default, genKey(1, 1, 1)); });
+        std::thread remover([&] { data.remove(ColumnFamilyType::Default, key); });
         remover.join();
         EXPECT_EQ(data.dataSize(), 0);
         EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline - payload);
@@ -83,15 +97,16 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
     initKVStoreMemoryMetric();
     const auto baseline = flushLocalAndGetKVStoreMemory();
     constexpr size_t worker_count = 4;
-    constexpr size_t value_size = 40 * 1024;
+    const auto key = genKey(1, 1, 1);
+    const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
     std::array<std::unique_ptr<RegionData>, worker_count> regions;
     std::array<std::thread, worker_count> workers;
 
     for (size_t i = 0; i < worker_count; ++i)
     {
-        workers[i] = std::thread([&region = regions[i]] {
+        workers[i] = std::thread([&region = regions[i], &key, &value] {
             region = std::make_unique<RegionData>();
-            region->insert(ColumnFamilyType::Default, genKey(1, 1, 1), TiKVValue(std::string(value_size, 'a')));
+            region->insert(ColumnFamilyType::Default, TiKVKey::copyFrom(key), TiKVValue::copyFrom(value));
         });
     }
     for (auto & worker : workers)
@@ -101,7 +116,7 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
     for (const auto & region : regions)
     {
         ASSERT_NE(region, nullptr);
-        ASSERT_GT(region->dataSize(), 0);
+        ASSERT_EQ(region->dataSize(), subthreshold_payload_size);
         total_payload += static_cast<Int64>(region->dataSize());
     }
     // Each producer exits with a pending positive delta. Verify it was submitted before releasing the data.
@@ -165,12 +180,14 @@ try
 
     MockRaftStoreProxy::FailCond cond;
     const auto baseline = flushLocalAndGetKVStoreMemory();
-    const TiKVValue value(std::string(48 * 1024, 'a'));
+    // Cross the threshold on the third apply.
+    constexpr size_t payload_per_apply = subthreshold_payload_size + 1;
     auto apply = [&](RegionID region_id, HandleID handle) {
+        const auto key = genKey(table_id, handle, 1);
         auto [index, term] = proxy_instance->rawWrite(
             region_id,
-            {genKey(table_id, handle, 1)},
-            {value},
+            {key.getStr()},
+            {makeValueForPayloadSize(key, payload_per_apply)},
             {WriteCmdType::Put},
             {ColumnFamilyType::Default});
         proxy_instance->doApply(kvs, tmt, cond, region_id, index);
@@ -178,8 +195,8 @@ try
 
     apply(first_id, 1);
     apply(second_id, 11);
-    ASSERT_GT(first->dataSize(), 0);
-    ASSERT_GT(second->dataSize(), 0);
+    ASSERT_EQ(first->dataSize(), payload_per_apply);
+    ASSERT_EQ(second->dataSize(), payload_per_apply);
     EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
 
     apply(first_id, 2);
@@ -210,7 +227,8 @@ try
     MockSSTReader::getMockSSTData().clear();
     MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
     const auto key = genKey(table_id, 1, 1);
-    const std::string value = "retained";
+    // Ingest briefly tracks the payload in both the temporary and destination Regions.
+    const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
     default_cf.insert_raw(key.getStr(), value);
     default_cf.finish_file();
     default_cf.freeze();
@@ -219,7 +237,7 @@ try
     for (int i = 0; i < 3; ++i)
     {
         kvs.handleIngestSST(region_id, {ssts.data(), ssts.size()}, region->appliedIndex() + 1, 1, tmt);
-        ASSERT_EQ(region->dataSize(), key.dataSize() + value.size());
+        ASSERT_EQ(region->dataSize(), subthreshold_payload_size);
         EXPECT_EQ(root_of_kvstore_mem_trackers->get(), baseline);
         EXPECT_EQ(flushLocalAndGetKVStoreMemory(), baseline + static_cast<Int64>(region->dataSize()));
         region->removeDebug("default", key);

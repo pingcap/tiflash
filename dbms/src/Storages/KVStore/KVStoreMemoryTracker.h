@@ -25,6 +25,8 @@ namespace DB
 class KVStoreMemoryTracker
 {
 public:
+    static constexpr Int64 payload_report_threshold = 128 * 1024;
+
     static void add(Int64 delta) noexcept
     {
         if (delta == 0)
@@ -51,8 +53,6 @@ public:
     }
 
 private:
-    static constexpr Int64 payload_report_threshold = 128 * 1024;
-
     KVStoreMemoryTracker() = default;
     KVStoreMemoryTracker(const KVStoreMemoryTracker &) = delete;
     KVStoreMemoryTracker & operator=(const KVStoreMemoryTracker &) = delete;
