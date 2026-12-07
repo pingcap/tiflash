@@ -78,12 +78,36 @@ candidate pack it probes, then scans the candidate data. For example, probing
 16 packs with 16 KiB bitmaps reads 256 KiB of bitmap payload plus metadata
 and checksum frames. The TiFlash profile events below count this work.
 
-The writer builds a 16 KiB working bitmap, then selects a power-of-two size
-for each covered pack by folding bits. It stops indexing the pack if its
-bitmap is nearly full or the indexed column exceeds 512 KiB of input in the pack. An all-NULL
-pack can use a one-byte empty bitmap. The reader verifies a bounded directory
-and reads only the surviving packs' raw bitmaps. The size limits, cutoff and
-checksums are specified in the [on-disk layout](ngram-bloom-format.md).
+## Configure Stable writers
+
+These TiFlash profile settings control construction for all indexed columns
+on the replica. The example shows the defaults.
+
+```toml
+[profiles.default]
+dt_ngram_bloom_max_pack_input_bytes = 524288
+dt_ngram_bloom_hash_count = 7
+```
+
+Each DMFile writer copies both values at creation. Existing files keep their
+summaries until rewritten. A scan can read packs built with different probe
+counts because each bitmap records its own count.
+
+- `dt_ngram_bloom_max_pack_input_bytes` bounds the sum of uncompressed,
+  non-NULL bytes in one indexed column of one pack. Each value also has an
+  independent 1 MiB limit. With a 2 MiB budget, two 1 MiB values fit, but one
+  value of 1,048,577 bytes exceeds the per-value limit. Exceeding
+  either limit leaves the whole pack uncovered for that column. A zero
+  budget permits only zero input bytes. Raising the budget can increase
+  compaction and snapshot ingestion CPU.
+- `dt_ngram_bloom_hash_count` accepts integers from 1 to 7. It sets the number
+  of bitmap positions per gram. Fewer probes may reduce CPU and delay
+  saturation, but can increase false positives for short patterns. The SQL
+  `GRAM_SIZE` setting independently controls the length of each gram.
+
+The writer starts with a 16 KiB bitmap and folds it to a power-of-two size.
+Nearly saturated bitmaps are discarded. An all-NULL pack can use a one-byte
+empty bitmap. See the [on-disk layout](ngram-bloom-format.md) for details.
 
 ## Existing data and removal
 

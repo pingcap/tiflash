@@ -72,22 +72,28 @@ The resulting gram occupies 42 bits for size 2 or 63 bits for size 3. It applies
 k−1. Bit 0 is the low bit of byte 0. The original LIKE expression evaluates
 the remaining rows.
 
-The writer uses k = 7 and starts with a 16,384-byte working bitmap. After
-completing a pack, it folds the upper half onto the lower half by bitwise OR
+The writer selects k from 1 through 7 (default 7) and starts with a
+16,384-byte working bitmap. After completing a pack, it folds the upper
+half onto the lower half by bitwise OR
 while the resulting density is at most 50%. Each halving maps all the original
 probe positions into the smaller mask and can introduce extra positives. The
 reader probes the stored B and k directly. If the full working bitmap is
 already denser than 50%, the writer retains it at full size while the pack is
-eligible. The SQL index definition uses these construction defaults.
+eligible. The folding density limit stays at 50% for every k.
 
 The builder skips NULL rows. A covered pack containing no grams, including an
-all-NULL pack, stores a one-byte zero bitmap. A pack with more than 512 KiB of non-NULL input in the indexed column
-stays uncovered. The writer checks row lengths before hashing. Invalid UTF-8
-or a working bitmap with at most 808 zero bits also makes the pack uncovered. Construction stops for that pack and its descriptor stores zero parameters and digest. The
-near-saturation cutoff is a writer cost heuristic. At this cutoff the
-independent-bit model for seven probes and 16 distinct missing grams predicts
-at least 50% pass probability. The actual skip rate depends on the workload.
-A column with no covered packs has no summary.
+all-NULL pack, stores a one-byte zero bitmap with the selected k. Before
+hashing, the writer checks the per-column pack input budget (default 512 KiB)
+and the independent 1 MiB limit on each value. Neither limit is used by the
+reader. Exceeding either limit, invalid UTF-8, or near saturation leaves the
+pack uncovered with zero parameters and digest. A column with no covered
+packs has no summary.
+
+For a working bitmap with a fraction `d` of bits set, the independent-bit
+model predicts that 16 distinct missing grams all pass with probability
+`d^(16*k)`. Construction stops as soon as this estimate reaches 50%. This
+leaves 808 zero bits for k = 7 and 1,879 for k = 3. The actual skip rate
+depends on the workload.
 
 ## Bounds and failure handling
 

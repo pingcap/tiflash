@@ -2165,7 +2165,7 @@ std::unique_ptr<DMFileWriter> ngramWriter(
             indexed_columns});
 }
 
-void writeNGramPack(DMFileWriter & writer, const ColumnDefine & label, Int64 start, const Strings & values)
+void writeNGramPack(auto & writer, const ColumnDefine & label, Int64 start, const Strings & values)
 {
     auto block = DMTestEnv::prepareSimpleWriteBlock(start, start + values.size(), false);
     auto column = label.type->createColumn();
@@ -2468,6 +2468,49 @@ try
     EXPECT_TRUE((*packs)[2]);
     const auto like = createLike(Attr{label.name, label.id, label.type}, Field(String("%needle%")), '\\');
     EXPECT_EQ(observeNGramFilter(dbContext(), file, like, 3).used_packs, (std::vector<size_t>{1}));
+}
+CATCH
+
+TEST_F(DMFileMetaV2Test, NGramBloomWriterSettingsSnapshot)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("String"));
+    cols->push_back(label);
+    reload(cols);
+
+    auto context = dbContext();
+    auto & settings = context.getSettingsRef();
+    EXPECT_EQ(settings.dt_ngram_bloom_max_pack_input_bytes.get(), 524288u);
+    EXPECT_EQ(settings.dt_ngram_bloom_hash_count.get(), 7u);
+    for (const auto * invalid : {"0", "8", "4294967299"})
+        EXPECT_THROW(settings.set("dt_ngram_bloom_hash_count", String(invalid)), Exception);
+    EXPECT_EQ(settings.dt_ngram_bloom_hash_count.get(), 7u);
+
+    settings.set("dt_ngram_bloom_max_pack_input_bytes", String("2097152"));
+    settings.set("dt_ngram_bloom_hash_count", String("3"));
+    DMFileBlockOutputStream writer(context, dm_file, *cols, {{label.id, 3}});
+    settings.dt_ngram_bloom_max_pack_input_bytes = 1;
+    settings.dt_ngram_bloom_hash_count = 7;
+    const String value(NGramBloomFilter::MaxValueBytes, 'x');
+    writeNGramPack(writer, label, 0, {value, value}); // Two 1 MiB values exactly fit.
+    writeNGramPack(writer, label, 2, {value + "needle"}); // Single value too large.
+    writeNGramPack(writer, label, 3, {value, value, "needle"}); // Pack too large.
+    writeNGramPack(writer, label, 6, {""});
+    writer.writeSuffix();
+
+    const auto file = restoreDMFile();
+    const auto packs = file->loadNGramBloomFilter(label.id, 3, context.getFileProvider(), nullptr);
+    ASSERT_TRUE(packs);
+    ASSERT_EQ(packs->size(), 4);
+    ASSERT_TRUE((*packs)[0]);
+    EXPECT_EQ((*packs)[0]->params.hash_count, 3u);
+    EXPECT_FALSE((*packs)[1]);
+    EXPECT_FALSE((*packs)[2]);
+    ASSERT_TRUE((*packs)[3]);
+    EXPECT_EQ((*packs)[3]->params.hash_count, 3u);
+    const auto like = createLike(Attr{label.name, label.id, label.type}, Field(String("%needle%")), '\\');
+    EXPECT_EQ(observeNGramFilter(context, file, like, 3).used_packs, (std::vector<size_t>{1, 2}));
 }
 CATCH
 

@@ -25,17 +25,15 @@
 namespace DB::DM
 {
 
-/// Scratch bitmap for building one DMFile pack with seven hash probes.
+/// Scratch bitmap for building one DMFile pack with the writer's chosen probe count.
 struct NGramBloomFilter
 {
-    static constexpr size_t HashCount = 7;
+    static constexpr UInt32 MaxHashCount = 7; // Three bits in the on-disk descriptor.
+    static constexpr UInt32 DefaultHashCount = 7;
     static constexpr size_t Bytes = 16 * 1024;
     static constexpr size_t MaxValueBytes = 1024 * 1024;
-    // At 808 remaining zero bits the independent-bit model gives at least
-    // 50% pass probability even with 16 distinct missing grams and 7 probes.
-    static constexpr size_t NearSaturationZeroBits = 808;
 
-    explicit NGramBloomFilter(UInt8 gram_size_);
+    explicit NGramBloomFilter(UInt8 gram_size_, UInt64 hash_count_ = DefaultHashCount);
     void add(std::string_view value);
     static std::vector<UInt64> compilePattern(std::string_view pattern, char escape, UInt8 gram_size);
     bool mayMatch(const std::vector<UInt64> & grams) const;
@@ -46,6 +44,8 @@ struct NGramBloomFilter
 private:
     friend struct NGramBloomPayload;
     UInt8 gram_size;
+    UInt32 hash_count;
+    UInt32 saturation_bits;
     std::array<UInt8, Bytes> bits{};
     // Construction-only occupancy at the original (unfolded) size.
     UInt32 set_bits = 0;
@@ -54,7 +54,7 @@ private:
 /// Each raw entry records its physical size and the number of probes used to build it.
 struct NGramBloomParameters
 {
-    UInt32 hash_count = NGramBloomFilter::HashCount;
+    UInt32 hash_count = NGramBloomFilter::DefaultHashCount;
     UInt32 logical_bytes = NGramBloomFilter::Bytes;
 
     static bool supports(UInt64 hash_count, UInt64 logical_bytes);

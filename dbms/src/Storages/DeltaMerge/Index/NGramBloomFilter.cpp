@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 
 namespace DB::DM
 {
@@ -74,7 +75,7 @@ UInt32 takeCodepoint(std::string_view & input)
 }
 
 // Double hashing over a power-of-two bitmap. An odd stride visits distinct
-// bits on the first HashCount probes, including when the high hash bits are zero.
+// bits on the first k probes, including when the high hash bits are zero.
 template <typename Visit>
 bool visitBits(UInt64 hash, NGramBloomParameters params, Visit visit)
 {
@@ -102,10 +103,15 @@ bool containsGrams(const std::vector<UInt64> & grams, NGramBloomParameters param
 
 } // namespace
 
-NGramBloomFilter::NGramBloomFilter(UInt8 gram_size_)
+NGramBloomFilter::NGramBloomFilter(UInt8 gram_size_, UInt64 hash_count_)
     : gram_size(gram_size_)
 {
     RUNTIME_CHECK(isSupportedNGramBloomGramSize(gram_size));
+    RUNTIME_CHECK(NGramBloomParameters::supports(hash_count_, Bytes));
+    hash_count = static_cast<UInt32>(hash_count_);
+    // Stop when even 16 distinct absent grams pass with probability >= 1/2
+    // in the independent-bit model: (set_bits / total_bits)^(16 * k) >= 1/2.
+    saturation_bits = static_cast<UInt32>(std::ceil(default_bit_count * std::exp2(-1.0 / (16 * hash_count))));
 }
 
 void NGramBloomFilter::add(std::string_view value)
@@ -129,13 +135,13 @@ void NGramBloomFilter::add(std::string_view value)
             return;
         }
         window.push(codepoint, [&](UInt64 hash) {
-            visitBits(hash, {}, [&](UInt32 bit) {
+            visitBits(hash, {hash_count, Bytes}, [&](UInt32 bit) {
                 const auto byte = bit / 8;
                 const auto mask = bitMask(bit);
                 if ((bits[byte] & mask) == 0)
                 {
                     bits[byte] |= mask;
-                    if (++set_bits == default_bit_count - NearSaturationZeroBits)
+                    if (++set_bits == saturation_bits)
                     {
                         covered = false;
                         return false;
@@ -189,12 +195,12 @@ bool NGramBloomFilter::mayMatch(const std::vector<UInt64> & grams) const
     if (!covered)
         return true;
 
-    return containsGrams(grams, {}, [&](UInt32 bit) { return (bits[bit / 8] & bitMask(bit)) != 0; });
+    return containsGrams(grams, {hash_count, Bytes}, [&](UInt32 bit) { return (bits[bit / 8] & bitMask(bit)) != 0; });
 }
 
 bool NGramBloomParameters::supports(UInt64 hash_count, UInt64 logical_bytes)
 {
-    return hash_count >= 1 && hash_count <= NGramBloomFilter::HashCount && std::has_single_bit(logical_bytes)
+    return hash_count >= 1 && hash_count <= NGramBloomFilter::MaxHashCount && std::has_single_bit(logical_bytes)
         && logical_bytes <= NGramBloomFilter::Bytes;
 }
 
@@ -217,7 +223,7 @@ NGramBloomPayload NGramBloomPayload::encode(const NGramBloomFilter & filter)
 {
     RUNTIME_CHECK(filter.covered);
     if (filter.set_bits == 0)
-        return {{NGramBloomFilter::HashCount, 1}, {0}};
+        return {{filter.hash_count, 1}, {0}};
 
     // With a power-of-two mask each pair of positions separated by half the
     // original bit count maps to the same folded bit. Density cannot decrease
@@ -245,7 +251,7 @@ NGramBloomPayload NGramBloomPayload::encode(const NGramBloomFilter & filter)
         }
     }
     // The DMFile writer retains these vectors until finalization. Allocate only the selected size.
-    return {{NGramBloomFilter::HashCount, size}, {data, data + size}};
+    return {{filter.hash_count, size}, {data, data + size}};
 }
 
 bool NGramBloomPayload::isValid() const

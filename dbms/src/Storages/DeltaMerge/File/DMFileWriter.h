@@ -126,18 +126,26 @@ public:
         size_t min_compress_block_size{};
         size_t max_compress_block_size{};
         NGramBloomColumnSizes ngram_bloom_columns;
+        UInt64 ngram_bloom_max_pack_input_bytes;
+        UInt64 ngram_bloom_hash_count;
 
-        Options() = default;
+        Options()
+            : Options({}, 0, 0)
+        {}
 
         Options(
             CompressionSettings compression_settings_,
             size_t min_compress_block_size_,
             size_t max_compress_block_size_,
-            NGramBloomColumnSizes ngram_bloom_columns_ = {})
+            NGramBloomColumnSizes ngram_bloom_columns_ = {},
+            UInt64 ngram_bloom_max_pack_input_bytes_ = 524288,
+            UInt64 ngram_bloom_hash_count_ = NGramBloomFilter::DefaultHashCount)
             : compression_settings(compression_settings_)
             , min_compress_block_size(min_compress_block_size_)
             , max_compress_block_size(max_compress_block_size_)
             , ngram_bloom_columns(std::move(ngram_bloom_columns_))
+            , ngram_bloom_max_pack_input_bytes(ngram_bloom_max_pack_input_bytes_)
+            , ngram_bloom_hash_count(ngram_bloom_hash_count_)
         {}
 
         Options(const Options & from) = default;

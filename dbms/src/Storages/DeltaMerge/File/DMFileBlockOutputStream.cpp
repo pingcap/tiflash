@@ -33,7 +33,9 @@ DMFileBlockOutputStream::DMFileBlockOutputStream(
                   context.getSettingsRef().dt_compression_level),
               context.getSettingsRef().min_compress_block_size,
               context.getSettingsRef().max_compress_block_size,
-              std::move(ngram_columns)})
+              std::move(ngram_columns),
+              context.getSettingsRef().dt_ngram_bloom_max_pack_input_bytes,
+              context.getSettingsRef().dt_ngram_bloom_hash_count})
 {}
 
 } // namespace DB::DM

@@ -4265,9 +4265,9 @@ try
         in->readSuffix();
         std::sort(keys.begin(), keys.end());
         if (pruned)
-            EXPECT_GT(stats->rs_pack_filter_none.load(), 0);
+            EXPECT_GT(stats->ngram_skipped_packs.load(), 0);
         else
-            EXPECT_EQ(stats->rs_pack_filter_none.load(), 0);
+            EXPECT_EQ(stats->ngram_skipped_packs.load(), 0);
         return keys;
     };
     Strings labels(128, "ordinary");
@@ -4283,6 +4283,33 @@ try
     EXPECT_EQ(scan(10, false), (std::vector<Int64>{0, 17}));
     // Manual compaction can populate the index even with no new writes.
     ASSERT_TRUE(store->mergeDeltaAll(*db_context));
+    EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
+
+    // Keep the first match in the original k=7 file and rewrite only the second segment with k=3.
+    {
+        auto dm_context = store->newDMContext(*db_context, settings);
+        const auto original = store->segments.begin()->second;
+        const auto [left, right] = store->segmentSplit(
+            *dm_context,
+            original,
+            DeltaMergeStore::SegmentSplitReason::ForegroundWrite,
+            RowKeyRange::fromHandleRange(HandleRange{0, 17}).end,
+            DeltaMergeStore::SegmentSplitMode::Logical);
+        ASSERT_TRUE(left && right);
+        auto writer_context = *db_context;
+        writer_context.setGlobalContext(writer_context);
+        writer_context.getSettingsRef().dt_ngram_bloom_hash_count = 3;
+        ASSERT_TRUE(store->mergeDeltaBySegment(writer_context, right->getRowKeyRange().start));
+        ASSERT_EQ(store->segments.size(), 2);
+        for (const auto & [_, segment] : store->segments)
+        {
+            const auto & files = segment->getStable()->getDMFiles();
+            ASSERT_EQ(files.size(), 1);
+            const auto packs = files.front()->loadNGramBloomFilter(label.id, 2, db_context->getFileProvider(), nullptr);
+            ASSERT_TRUE(packs && !packs->empty() && packs->front());
+            EXPECT_EQ(packs->front()->params.hash_count, segment == left ? 7u : 3u);
+        }
+    }
     EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
 
     // The newer Delta versions shadow matches in Stable. Delta can also introduce matches

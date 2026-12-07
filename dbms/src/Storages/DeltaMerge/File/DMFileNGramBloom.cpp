@@ -47,7 +47,6 @@ constexpr size_t header_size = 35;
 // Pack count is a wire limit. Separate byte budgets bound the resident bitmaps,
 // the directory and the materialized (checksum-framed) subfile.
 constexpr size_t max_packs = std::numeric_limits<UInt16>::max();
-constexpr size_t max_pack_input_bytes = 512 * 1024;
 constexpr size_t max_directory_bytes = 1024 * 1024;
 constexpr size_t max_payload_bytes = 16 * 1024 * 1024;
 constexpr size_t max_subfile_bytes = 32 * 1024 * 1024;
@@ -309,18 +308,18 @@ void DMFileWriter::addNGramBloomPack(ColId col_id, const IColumn & column)
         return;
     // Check row lengths before hashing so even a low-entropy pack that never
     // saturates the bitmap costs only a size scan when it exceeds the budget.
-    size_t remaining = max_pack_input_bytes;
+    auto remaining = options.ngram_bloom_max_pack_input_bytes;
     for (size_t row = 0; row < column.size(); ++row)
     {
         if (column.isNullAt(row))
             continue;
         const auto bytes = column.getDataAt(row).size;
-        if (bytes > remaining)
+        if (bytes > remaining || bytes > NGramBloomFilter::MaxValueBytes)
             return;
         remaining -= bytes;
     }
 
-    NGramBloomFilter scratch(index.gram_size);
+    NGramBloomFilter scratch(index.gram_size, options.ngram_bloom_hash_count);
     for (size_t row = 0; row < column.size() && scratch.covered; ++row)
         if (!column.isNullAt(row))
             scratch.add(column.getDataAt(row).toStringView());

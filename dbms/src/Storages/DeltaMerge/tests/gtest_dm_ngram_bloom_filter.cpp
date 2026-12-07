@@ -182,12 +182,18 @@ TEST(NGramBloomFilterTest, BoundedWork)
     EXPECT_TRUE(compileTrigrams(std::string(8192, 'a') + "\xff").empty());
 }
 
-TEST(NGramBloomFilterTest, NearSaturationStopsConstruction)
+class NGramBloomProbeCountTest : public ::testing::TestWithParam<UInt32>
 {
-    NGramBloomFilter filter(3);
+};
+
+INSTANTIATE_TEST_CASE_P(All, NGramBloomProbeCountTest, ::testing::Range(1u, 8u));
+
+TEST_P(NGramBloomProbeCountTest, NearSaturationStopsConstruction)
+{
+    NGramBloomFilter filter(3, GetParam());
     std::mt19937_64 random(11390);
     // Stop within the row that crosses the density limit; later rows cannot lower occupancy.
-    for (size_t row = 0; row < 8192 && filter.covered; ++row)
+    for (size_t row = 0; row < 16384 && filter.covered; ++row)
     {
         String value;
         for (size_t i = 0; i < 64; ++i)
@@ -203,7 +209,8 @@ TEST(NGramBloomFilterTest, NearSaturationStopsConstruction)
     size_t zero_bits = 0;
     for (auto byte : filter.bitmap())
         zero_bits += 8 - std::popcount(byte);
-    EXPECT_EQ(zero_bits, 808u);
+    constexpr std::array<size_t, 7> expected_zero_bits{5557, 2808, 1879, 1411, 1130, 942, 808};
+    EXPECT_EQ(zero_bits, expected_zero_bits[GetParam() - 1]);
     EXPECT_ANY_THROW(NGramBloomPayload::encode(filter));
 
     // The builder must remain disabled, including for later matching rows and
@@ -218,9 +225,9 @@ TEST(NGramBloomFilterTest, NearSaturationStopsConstruction)
     EXPECT_TRUE(filter.mayMatch(compileTrigrams("%guaranteed absent phrase%")));
 }
 
-TEST(NGramBloomFilterTest, FoldingUsesSmallestAcceptableBitmap)
+TEST_P(NGramBloomProbeCountTest, FoldingUsesSmallestAcceptableBitmap)
 {
-    NGramBloomFilter filter(3);
+    NGramBloomFilter filter(3, GetParam());
     filter.add("ab");
     auto empty = NGramBloomPayload::encode(filter);
     ASSERT_TRUE(empty.isValid());
@@ -251,9 +258,10 @@ TEST(NGramBloomFilterTest, FoldingUsesSmallestAcceptableBitmap)
         ASSERT_TRUE(filter.covered);
         auto payload = NGramBloomPayload::encode(filter);
         ASSERT_TRUE(payload.isValid());
-        ASSERT_EQ(payload.params.hash_count, NGramBloomFilter::HashCount);
+        ASSERT_EQ(payload.params.hash_count, GetParam());
         ASSERT_GE(payload.bytes.size(), last_size);
         last_size = payload.bytes.size();
+        EXPECT_TRUE(filter.mayMatch(compileTrigrams("abc")));
         EXPECT_TRUE(payload.mayMatch(compileTrigrams("abc")));
         if (!value.empty())
             EXPECT_TRUE(payload.mayMatch(compileTrigrams(value)));
@@ -280,6 +288,9 @@ TEST(NGramBloomFilterTest, FoldingUsesSmallestAcceptableBitmap)
 
 TEST(NGramBloomFilterTest, ValidatesEntryParametersAndRawPayload)
 {
+    EXPECT_ANY_THROW(NGramBloomFilter(3, 0));
+    EXPECT_ANY_THROW(NGramBloomFilter(3, 8));
+    EXPECT_ANY_THROW(NGramBloomFilter(3, (UInt64{1} << 32) + 3));
     size_t supported = 0;
     for (unsigned packed = 0; packed <= 255; ++packed)
     {
