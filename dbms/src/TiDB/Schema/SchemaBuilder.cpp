@@ -45,6 +45,7 @@
 #include <common/logger_useful.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <any>
 #include <boost/algorithm/string/join.hpp>
 #include <magic_enum.hpp>
@@ -180,72 +181,45 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
         partition_logical_table_id,
         partition_physical_table_id);
 
-    if (non_partition_database_id != partition_database_id)
-    {
-        // Rename old non-partition table belonging new database. Now it should be belong to
-        // the database of partition table.
-        auto & tmt_context = context.getTMTContext();
-        do
+    // Earlier index diffs read the final snapshot, but may have seen the pre-exchange ID map.
+    // Reconcile only the two existing storages, using the same reads for cross-database renames.
+    const bool cross_database = non_partition_database_id != partition_database_id;
+    auto reconcile = [&](DatabaseID database_id, TableID logical_id, TableID physical_id) {
+        auto storage = context.getTMTContext().getStorages().get(keyspace_id, physical_id);
+        if (!storage)
+            return;
+
+        TableInfoPtr info;
+        bool from_history = false;
+        if (cross_database)
+            std::tie(info, from_history) = getter.getTableInfoAndCheckMvcc(database_id, logical_id);
+        else
+            info = getter.getTableInfo(database_id, logical_id, /*try_mvcc=*/false);
+        if (!info)
+            return;
+
+        // A later exchange in this batch may already have moved this ID out of the partitioned table.
+        const bool is_partition = physical_id != logical_id;
+        if (is_partition)
         {
-            // skip if the instance is not created
-            auto storage = tmt_context.getStorages().get(keyspace_id, non_partition_table_id);
-            if (storage == nullptr)
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: non_partition_table instance is not created in TiFlash"
-                    ", rename is ignored, table_id={}",
-                    non_partition_table_id);
-                break;
-            }
+            const auto & defs = info->partition.definitions;
+            if (!info->isLogicalPartitionTable()
+                || std::ranges::find(defs, physical_id, &PartitionDefinition::id) == defs.end())
+                return;
+        }
 
-            auto new_table_info = getter.getTableInfo(partition_database_id, partition_logical_table_id);
-            if (unlikely(new_table_info == nullptr))
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: part_logical_table table is not exist in TiKV, rename is ignored,"
-                    " table_id={}",
-                    partition_logical_table_id);
-                break;
-            }
-
-            String new_db_display_name = tryGetDatabaseDisplayNameFromLocal(partition_database_id);
-            auto part_table_info = new_table_info->producePartitionTableInfo(non_partition_table_id, name_mapper);
-            applyRenamePhysicalTable(partition_database_id, new_db_display_name, *part_table_info, storage);
-        } while (false);
-
-        // Rename the exchanged partition table belonging new database. Now it should belong to
-        // the database of non-partition table
-        do
+        if (cross_database || storage->getDatabaseName() != name_mapper.mapDatabaseName(database_id, keyspace_id))
         {
-            // skip if the instance is not created
-            auto storage = tmt_context.getStorages().get(keyspace_id, partition_physical_table_id);
-            if (storage == nullptr)
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: partition_physical_table instance is not created in TiFlash"
-                    ", rename is ignored, table_id={}",
-                    partition_physical_table_id);
-                break;
-            }
-
-            auto new_table_info = getter.getTableInfo(non_partition_database_id, partition_physical_table_id);
-            if (unlikely(new_table_info == nullptr))
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: partition_physical_table is not exist in TiKV, rename is ignored,"
-                    " table_id={}",
-                    partition_physical_table_id);
-                break;
-            }
-
-            String new_db_display_name = tryGetDatabaseDisplayNameFromLocal(non_partition_database_id);
-            applyRenamePhysicalTable(non_partition_database_id, new_db_display_name, *new_table_info, storage);
-        } while (false);
-    }
+            if (is_partition)
+                info = info->producePartitionTableInfo(physical_id, name_mapper);
+            applyRenamePhysicalTable(database_id, tryGetDatabaseDisplayNameFromLocal(database_id), *info, storage);
+        }
+        // Historical metadata may be needed for rename, but cannot establish the current index definition.
+        if (!from_history)
+            refreshPhysicalNGramBloomIndexes(physical_id, *info);
+    };
+    reconcile(partition_database_id, partition_logical_table_id, non_partition_table_id);
+    reconcile(non_partition_database_id, partition_physical_table_id, partition_physical_table_id);
 
     LOG_INFO(
         log,
@@ -415,9 +389,20 @@ void SchemaBuilder<Getter, NameMapper>::refreshPhysicalNGramBloomIndexes(
     if (!storage)
         return;
     auto lock = storage->lockForAlter(getThreadNameAndID());
-    // During EXCHANGE PARTITION the remote partition may still be a different local table.
-    const auto owner = physical_id == table_info.id ? table_info.belonging_table_id : table_info.id;
-    if (!storage->isTombstone() && storage->getTableInfo().belonging_table_id == owner)
+    if (storage->isTombstone())
+        return;
+
+    // EXCHANGE changes the mapping without rewriting the storage's cached belonging_table_id.
+    const auto [found, _, logical_id] = table_id_map.findDatabaseIDAndLogicalTableID(physical_id);
+    auto owner = found ? logical_id : table_id_map.findTableIDInPartitionMap(physical_id);
+    if (owner == InvalidTableID)
+        owner = storage->getTableInfo().belonging_table_id; // Lazy creation before registration.
+    if (owner == InvalidTableID)
+        owner = physical_id;
+    // A lazy applyTable supplies a physical TableInfo, while index DDL supplies the logical one.
+    const auto expected
+        = table_info.belonging_table_id == InvalidTableID ? table_info.id : table_info.belonging_table_id;
+    if (owner == expected)
         storage->alterNGramBloomIndexes(lock, table_info, context, getter.read_tso);
 }
 
@@ -1448,6 +1433,9 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                     continue;
                 }
 
+                // A full reload can start with the opposite role left over from a missed exchange.
+                if (table_id_map.findTableIDInPartitionMap(table_info->id) != InvalidTableID)
+                    table_id_map.erase(table_info->id);
                 table_id_map.emplaceTableID(table_info->id, db_info->id);
                 LOG_DEBUG(
                     log,
@@ -1460,7 +1448,6 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                 // sent to TiFlash, TiFlash can create the instance by `applyTable` with force==true in the
                 // related process.
                 applyCreateStorageInstance(db_info->id, table_info, false, "SyncAllSchema");
-                refreshNGramBloomIndexes(table_info);
                 if (table_info->isLogicalPartitionTable())
                 {
                     for (const auto & part_def : table_info->partition.definitions)
@@ -1472,8 +1459,11 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                             table_info->id,
                             part_def.id);
                         table_id_map.emplacePartitionTableID(part_def.id, table_info->id);
+                        if (table_id_map.tableIDInDatabaseIdMap(part_def.id))
+                            table_id_map.eraseFromTableIDToDatabaseID(part_def.id);
                     }
                 }
+                refreshNGramBloomIndexes(table_info);
             }
         };
         sync_all_schema_wait_group->schedule(task);

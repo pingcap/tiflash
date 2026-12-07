@@ -1934,6 +1934,208 @@ try
 }
 CATCH
 
+struct NGramBloomExchange
+{
+    NGramBloomExchange(SchemaSyncTest & test_, Context & context_, bool indexed, bool cross_database = false)
+        : test(test_)
+        , context(context_)
+        , nt_db(cross_database ? "other_db" : db)
+        , builder(getter, context, databases, mapping)
+    {
+        db_id = mock.newDataBase(db);
+        nt_db_id = cross_database ? mock.newDataBase(nt_db) : db_id;
+        const auto columns = ColumnsDescription({{"label", typeFromString("String")}});
+        incoming = mock.newTable(nt_db, "nt", columns, 10, "");
+        logical = mock.newTable(db, "pt", columns, 10, "");
+        outgoing = mock.newPartition(logical, "p0", 10, true);
+        unchanged = mock.newPartition(logical, "p1", 10, true);
+        for (const auto * name : {"pt", "nt"})
+        {
+            auto & info = table(name);
+            info.replica_info.count = 1;
+            if (indexed)
+                info.index_infos.push_back(test.makeNGramBloomIndex(info, 0));
+        }
+        trigram = {{table("pt").columns.front().id, 3}};
+
+        getter.read_tso = 100;
+        builder.syncAllSchema();
+        for (auto id : {outgoing, unchanged})
+            EXPECT_TRUE(builder.applyTable(db_id, logical, id, false));
+        // Open every writer before the exchange so a lazy initialization cannot hide stale state.
+        for (auto id : {logical, incoming, outgoing, unchanged})
+            checkIndex(id, indexed ? trigram : NGramBloomColumnSizes{});
+        getter.read_tso = 200;
+    }
+
+    TiDB::TableInfo & table(const String & name)
+    {
+        return mock.getTableByName(name == "nt" ? nt_db : db, name)->table_info;
+    }
+
+    // Change only the upstream snapshot. The caller controls the order in which TiFlash replays its diffs.
+    SchemaDiff exchangeInTiDB()
+    {
+        auto standalone = table("nt");
+        mock.dropTable(context, nt_db, "nt", false);
+        standalone.id = outgoing;
+        mock.addTable(nt_db, std::move(standalone));
+        table("pt").partition.definitions.front().id = incoming;
+
+        SchemaDiff diff{};
+        diff.type = SchemaActionType::ExchangeTablePartition;
+        diff.schema_id = nt_db_id;
+        diff.old_schema_id = nt_db_id;
+        diff.old_table_id = incoming;
+        diff.table_id = outgoing;
+        auto & affected = diff.affected_opts.emplace_back();
+        affected.schema_id = db_id;
+        affected.table_id = logical;
+        return diff;
+    }
+
+    void replayIndexDDL(TableID id, SchemaActionType action)
+    {
+        SchemaDiff diff{};
+        diff.type = action;
+        diff.schema_id = id == logical ? db_id : nt_db_id;
+        diff.table_id = id;
+        builder.applyDiff(diff);
+    }
+
+    void checkIndex(TableID id, const NGramBloomColumnSizes & expected)
+    {
+        SCOPED_TRACE(id);
+        auto storage = std::static_pointer_cast<StorageDeltaMerge>(test.mustGetSyncedTable(id));
+        EXPECT_EQ(storage->getTableInfo().getNGramBloomColumns(), expected);
+        EXPECT_EQ(storage->getStore()->getNGramBloomColumns(), expected);
+        EXPECT_EQ(test.persistedNGramBloomColumns(storage), expected);
+    }
+
+    void checkAfterExchange(const NGramBloomColumnSizes & partitioned, const NGramBloomColumnSizes & standalone)
+    {
+        for (auto id : {logical, incoming, unchanged})
+        {
+            EXPECT_EQ(mapping.findDatabaseIDAndLogicalTableID(id), std::make_tuple(true, db_id, logical));
+            checkIndex(id, partitioned);
+        }
+        EXPECT_EQ(mapping.findDatabaseIDAndLogicalTableID(outgoing), std::make_tuple(true, nt_db_id, outgoing));
+        checkIndex(outgoing, standalone);
+    }
+
+    SchemaSyncTest & test;
+    Context & context;
+    MockTiDB & mock = MockTiDB::instance();
+    const String db = "ngram_exchange";
+    const String nt_db;
+    DatabaseID nt_db_id;
+    DatabaseID db_id;
+    TableID logical;
+    TableID incoming; // nt becomes pt.p0
+    TableID outgoing; // pt.p0 becomes nt
+    TableID unchanged; // pt.p1
+    NGramBloomColumnSizes trigram;
+    MockSchemaGetter getter;
+    DatabaseInfoCache databases;
+    TableIDMap mapping{Logger::get()};
+    SchemaBuilder<MockSchemaGetter, SchemaNameMapper> builder;
+};
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeThenDropIndex)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*indexed=*/true);
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.table("pt").index_infos.clear();
+    tables.getter.read_tso = 300;
+    tables.replayIndexDDL(tables.logical, SchemaActionType::DropIndex);
+    tables.checkAfterExchange({}, tables.trigram);
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeThenAddIndex)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*indexed=*/false);
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    auto & pt = tables.table("pt");
+    pt.index_infos.push_back(makeNGramBloomIndex(pt, 0));
+    tables.getter.read_tso = 300;
+    tables.replayIndexDDL(tables.logical, SchemaActionType::AddNGramBloomIndex);
+    tables.checkAfterExchange(tables.trigram, {});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeAfterBothDropsInOneBatch)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*indexed=*/true);
+    tables.table("nt").index_infos.clear();
+    tables.table("pt").index_infos.clear();
+    const auto exchange = tables.exchangeInTiDB();
+    // All three diffs share the final snapshot, in which the original standalone ID is already a partition.
+    tables.replayIndexDDL(tables.incoming, SchemaActionType::DropIndex);
+    tables.replayIndexDDL(tables.logical, SchemaActionType::DropIndex);
+    // The final partition list is ahead of the local mapping. Do not publish to the standalone table yet.
+    tables.checkIndex(tables.incoming, tables.trigram);
+    tables.builder.applyDiff(exchange);
+    tables.checkAfterExchange({}, {});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeTwiceAcrossDatabasesInOneBatch)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*indexed=*/true, /*cross_database=*/true);
+    const auto first = tables.exchangeInTiDB();
+    std::swap(tables.incoming, tables.outgoing);
+    const auto second = tables.exchangeInTiDB();
+    tables.table("pt").index_infos.clear();
+
+    // The first exchange's incoming partition is already back in the other database in this snapshot.
+    tables.builder.applyDiff(first);
+    tables.checkIndex(tables.outgoing, tables.trigram);
+    tables.builder.applyDiff(second);
+    tables.replayIndexDDL(tables.logical, SchemaActionType::DropIndex);
+    tables.checkAfterExchange({}, tables.trigram);
+    EXPECT_TRUE(getTiFlashDatabase(tables.nt_db)
+                    ->isTableExist(global_ctx, mustGetSyncedTable(tables.outgoing)->getTableName()));
+    EXPECT_TRUE(
+        getTiFlashDatabase(tables.db)->isTableExist(global_ctx, mustGetSyncedTable(tables.incoming)->getTableName()));
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeColdFullSync)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*indexed=*/true);
+    tables.builder.applyDiff(tables.exchangeInTiDB());
+    ASSERT_EQ(mustGetSyncedTable(tables.incoming)->getTableInfo().belonging_table_id, InvalidTableID);
+    ASSERT_EQ(mustGetSyncedTable(tables.outgoing)->getTableInfo().belonging_table_id, tables.logical);
+
+    // Both writers still use trigrams. The cold sync must resolve each ID against its new owner.
+    tables.table("pt").index_infos.clear();
+    auto & nt = tables.table("nt");
+    nt.index_infos.front().ngram_gram_size = 2;
+    tables.getter.read_tso = 300;
+    tables.mapping.clear();
+    tables.builder.syncAllSchema();
+    tables.checkAfterExchange({}, {{nt.columns.front().id, 2}});
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomExchangeFullSyncWithOldMapping)
+try
+{
+    NGramBloomExchange tables(*this, global_ctx, /*indexed=*/true);
+    tables.exchangeInTiDB();
+    tables.table("pt").index_infos.clear();
+    tables.builder.syncAllSchema();
+    tables.checkAfterExchange({}, tables.trigram);
+    EXPECT_EQ(tables.mapping.findTableIDInPartitionMap(tables.outgoing), InvalidTableID);
+}
+CATCH
+
 TEST_F(SchemaSyncTest, NGramBloomIndexDropWithPartitionDDL)
 try
 {
