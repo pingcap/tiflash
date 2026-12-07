@@ -702,6 +702,8 @@ try
             // No extra read, otherwise mergeDataFrom will also fire.
             ASSERT_EQ(res.stats.write_cf_keys + 1, res.stats.default_cf_keys);
             ASSERT_EQ(res.stats.parallels, 4);
+            // Check that the uncommitted row survives the merge. Tracker accounting is covered
+            // by RegionDataMemoryTest.MergeTracksPayloadFromAnotherThread.
             auto uncommitted_key = RecordKVFormat::genKey(table_id, uncommitted, 111);
             ASSERT_EQ(kvr1->dataSize(), uncommitted_key.dataSize() + value_default.size());
         }

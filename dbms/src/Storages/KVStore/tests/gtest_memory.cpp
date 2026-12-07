@@ -226,6 +226,32 @@ TEST(RegionDataMemoryTest, MoveTransfersPayloadAccounting)
     EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline);
 }
 
+TEST(RegionDataMemoryTest, MergeTracksPayloadFromAnotherThread)
+{
+    const ScopedKVStoreMemoryTracker memory;
+    const auto key = genKey(1, 1, 1);
+    const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
+    constexpr auto payload = static_cast<Int64>(subthreshold_payload_size);
+
+    {
+        RegionData destination;
+        auto source = std::make_unique<RegionData>();
+        std::thread([&] {
+            memory.bindWorkerThread();
+            source->insert(ColumnFamilyType::Default, TiKVKey::copyFrom(key), TiKVValue::copyFrom(value));
+        }).join();
+        ASSERT_EQ(source->dataSize(), subthreshold_payload_size);
+        EXPECT_EQ(memory.get(), payload);
+
+        // As in parallel prehandle, the merge copies entries while the worker's Region still owns them.
+        destination.mergeFrom(*source);
+        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), 2 * payload);
+        source.reset();
+        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), payload);
+    }
+    EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), 0);
+}
+
 TEST_F(RegionKVStoreTest, BatchesPayloadAcrossRaftApplies)
 try
 {
