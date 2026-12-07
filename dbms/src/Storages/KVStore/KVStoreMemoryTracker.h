@@ -33,16 +33,8 @@ public:
         auto & tracker = getTracker();
         tracker.pending_delta += delta;
         if (tracker.pending_delta >= payload_report_threshold || tracker.pending_delta <= -payload_report_threshold)
-            tracker.flushPendingDelta();
+            tracker.flush();
     }
-
-    static void flush() noexcept { getTracker().flushPendingDelta(); }
-
-private:
-    static constexpr Int64 payload_report_threshold = 64 * 1024;
-
-    KVStoreMemoryTracker() = default;
-    ~KVStoreMemoryTracker() { flushPendingDelta(); }
 
     static KVStoreMemoryTracker & getTracker() noexcept
     {
@@ -52,11 +44,19 @@ private:
         return tracker;
     }
 
-    void flushPendingDelta() noexcept
+    void flush() noexcept
     {
         if (pending_delta != 0)
             root_tracker->addSignedDelta(std::exchange(pending_delta, 0));
     }
+
+private:
+    static constexpr Int64 payload_report_threshold = 64 * 1024;
+
+    KVStoreMemoryTracker() = default;
+    // Workers can exit while TiFlash is still running. Flush the remaining delta
+    // to prevent accounting errors from accumulating across worker exits.
+    ~KVStoreMemoryTracker() { flush(); }
 
     // Keep the root tracker alive through the thread-exit flush.
     const MemoryTrackerPtr root_tracker = root_of_kvstore_mem_trackers;

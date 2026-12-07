@@ -50,7 +50,7 @@ static void initKVStoreMemoryMetric()
 
 static Int64 settledKVStoreMemory()
 {
-    KVStoreMemoryTracker::flush();
+    KVStoreMemoryTracker::getTracker().flush();
     return root_of_kvstore_mem_trackers->get();
 }
 
