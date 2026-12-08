@@ -16,9 +16,12 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/FFI/ColumnFamily.h>
+#include <Storages/KVStore/KVStorePayloadDeltaBatcher.h>
 #include <Storages/KVStore/MultiRaft/RegionData.h>
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 #include <Storages/KVStore/TiKVHelpers/DecodedLockCFValue.h>
+
+#include <utility>
 
 namespace DB
 {
@@ -30,18 +33,11 @@ extern const int ILLFORMAT_RAFT_ROW;
 
 void RegionData::recordMemChange(const RegionDataMemDiff & delta)
 {
-    if (delta.payload > 0)
-    {
-        root_of_kvstore_mem_trackers->alloc(delta.payload, false);
-    }
-    else if (delta.payload < 0)
-    {
-        root_of_kvstore_mem_trackers->free(-delta.payload);
-    }
-    // A region splits and merges, but its derived region all belong to the same table.
-    // So we can summarize here rather than `updateMemoryUsage`.
+    // Only track the payload size. Excluding the decoded data size.
+    KVStorePayloadDeltaBatcher::add(delta.payload);
     if (region_table_ctx)
     {
+        // Add both payload and decoded size to the table_ctx total.
         region_table_ctx->table_size += delta.total();
     }
 }
@@ -256,11 +252,14 @@ std::shared_ptr<const TiKVValue> RegionData::getLockByKey(const TiKVKey & key) c
 
 void RegionData::splitInto(const RegionRange & range, RegionData & new_region_data)
 {
+    // Bind the child while it is empty, so this adds zero to the shared table_size.
+    new_region_data.setRegionTableCtx(region_table_ctx);
     RegionDataMemDiff size_changed;
     size_changed.add(default_cf.splitInto(range, new_region_data.default_cf));
     size_changed.add(write_cf.splitInto(range, new_region_data.write_cf));
-    // recordMemChange: Remember to track memory here if we have a region-wise metrics later.
     size_changed.add(lock_cf.splitInto(range, new_region_data.lock_cf));
+    // Moving entries changes only the per-Region sizes. Each Region deducts its own
+    // totalSize() from the shared table_size when it unbinds or is destroyed.
     updateMemoryUsage(size_changed);
     new_region_data.updateMemoryUsage(size_changed.negative());
 }
@@ -270,10 +269,10 @@ void RegionData::mergeFrom(const RegionData & ori_region_data)
     RegionDataMemDiff size_changed;
     size_changed.add(default_cf.mergeFrom(ori_region_data.default_cf));
     size_changed.add(write_cf.mergeFrom(ori_region_data.write_cf));
-    // recordMemChange: Remember to track memory here if we have a region-wise metrics later.
     size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
     updateMemoryUsage(size_changed);
-    // `mergeFrom` won't delete from source region. So we don't update it here.
+    // The merge copies entries, so the source retains its accounting.
+    recordMemChange(size_changed);
 }
 
 size_t RegionData::dataSize() const
@@ -288,8 +287,12 @@ size_t RegionData::totalSize() const
 
 void RegionData::assignRegionData(RegionData && rhs)
 {
-    auto size = rhs.resetRegionTableCtx();
-    recordMemChange(RegionDataMemDiff{-cf_data_size.load(), -decoded_data_size.load()});
+    // Start from the destination's table ctx. Replace it with rhs's ctx when rhs is bound.
+    // clearAllData assigns an empty RegionData, which has no ctx, so the destination stays on its table.
+    auto table_ctx = resetRegionTableCtx();
+    if (auto rhs_table_ctx = rhs.resetRegionTableCtx())
+        table_ctx = std::move(rhs_table_ctx);
+    KVStorePayloadDeltaBatcher::add(-cf_data_size.load());
     resetMemoryUsage();
 
     default_cf = std::move(rhs.default_cf);
@@ -298,7 +301,9 @@ void RegionData::assignRegionData(RegionData && rhs)
     orphan_keys_info = std::move(rhs.orphan_keys_info);
 
     updateMemoryUsage(RegionDataMemDiff{rhs.cf_data_size.load(), rhs.decoded_data_size.load()});
-    setRegionTableCtx(size);
+    setRegionTableCtx(std::move(table_ctx));
+    // Only the replaced destination payload was released above. Clear the rhs counters
+    // so its destructor does not release the moved payload again.
     rhs.resetMemoryUsage();
 }
 
@@ -356,18 +361,9 @@ bool RegionData::isEqual(const RegionData & r2) const
         && cf_data_size == r2.cf_data_size;
 }
 
-RegionData::RegionData(RegionData && data) noexcept
-    : write_cf(std::move(data.write_cf))
-    , default_cf(std::move(data.default_cf))
-    , lock_cf(std::move(data.lock_cf))
-    , cf_data_size(data.cf_data_size.load())
-    , decoded_data_size(data.decoded_data_size.load())
-{}
-
 RegionData::~RegionData()
 {
-    recordMemChange(RegionDataMemDiff{-cf_data_size, 0});
-    updateMemoryUsage(RegionDataMemDiff{-cf_data_size, 0});
+    recordMemChange(RegionDataMemDiff{-cf_data_size.load(), -decoded_data_size.load()});
 }
 
 String RegionData::summary() const
@@ -413,10 +409,16 @@ size_t RegionData::tryCompactionFilter(Timestamp safe_point)
 
 void RegionData::setRegionTableCtx(RegionTableCtxPtr ctx) const
 {
-    region_table_ctx = ctx;
+    // The current context already counts this Region's size, including when
+    // RegionTable registers a split child that inherited its parent's context.
+    if (region_table_ctx == ctx)
+        return;
+
+    resetRegionTableCtx();
+    region_table_ctx = std::move(ctx);
     if (region_table_ctx)
     {
-        region_table_ctx->table_size.fetch_add(dataSize());
+        region_table_ctx->table_size.fetch_add(totalSize());
     }
 }
 
@@ -429,12 +431,9 @@ RegionTableCtxPtr RegionData::resetRegionTableCtx() const
 {
     if (region_table_ctx)
     {
-        region_table_ctx->table_size.fetch_sub(dataSize());
+        region_table_ctx->table_size.fetch_sub(totalSize());
     }
-    auto prev = region_table_ctx;
-    // The region no longer binds to a table.
-    region_table_ctx = nullptr;
-    return prev;
+    return std::exchange(region_table_ctx, nullptr);
 }
 
 size_t RegionData::getRegionTableSize() const

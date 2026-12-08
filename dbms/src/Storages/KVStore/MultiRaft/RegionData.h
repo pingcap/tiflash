@@ -25,8 +25,6 @@ using RegionWriteCFData = RegionCFDataBase<RegionWriteCFDataTrait>;
 using RegionDefaultCFData = RegionCFDataBase<RegionDefaultCFDataTrait>;
 using RegionLockCFData = RegionCFDataBase<RegionLockCFDataTrait>;
 
-using DecodedLockCFValuePtr = std::shared_ptr<const RecordKVFormat::DecodedLockCFValue>;
-
 enum class ColumnFamilyType : uint8_t;
 
 struct RegionLockReadQuery;
@@ -75,9 +73,9 @@ public:
     const RegionLockCFData & lockCF() const;
 
     RegionData() = default;
+    RegionData(RegionData &&) noexcept = delete;
     ~RegionData();
 
-    RegionData(RegionData && data) noexcept;
     RegionData & operator=(RegionData &&) = delete; // explicit use `assignRegionData` instead
     void assignRegionData(RegionData && rhs);
 

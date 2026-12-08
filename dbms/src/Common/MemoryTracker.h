@@ -131,6 +131,11 @@ public:
       */
     void free(Int64 size);
 
+    /// Apply a signed batch to a global root. Currently used only for KVStore's thread-local payload accounting.
+    /// A release may be flushed before its matching allocation, temporarily making the root's balance negative.
+    /// The usual alloc()/free() path would lose that balance because free() clamps it to zero.
+    void addSignedDelta(Int64 delta) noexcept;
+
     /// Explicitly checks whether process RSS is already much larger than the configured limit.
     /// Unlike alloc(0), this probe does not require tracked memory growth in the current tracker.
     void checkRssLimit() const;
