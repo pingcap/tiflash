@@ -702,10 +702,11 @@ try
             // No extra read, otherwise mergeDataFrom will also fire.
             ASSERT_EQ(res.stats.write_cf_keys + 1, res.stats.default_cf_keys);
             ASSERT_EQ(res.stats.parallels, 4);
-            // Check that the uncommitted row survives the merge. Tracker accounting is covered
-            // by RegionDataMemoryTest.MergeTracksPayloadFromAnotherThread.
+            // The uncommitted row and its table accounting survive the merge of the prehandle subtasks.
             auto uncommitted_key = RecordKVFormat::genKey(table_id, uncommitted, 111);
             ASSERT_EQ(kvr1->dataSize(), uncommitted_key.dataSize() + value_default.size());
+            ASSERT_NE(kvr1->getRegionTableCtx(), nullptr);
+            EXPECT_EQ(kvr1->getRegionTableSize(), kvr1->getData().totalSize());
         }
         // Switch V1 to test if there are duplicated keys.
         proxy_instance->cluster_ver = RaftstoreVer::V1;
