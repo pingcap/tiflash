@@ -159,6 +159,13 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
     const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
     std::array<std::unique_ptr<RegionData>, worker_count> regions;
     std::array<std::thread, worker_count> workers;
+    SCOPE_EXIT({
+        for (auto & worker : workers)
+        {
+            if (worker.joinable())
+                worker.join();
+        }
+    });
 
     for (size_t i = 0; i < worker_count; ++i)
     {
@@ -173,7 +180,11 @@ TEST(RegionDataMemoryTest, PayloadAccountingAcrossWorkerLifetimes)
 
     // An unrelated worker can submit a residual delta between the baseline and the assertions.
     constexpr Int64 unrelated_delta = 1;
-    std::thread([] { KVStorePayloadDeltaBatcher::add(unrelated_delta); }).join();
+    std::thread([] {
+        KVStorePayloadDeltaBatcher::add(unrelated_delta);
+        // Cleanup subtracts this delta even if the TLS destructor stops flushing.
+        KVStorePayloadDeltaBatcher::getThreadLocalBatcher().flush();
+    }).join();
     SCOPE_EXIT({ root_of_kvstore_mem_trackers->addSignedDelta(-unrelated_delta); });
 
     Int64 total_payload = 0;
@@ -437,28 +448,35 @@ try
 
     MockSSTReader::getMockSSTData().clear();
     MockSSTGenerator default_cf{region_id, table_id, ColumnFamilyType::Default};
-    const auto key = genKey(table_id, 1, 1);
-    // Ingest briefly tracks the payload in both the temporary and destination Regions.
-    const auto value = makeValueForPayloadSize(key, subthreshold_payload_size);
-    default_cf.insert_raw(key.getStr(), value);
-    default_cf.finish_file();
+    const std::array keys{genKey(table_id, 1, 1), genKey(table_id, 2, 1)};
+    // Leave room below the threshold for the temporary copy during the second ingest.
+    constexpr auto payload_size = static_cast<size_t>(KVStorePayloadDeltaBatcher::payload_report_threshold / 4);
+    for (const auto & key : keys)
+    {
+        default_cf.insert_raw(key.getStr(), makeValueForPayloadSize(key, payload_size));
+        default_cf.finish_file();
+    }
     default_cf.freeze();
     const auto ssts = default_cf.ssts();
+    ASSERT_EQ(ssts.size(), keys.size());
     const auto table_ctx = region->getRegionTableCtx();
     ASSERT_NE(table_ctx, nullptr);
     const auto initial_table_size = table_ctx->table_size.load();
     const auto baseline = memory.flushLocalAndGetKVStoreMemory();
-    for (int i = 0; i < 3; ++i)
+    size_t ingested_payload = 0;
+    for (const auto & sst : ssts)
     {
-        kvs.handleIngestSST(region_id, {ssts.data(), ssts.size()}, region->appliedIndex() + 1, 1, tmt);
-        ASSERT_EQ(region->dataSize(), subthreshold_payload_size);
-        EXPECT_EQ(table_ctx->table_size.load(), initial_table_size + static_cast<Int64>(region->getData().totalSize()));
+        kvs.handleIngestSST(region_id, {&sst, 1}, region->appliedIndex() + 1, 1, tmt);
+        ingested_payload += payload_size;
+        ASSERT_EQ(region->dataSize(), ingested_payload);
+        EXPECT_EQ(table_ctx->table_size.load(), initial_table_size + static_cast<Int64>(ingested_payload));
         EXPECT_EQ(memory.get(), baseline);
-        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline + static_cast<Int64>(region->dataSize()));
-        region->removeDebug("default", key);
-        EXPECT_EQ(table_ctx->table_size.load(), initial_table_size);
-        EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline);
     }
+    EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline + static_cast<Int64>(ingested_payload));
+    for (const auto & key : keys)
+        region->removeDebug("default", key);
+    EXPECT_EQ(table_ctx->table_size.load(), initial_table_size);
+    EXPECT_EQ(memory.flushLocalAndGetKVStoreMemory(), baseline);
 }
 CATCH
 
