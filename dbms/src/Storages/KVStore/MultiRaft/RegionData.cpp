@@ -33,9 +33,11 @@ extern const int ILLFORMAT_RAFT_ROW;
 
 void RegionData::recordMemChange(const RegionDataMemDiff & delta)
 {
+    // Only track the payload size. Excluding the decoded data size.
     KVStorePayloadDeltaBatcher::add(delta.payload);
     if (region_table_ctx)
     {
+        // Add both payload and decoded size to the table_ctx total.
         region_table_ctx->table_size += delta.total();
     }
 }
@@ -285,10 +287,11 @@ size_t RegionData::totalSize() const
 
 void RegionData::assignRegionData(RegionData && rhs)
 {
-    // An unbound source, such as the empty RegionData used to clear a Region, keeps the destination's table.
+    // Start from the destination's table ctx. Replace it with rhs's ctx when rhs is bound.
+    // clearAllData assigns an empty RegionData, which has no ctx, so the destination stays on its table.
     auto table_ctx = resetRegionTableCtx();
-    if (auto source_table_ctx = rhs.resetRegionTableCtx())
-        table_ctx = std::move(source_table_ctx);
+    if (auto rhs_table_ctx = rhs.resetRegionTableCtx())
+        table_ctx = std::move(rhs_table_ctx);
     KVStorePayloadDeltaBatcher::add(-cf_data_size.load());
     resetMemoryUsage();
 
@@ -299,8 +302,8 @@ void RegionData::assignRegionData(RegionData && rhs)
 
     updateMemoryUsage(RegionDataMemDiff{rhs.cf_data_size.load(), rhs.decoded_data_size.load()});
     setRegionTableCtx(std::move(table_ctx));
-    // Only the replaced destination payload was released above. Clear the source counters
-    // so its destructor leaves the moved payload accounted for by the destination.
+    // Only the replaced destination payload was released above. Clear the rhs counters
+    // so its destructor does not release the moved payload again.
     rhs.resetMemoryUsage();
 }
 

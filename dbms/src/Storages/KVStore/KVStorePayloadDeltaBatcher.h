@@ -57,12 +57,13 @@ public:
             root_tracker->addSignedDelta(std::exchange(pending_delta, 0));
     }
 
+    KVStorePayloadDeltaBatcher(const KVStorePayloadDeltaBatcher &) = delete;
+    KVStorePayloadDeltaBatcher & operator=(const KVStorePayloadDeltaBatcher &) = delete;
+
 private:
     friend class tests::ScopedKVStoreMemoryTracker;
 
     KVStorePayloadDeltaBatcher() = default;
-    KVStorePayloadDeltaBatcher(const KVStorePayloadDeltaBatcher &) = delete;
-    KVStorePayloadDeltaBatcher & operator=(const KVStorePayloadDeltaBatcher &) = delete;
 
     // Workers can exit while TiFlash is still running. Flush the remaining delta
     // to prevent accounting errors from accumulating across worker exits.
