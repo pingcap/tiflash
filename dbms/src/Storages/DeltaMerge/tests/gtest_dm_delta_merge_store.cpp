@@ -4215,7 +4215,7 @@ try
         "partition":null,"comment":"","id":100,"schema_version":-1,"state":0,
         "tiflash_replica":{"Count":1},"update_timestamp":0})json";
     TiDB::TableInfo table_info(table_json, NullspaceID);
-    auto scan = [&](UInt64 tso, bool pruned) {
+    auto scan = [&](UInt64 tso, bool pruned, UInt64 expected_packs = 0) {
         auto filter = generatePushDownFilter(
             *db_context,
             table_info.serialize(),
@@ -4255,6 +4255,12 @@ try
         }
         in->readSuffix();
         std::sort(keys.begin(), keys.end());
+        if (expected_packs)
+        {
+            EXPECT_EQ(stats->ngram_candidate_packs.load(), expected_packs);
+            EXPECT_EQ(stats->ngram_covered_packs.load(), expected_packs);
+            EXPECT_EQ(stats->ngram_probes.load(), expected_packs);
+        }
         if (pruned)
             EXPECT_GT(stats->ngram_skipped_packs.load(), 0);
         else
@@ -4279,7 +4285,8 @@ try
     EXPECT_EQ(scan(10, false), (std::vector<Int64>{0, 17}));
     // Manual compaction can populate the index even with no new writes.
     ASSERT_TRUE(store->mergeDeltaAll(*db_context));
-    EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
+    // Both late-materialization streams share a single decision for each of the eight packs.
+    EXPECT_EQ(scan(10, true, 8), (std::vector<Int64>{0, 17}));
 
     // Keep the first match in the original k=7 file and rewrite only the second segment with k=3.
     const auto split_key = RowKeyRange::fromHandleRange(HandleRange{0, 17}).end;
@@ -4293,6 +4300,8 @@ try
             split_key,
             DeltaMergeStore::SegmentSplitMode::Logical);
         ASSERT_TRUE(left && right);
+        // The split cuts through pack [16,32). Each segment must probe that pack once for its own range.
+        EXPECT_EQ(scan(10, true, 9), (std::vector<Int64>{0, 17}));
         auto writer_context = *db_context;
         writer_context.setGlobalContext(writer_context);
         writer_context.getSettingsRef().dt_ngram_bloom_hash_count = 3;

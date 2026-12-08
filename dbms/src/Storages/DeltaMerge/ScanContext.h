@@ -55,7 +55,7 @@ public:
     std::atomic<uint64_t> rs_pack_filter_all_null{0};
     std::atomic<uint64_t> rs_dmfile_read_with_all{0};
 
-    // Local table-scan statistics. Candidate and coverage counts are per indexed column and file.
+    // Candidates and skips count packs once per file scan. Coverage is per column and probes are per predicate.
     std::atomic<uint64_t> ngram_candidate_packs{0};
     std::atomic<uint64_t> ngram_covered_packs{0};
     std::atomic<uint64_t> ngram_read_bytes{0};

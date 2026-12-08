@@ -126,12 +126,12 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPr
 
         if (!ngram_predicates.empty() && (read_tag == ReadTag::Query || read_tag == ReadTag::LMFilter))
         {
-            auto candidates = result.countUsePack();
+            const auto initial_candidates = result.countUsePack();
+            auto candidates = initial_candidates;
             for (const auto & [col_id, gram_size, predicates] : ngram_predicates)
             {
                 if (candidates == 0)
                     break;
-                scan_context->ngram_candidate_packs += candidates;
                 UInt64 read_bytes = 0;
                 const bool single_plain = candidates == 1 && pack_count > 1
                     && std::none_of(predicates.begin(), predicates.end(), [](const Like * p) {
@@ -161,13 +161,14 @@ DMFilePackFilterResultPtr DMFilePackFilter::load(ReadTag read_tag, const NGramPr
                     {
                         const auto count = predicate->refineCandidates(0, result.pack_res, type, *packs, gram_size);
                         scan_context->ngram_probes += count.probes;
-                        scan_context->ngram_skipped_packs += count.misses;
                         candidates -= count.misses;
                         if (candidates == 0)
                             break;
                     }
                 }
             }
+            scan_context->ngram_candidate_packs += initial_candidates;
+            scan_context->ngram_skipped_packs += initial_candidates - candidates;
         }
     }
     else

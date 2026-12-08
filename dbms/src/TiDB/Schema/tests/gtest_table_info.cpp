@@ -14,6 +14,7 @@
 
 #include <Common/Exception.h>
 #include <Debug/MockSchemaNameMapper.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ParserCreateQuery.h>
@@ -24,6 +25,7 @@
 #include <Storages/registerStorages.h>
 #include <TestUtils/TiFlashTestBasic.h>
 #include <TiDB/Decode/TypeMapping.h>
+#include <TiDB/Schema/SchemaGetter.h>
 #include <TiDB/Schema/SchemaSyncer.h>
 #include <TiDB/Schema/TiDB.h>
 #include <TiDB/Schema/TiDBTypes.h>
@@ -181,7 +183,10 @@ CATCH
 
 TEST(TiDBTableInfoTest, NGramBloomColumns)
 {
-    // The column order and the order of the configuration entries need not match.
+    static_assert(static_cast<UInt8>(SchemaActionType::ModifyTiFlashNgramBloom) == 201);
+    static_assert(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM == 4096);
+
+    // TiDB serializes these entries by column ID, independently of the column order.
     const String json = R"json({
         "id":113,"name":{"O":"t_plan","L":"t_plan"},"state":5,"pk_is_handle":false,"update_timestamp":0,
         "cols":[{"id":7,"name":{"O":"body","L":"body"},"offset":0,"state":5,

@@ -14,6 +14,7 @@
 
 #include <Common/TiFlashException.h>
 #include <IO/FileProvider/WriteBufferFromWritableFileBuilder.h>
+#include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/DeltaMergeHelpers.h>
 #include <Storages/DeltaMerge/File/DMFileWriter.h>
 #include <Storages/S3/S3Common.h>
@@ -29,6 +30,25 @@
 
 namespace DB::DM
 {
+
+DMFileWriter::Options::Options(const Context & context, NGramBloomColumnSizes columns)
+    : Options(
+          CompressionSettings(
+              context.getSettingsRef().dt_compression_method,
+              context.getSettingsRef().dt_compression_level),
+          context.getSettingsRef().min_compress_block_size,
+          context.getSettingsRef().max_compress_block_size,
+          std::move(columns))
+{
+    if (!ngram_bloom_columns.empty())
+    {
+        // Pair with reloadDeltaTreeConfig. Release the lock before opening any DMFile streams.
+        auto lock = context.getLock();
+        const auto & settings = context.getSettingsRef();
+        ngram_bloom_max_pack_input_bytes = settings.dt_ngram_bloom_max_pack_input_bytes;
+        ngram_bloom_hash_count = settings.dt_ngram_bloom_hash_count;
+    }
+}
 
 DMFileWriter::DMFileWriter(
     const DMFilePtr & dmfile_,

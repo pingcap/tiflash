@@ -2180,7 +2180,7 @@ Strings saturatedNGramPack()
     Strings values(8192);
     std::mt19937_64 random(11390);
     for (auto & value : values)
-        for (size_t i = 0; i < 64; ++i)
+        for (size_t i = 0; i < 20; ++i) // 60 B per row keeps this below the input budget.
         {
             char bytes[4];
             size_t length = 0;
@@ -2443,6 +2443,39 @@ NGramFilterObservation observeNGramFilter(
     return observation;
 }
 } // namespace
+
+TEST_F(DMFileMetaV2Test, NGramBloomMultiColumnCandidates)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine a(2, "label_a", typeFromString("String"));
+    const ColumnDefine b(3, "label_b", typeFromString("String"));
+    cols->push_back(a);
+    cols->push_back(b);
+    reload(cols);
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{a.id, 3}, {b.id, 3}});
+    // A covers packs 0 and 1. B covers packs 1 and 2. Invalid UTF-8 excludes pack 3 from both.
+    for (Int64 i = 0; i < 4; ++i)
+    {
+        auto block = DMTestEnv::prepareSimpleWriteBlock(i, i + 1, false);
+        block.insert(createColumn<String>({i < 2 ? "ordinary" : "\xff"}, a.name, a.id));
+        block.insert(createColumn<String>({i == 1 || i == 2 ? "ordinary" : "\xff"}, b.name, b.id));
+        writer->write(block, {});
+    }
+    writer->finalize();
+    auto file = restoreDMFile();
+    const Attr aa{a.name, a.id, a.type};
+    const Attr bb{b.name, b.id, b.type};
+    const auto missing = createLike(aa, Field(String("%absent%")));
+    const auto missing_b = createLike(bb, Field(String("%absent%")));
+    const auto stats = std::make_shared<ScanContext>();
+    const auto filter = createAnd({missing, missing_b});
+    const auto result = observeNGramFilter(dbContext(), file, filter, 3, {}, {}, ReadTag::LMFilter, stats);
+    EXPECT_EQ(result.used_packs, (std::vector<size_t>{3}));
+    EXPECT_EQ(stats->ngram_candidate_packs.load(), 4);
+    EXPECT_EQ(stats->ngram_skipped_packs.load(), 3);
+}
+CATCH
 
 TEST_F(DMFileMetaV2Test, NGramBloomPackInputBudget)
 try

@@ -42,7 +42,10 @@ a literal run at least as long as the gram size. An unescaped `%` or `_`
 ends the current literal run. The initial implementation
 supports binary, utf8_bin and utf8mb4_bin matching under the new collation
 protocol. Short patterns, unsupported collations and packs without usable
-summaries follow the existing scan path.
+summaries follow the existing scan path. SET warns for unsupported column
+collations such as utf8mb4_general_ci and utf8mb4_unicode_ci. A CAST (including
+one inserted for an explicit COLLATE) can also prevent pruning. Changing the
+collation to force a probe can change the query result.
 
 TiDB enables NGram Bloom reads by default. Use a statement hint to bypass
 the summaries for one query, or set the variable for a session. A global
@@ -82,17 +85,28 @@ dt_ngram_bloom_max_pack_input_bytes = 524288
 dt_ngram_bloom_hash_count = 7
 ```
 
-Each DMFile writer copies both values at creation. Existing files keep their
-summaries until rewritten. A scan can read packs built with different probe
-counts because each bitmap records its own count.
+Use nonnegative TOML integers or quoted decimal digits. Fractions, signs
+inside strings, whitespace, unit suffixes such as `2MiB`, and values above
+`18446744073709551615` are invalid. An invalid writer setting prevents
+startup. During a reload TiFlash logs the error and keeps both previous
+values. As with other `dt_*` settings, removing a key on reload preserves
+the last value for background writers. A new session can then show the
+default in `system.settings`. To reset the writer value, set the default
+explicitly or omit the key and restart the server.
+
+Each DMFile writer takes a snapshot of both values at creation. A reload
+affects only subsequent writers, even during compaction. Existing files keep
+their summaries until rewritten. A scan can read packs built with different
+probe counts because each bitmap records its own count.
 
 - `dt_ngram_bloom_max_pack_input_bytes` bounds the sum of uncompressed,
   non-NULL bytes in one configured column of one pack. Each value also has an
   independent 1 MiB limit. With a 2 MiB budget, two 1 MiB values fit, but one
   value of 1,048,577 bytes exceeds the per-value limit. Exceeding
   either limit leaves the whole pack uncovered for that column. A zero
-  budget permits only zero input bytes. Raising the budget can increase
-  compaction and snapshot ingestion CPU.
+  budget permits only zero input bytes. With 8,192 non-NULL values, the
+  default 512 KiB budget fits 64 bytes per value on average. Raising the
+  budget can increase compaction and snapshot ingestion CPU.
 - `dt_ngram_bloom_hash_count` accepts integers from 1 to 7. It sets the number
   of bitmap positions per gram. Fewer probes may reduce CPU and delay
   saturation, but can increase false positives for short patterns. The SQL
@@ -104,9 +118,13 @@ empty bitmap. See the [on-disk layout](ngram-bloom-format.md) for details.
 
 ## Existing data and removal
 
-DDL publishes the column configuration. TiFlash generates summaries for new and
-rewritten V3 DMFiles once it has synchronized the schema. To cover existing
-data sooner, compact the replica after synchronization and check for warnings.
+SET and UNSET take effect asynchronously on each TiFlash replica. After schema
+sync, new and rewritten Stable V3 DMFiles use the local configuration. Existing
+data is updated gradually as files are rewritten. No backfill is required.
+
+Manual COMPACT uses the configuration already applied on the replica. Running
+it immediately after SET or UNSET can still use the previous configuration.
+To cover existing data sooner, wait for schema sync before requesting compaction.
 
 ```sql
 ALTER TABLE assets COMPACT TIFLASH REPLICA;
@@ -115,8 +133,9 @@ SHOW WARNINGS;
 
 Compaction rewrites Stable files and consumes I/O. The TiFlash profile events
 `DMFileNGramBloomPackProbes`, `DMFileNGramBloomPackMisses` and
-`DMFileNGramBloomReadBytes` count pack probes, exclusions and summary bytes read.
-`DMFileNGramBloomRangeSkips` counts decisions to bypass an configured column
+`DMFileNGramBloomReadBytes` count predicate probes, excluded packs and summary bytes read. Multiple LIKE
+predicates can probe the same pack more than once.
+`DMFileNGramBloomRangeSkips` counts decisions to bypass a configured column
 for the single-candidate guard. A file with zero candidates contributes no
 range skip.
 

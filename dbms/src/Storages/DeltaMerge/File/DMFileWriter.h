@@ -19,6 +19,7 @@
 #include <IO/Buffer/WriteBufferFromOStream.h>
 #include <IO/Compression/CompressedWriteBuffer.h>
 #include <IO/FileProvider/ChecksumWriteBufferBuilder.h>
+#include <Interpreters/Context_fwd.h>
 #include <Storages/DeltaMerge/DMChecksumConfig.h>
 #include <Storages/DeltaMerge/File/DMFile.h>
 #include <Storages/DeltaMerge/Index/MinMaxIndex.h>
@@ -147,6 +148,8 @@ public:
             , ngram_bloom_max_pack_input_bytes(ngram_bloom_max_pack_input_bytes_)
             , ngram_bloom_hash_count(ngram_bloom_hash_count_)
         {}
+
+        Options(const Context & context, NGramBloomColumnSizes columns);
 
         Options(const Options & from) = default;
     };

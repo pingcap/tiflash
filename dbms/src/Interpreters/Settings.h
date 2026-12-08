@@ -20,6 +20,9 @@
 #include <Interpreters/SettingsCommon.h>
 #include <Poco/Util/AbstractConfiguration.h>
 
+#include <type_traits>
+#include <utility>
+
 
 namespace DB
 {
@@ -28,26 +31,37 @@ namespace Constant
 inline static constexpr UInt64 MB = 1024UL * 1024UL;
 }
 
-/// Reject invalid probe counts when decoding settings, before a background writer starts.
-struct SettingNGramBloomHashCount : SettingUInt64
+/// Keep strict, whole-string parsing local to the two writer settings.
+template <bool is_hash_count>
+struct SettingNGramBloomUInt64 : SettingUInt64
 {
     using SettingUInt64::SettingUInt64;
 
+    void set(const String & input);
+    void set(const Field & input);
+    void set(ReadBuffer & buf);
+
     template <typename T>
-    void set(T && input)
+        requires std::is_arithmetic_v<T>
+    void set(T input)
     {
-        SettingUInt64 parsed;
-        parsed.set(std::forward<T>(input));
-        if (parsed.get() < 1 || parsed.get() > 7)
-            throw Exception("dt_ngram_bloom_hash_count must be in [1, 7]", ErrorCodes::INVALID_CONFIG_PARAMETER);
-        SettingUInt64::set(parsed.get());
+        if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, bool>)
+            invalid();
+        else if (!std::in_range<UInt64>(input) || (is_hash_count && (input < 1 || input > 7)))
+            invalid();
+        SettingUInt64::set(static_cast<UInt64>(input));
     }
 
-    SettingNGramBloomHashCount & operator=(UInt64 count)
+    template <typename T>
+        requires std::is_arithmetic_v<T>
+    SettingNGramBloomUInt64 & operator=(T input)
     {
-        set(count);
+        set(input);
         return *this;
     }
+
+private:
+    [[noreturn]] static void invalid();
 };
 
 /** Settings of query execution.
@@ -189,8 +203,8 @@ struct Settings
     M(SettingUInt64, dt_segment_delta_small_column_file_rows, 2048, "Determine whether a column file in delta is small or not. 8MB by default.")                                                                                        \
     M(SettingUInt64, dt_segment_delta_small_column_file_size, 8388608, "Determine whether a column file in delta is small or not. 8MB by default.")                                                                                     \
     M(SettingUInt64, dt_segment_stable_pack_rows, DEFAULT_MERGE_BLOCK_SIZE, "Expected stable pack rows in DeltaTree Engine.")                                                                                                           \
-    M(SettingUInt64, dt_ngram_bloom_max_pack_input_bytes, 524288, "Maximum non-NULL input bytes per indexed column per stable pack for NGram Bloom construction.")                                                                      \
-    M(SettingNGramBloomHashCount, dt_ngram_bloom_hash_count, 7, "Number of NGram Bloom hash probes per gram in new stable packs (1 to 7).")                                                                                             \
+    M(SettingNGramBloomUInt64<false>, dt_ngram_bloom_max_pack_input_bytes, 524288, "Maximum non-NULL input bytes per indexed column per stable pack for NGram Bloom construction.")                                                     \
+    M(SettingNGramBloomUInt64<true>, dt_ngram_bloom_hash_count, 7, "Number of NGram Bloom hash probes per gram in new stable packs (1 to 7).")                                                                                          \
     M(SettingFloat, dt_segment_wait_duration_factor, 1, "The factor of wait duration in a write stall.")                                                                                                                                \
     M(SettingUInt64, dt_bg_gc_check_interval, 60, "Background gc thread check interval, the unit is second.  Only has meaning at server startup.")                                                                                      \
     M(SettingInt64, dt_bg_gc_max_segments_to_check_every_round, 100, "Max segments to check in every gc round, value less than or equal to 0 means gc no segments.")                                                                    \

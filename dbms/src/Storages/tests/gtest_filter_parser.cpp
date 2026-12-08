@@ -278,7 +278,22 @@ try
     EXPECT_TRUE(ngram_columns(row_pattern).empty());
     EXPECT_TRUE(ngram_columns(like(column, "%ab_c%")).empty());
     EXPECT_TRUE(ngram_columns(like(column, "literal", 128)).empty());
-    for (auto collate : {static_cast<int>(Collator::UTF8MB4_BIN), -Collator::UTF8MB4_GENERAL_CI, 0})
+    EXPECT_EQ(ngram_columns(like(column, "%中!_En%", '!')), expected_ids);
+    EXPECT_TRUE(ngram_columns(like(column, "%key\xff%")).empty());
+    auto cast = function(tipb::ScalarFuncSig::CastStringAsString, {column});
+    cast.mutable_field_type()->set_tp(TiDB::TypeVarString);
+    cast.mutable_field_type()->set_collate(-Collator::UTF8MB4_BIN);
+    EXPECT_TRUE(ngram_columns(like(cast, "%key%")).empty());
+    for (auto collate : {Collator::UTF8MB4_BIN, Collator::UTF8_BIN, Collator::BINARY})
+    {
+        auto expr = key;
+        expr.mutable_field_type()->set_collate(-collate);
+        EXPECT_EQ(ngram_columns(expr), expected_ids);
+        expr.mutable_field_type()->set_collate(collate);
+        EXPECT_TRUE(ngram_columns(expr).empty());
+    }
+    for (int collate : {0, -Collator::UTF8MB4_GENERAL_CI, -Collator::UTF8MB4_UNICODE_CI,
+                        static_cast<int>(Collator::UTF8MB4_GENERAL_CI), static_cast<int>(Collator::UTF8MB4_UNICODE_CI)})
     {
         auto unsupported = key;
         unsupported.mutable_field_type()->set_collate(collate);
