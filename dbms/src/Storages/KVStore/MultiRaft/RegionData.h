@@ -24,8 +24,6 @@ using RegionWriteCFData = RegionCFDataBase<RegionWriteCFDataTrait>;
 using RegionDefaultCFData = RegionCFDataBase<RegionDefaultCFDataTrait>;
 using RegionLockCFData = RegionCFDataBase<RegionLockCFDataTrait>;
 
-using DecodedLockCFValuePtr = std::shared_ptr<const RecordKVFormat::DecodedLockCFValue>;
-
 enum class ColumnFamilyType : uint8_t;
 
 struct RegionLockReadQuery;
@@ -80,9 +78,27 @@ public:
     const RegionLockCFData & lockCF() const;
 
     RegionData() = default;
+<<<<<<< HEAD
 
     RegionData(RegionData && data);
     RegionData & operator=(RegionData &&);
+=======
+    RegionData(RegionData &&) noexcept = delete;
+    ~RegionData();
+
+    RegionData & operator=(RegionData &&) = delete; // explicit use `assignRegionData` instead
+    void assignRegionData(RegionData && rhs);
+
+    String summary() const;
+    size_t tryCompactionFilter(Timestamp safe_point);
+
+    void setRegionTableCtx(RegionTableCtxPtr) const;
+    RegionTableCtxPtr getRegionTableCtx() const;
+    RegionTableCtxPtr resetRegionTableCtx() const;
+    size_t getRegionTableSize() const;
+    bool getRegionTableWarned() const;
+    bool setRegionTableWarned(bool) const;
+>>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
 
     struct OrphanKeysInfo
     {
