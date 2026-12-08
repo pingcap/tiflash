@@ -2401,6 +2401,8 @@ class NGramBloomRenameTest
     , public testing::WithParamInterface<UInt8>
 {
 protected:
+    void renameTables(bool partition_first);
+
     void checkTable(NGramBloomExchange & tables, const TiDB::TableInfo & info, DatabaseID db_id)
     {
         auto check = [&](TableID id) {
@@ -2425,6 +2427,129 @@ protected:
         return info;
     }
 };
+
+void NGramBloomRenameTest::renameTables(bool partition_first)
+try
+{
+    const auto target = MockTiDB::instance().newDataBase("target");
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
+    const auto nt = afterDDL(tables.table("nt"));
+    const auto pt = afterDDL(tables.table("pt"));
+    WatermarkMetadataService service;
+    service.current[service.tableKey(target, nt.id)] = nt.serialize();
+    service.current[service.tableKey(target, pt.id)] = pt.serialize();
+    service.start();
+    SchemaGetter getter(&service.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, tables.databases, tables.mapping);
+
+    for (auto id : {nt.id, pt.id})
+    {
+        SchemaDiff config{};
+        config.type = SchemaActionType::ModifyTiFlashNgramBloom;
+        config.schema_id = tables.db_id;
+        config.table_id = id;
+        builder.applyDiff(config);
+    }
+    checkTable(tables, tables.table("nt"), tables.db_id);
+    checkTable(tables, tables.table("pt"), tables.db_id);
+
+    // TiDB's SetSchemaDiffForRenameTables puts only the subsequent tables in affected_opts.
+    SchemaDiff rename{};
+    rename.type = SchemaActionType::RenameTables;
+    rename.old_schema_id = tables.db_id;
+    rename.schema_id = target;
+    rename.table_id = partition_first ? pt.id : nt.id;
+    auto & second = rename.affected_opts.emplace_back();
+    second.old_schema_id = tables.db_id;
+    second.schema_id = target;
+    second.table_id = partition_first ? nt.id : pt.id;
+    second.old_table_id = second.table_id;
+#ifndef NDEBUG
+    {
+        // Fail the first configuration publication after its rename. The second table must still be in the source database.
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        EXPECT_THROW(builder.applyDiff(rename), DB::Exception);
+        checkTable(tables, tables.table("nt"), partition_first ? tables.db_id : target);
+        checkTable(tables, tables.table("pt"), partition_first ? target : tables.db_id);
+    }
+#endif
+    const auto reads = service.snapshot_reads.load();
+    builder.applyDiff(rename);
+    checkTable(tables, nt, target);
+    checkTable(tables, pt, target);
+    EXPECT_EQ(service.snapshot_reads.load(), reads + 2);
+
+    // Older versions repeated the first table. Replaying the same rename must still read each table once.
+    auto first = second;
+    first.table_id = rename.table_id;
+    first.old_table_id = rename.table_id;
+    rename.affected_opts.insert(rename.affected_opts.begin(), first);
+    builder.applyDiff(rename);
+    EXPECT_EQ(service.snapshot_reads.load(), reads + 4);
+    EXPECT_EQ(service.historical_reads.load(), 0);
+    checkTable(tables, nt, target);
+    checkTable(tables, pt, target);
+}
+CATCH
+
+TEST_P(NGramBloomRenameTest, RenameTables)
+{
+    renameTables(/*partition_first=*/false);
+}
+
+TEST_P(NGramBloomRenameTest, RenameTablesPartitionFirst)
+{
+    renameTables(/*partition_first=*/true);
+}
+
+TEST_P(NGramBloomRenameTest, RenameTablesSingleEntriesAndReturn)
+try
+{
+    const auto middle = MockTiDB::instance().newDataBase("middle");
+    NGramBloomExchange tables(*this, global_ctx, GetParam() != 3, /*cross_database=*/true);
+    const auto & initial = tables.table("nt");
+    const auto nt = afterDDL(initial);
+    const auto pt = afterDDL(tables.table("pt"));
+    WatermarkMetadataService service;
+    service.current[service.tableKey(tables.db_id, nt.id)] = nt.serialize();
+    service.current[service.tableKey(tables.nt_db_id, pt.id)] = pt.serialize();
+    service.history_key = service.tableKey(middle, nt.id);
+    service.latest_info = nt.serialize();
+    service.start();
+    SchemaGetter getter(&service.cluster, 300, NullspaceID);
+    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, tables.databases, tables.mapping);
+
+    SchemaDiff top_only{};
+    top_only.type = SchemaActionType::RenameTables;
+    top_only.table_id = pt.id;
+    top_only.schema_id = tables.nt_db_id;
+    builder.applyDiff(top_only);
+    checkTable(tables, pt, tables.nt_db_id);
+
+    SchemaDiff list_only{};
+    list_only.type = SchemaActionType::RenameTables;
+    auto & move = list_only.affected_opts.emplace_back();
+    move.table_id = nt.id;
+    move.schema_id = middle;
+    builder.applyDiff(list_only);
+    EXPECT_FALSE(tables.mapping.tableIDInTwoMaps(0));
+    checkTable(tables, initial, middle);
+    EXPECT_EQ(service.snapshot_reads.load(), 2);
+
+    // A later move back to the top-level destination is a real rename, even for the same table ID.
+    SchemaDiff round_trip = list_only;
+    round_trip.table_id = nt.id;
+    round_trip.schema_id = tables.db_id;
+    auto & back = round_trip.affected_opts.emplace_back();
+    back.table_id = nt.id;
+    back.schema_id = tables.db_id;
+    builder.applyDiff(round_trip);
+    EXPECT_EQ(service.snapshot_reads.load(), 5);
+    EXPECT_EQ(service.historical_reads.load(), 2);
+    checkTable(tables, nt, tables.db_id);
+}
+CATCH
 
 TEST_P(NGramBloomRenameTest, RenamePartitionedTableAfterConfigDDL)
 try

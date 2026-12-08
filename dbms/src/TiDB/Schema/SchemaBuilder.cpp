@@ -315,8 +315,16 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
     }
     case SchemaActionType::RenameTables:
     {
-        for (auto && opt : diff.affected_opts)
-            applyRenameTable(opt.schema_id, opt.table_id);
+        auto it = diff.affected_opts.begin();
+        if (diff.table_id > 0)
+        {
+            applyRenameTable(diff.schema_id, diff.table_id);
+            // Older TiDB versions repeated the first rename. Later moves can legitimately revisit the same destination.
+            if (it != diff.affected_opts.end() && it->schema_id == diff.schema_id && it->table_id == diff.table_id)
+                ++it;
+        }
+        for (; it != diff.affected_opts.end(); ++it)
+            applyRenameTable(it->schema_id, it->table_id);
         break;
     }
     case SchemaActionType::CreateTable:
