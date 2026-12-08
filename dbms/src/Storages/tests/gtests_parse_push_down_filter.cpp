@@ -15,13 +15,14 @@
 #include <Columns/ColumnsCommon.h>
 #include <Common/typeid_cast.h>
 #include <Debug/dbgQueryCompiler.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
 #include <Flash/Statistics/traverseExecutors.h>
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
 #include <Storages/DeltaMerge/Filter/PushDownFilter.h>
-#include <Storages/DeltaMerge/FilterParser/FilterParser.h>
 #include <Storages/DeltaMerge/tests/gtest_segment_test_basic.h>
+#include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageDeltaMerge.h>
 #include <TestUtils/FunctionTestUtils.h>
 #include <TestUtils/TiFlashTestBasic.h>
@@ -29,6 +30,7 @@
 #include <common/logger_useful.h>
 #include <tipb/executor.pb.h>
 
+#include <ext/scope_guard.h>
 #include <regex>
 
 
@@ -64,20 +66,27 @@ DM::PushDownFilterPtr generatePushDownFilter(
     Context & ctx,
     const String & table_info_json,
     const String & query,
-    const std::optional<TimezoneInfo> & opt_tz = std::nullopt)
+    const std::optional<TimezoneInfo> & opt_tz = std::nullopt,
+    Int32 collator_id = 0,
+    UInt64 flags = 0)
 {
     auto timezone_info = opt_tz ? *opt_tz : ctx.getTimezoneInfo();
     const TiDB::TableInfo table_info(table_info_json, NullspaceID);
     QueryTasks query_tasks;
+    auto properties = getDAGProperties("");
+    properties.collator = collator_id;
     std::tie(query_tasks, std::ignore) = compileQuery(
         ctx,
         query,
         [&](const String &, const String &) { return table_info; },
-        getDAGProperties(""));
+        properties);
     auto & dag_request = *query_tasks[0].dag_request;
+    dag_request.set_flags(dag_request.flags() | flags);
     auto log = Logger::get();
     DAGContext dag_context(dag_request, {}, NullspaceID, "", DAGRequestKind::Cop, "", 0, "", log);
+    auto * previous_dag_context = ctx.getDAGContext();
     ctx.setDAGContext(&dag_context);
+    SCOPE_EXIT({ ctx.setDAGContext(previous_dag_context); });
     // Don't care about regions information in this test
     google::protobuf::RepeatedPtrField<tipb::Expr> empty_condition;
     // Push down all filters
@@ -102,7 +111,8 @@ DM::PushDownFilterPtr generatePushDownFilter(
     {
         columns_to_read.push_back(DM::ColumnDefine(column.id, column.name, getDataTypeByColumnInfo(column)));
     }
-    std::unique_ptr<DAGQueryInfo> dag_query = std::make_unique<DAGQueryInfo>(
+    SelectQueryInfo query_info;
+    query_info.dag_query = std::make_unique<DAGQueryInfo>(
         conditions,
         ann_query_info,
         pushed_down_filters,
@@ -111,22 +121,13 @@ DM::PushDownFilterPtr generatePushDownFilter(
         0,
         timezone_info);
 
-    auto create_attr_by_column_id = [&columns_to_read](ColumnID column_id) -> DM::Attr {
-        auto iter = std::find_if(
-            columns_to_read.begin(),
-            columns_to_read.end(),
-            [column_id](const DM::ColumnDefine & d) -> bool { return d.id == column_id; });
-        if (iter != columns_to_read.end())
-            return DM::Attr{.col_name = iter->name, .col_id = iter->id, .type = iter->type};
-        // Maybe throw an exception? Or check if `type` is nullptr before creating filter?
-        return DM::Attr{.col_name = "", .col_id = column_id, .type = DataTypePtr{}};
-    };
-
-    auto rs_operator
-        = DM::FilterParser::parseDAGQuery(*dag_query, table_info.columns, std::move(create_attr_by_column_id), log);
-    auto push_down_filter
-        = DM::PushDownFilter::build(rs_operator, table_info.columns, pushed_down_filters, columns_to_read, ctx, log);
-    return push_down_filter;
+    return DM::PushDownFilter::build(
+        query_info,
+        columns_to_read,
+        columns_to_read,
+        ctx,
+        log,
+        !table_info.getNGramBloomColumns().empty());
 }
 
 DM::PushDownFilterPtr ParsePushDownFilterTest::generatePushDownFilter(
@@ -136,6 +137,45 @@ DM::PushDownFilterPtr ParsePushDownFilterTest::generatePushDownFilter(
 {
     return ::DB::tests::generatePushDownFilter(*ctx, table_info_json, query, timezone_info);
 }
+
+TEST_F(ParsePushDownFilterTest, NGramBloomQuerySwitch)
+try
+{
+    const String table = R"json({
+        "id":42,"name":{"O":"docs","L":"docs"},"state":5,"pk_is_handle":false,"update_timestamp":0,
+        "cols":[{"id":1,"name":{"O":"seq","L":"seq"},"offset":0,"state":5,
+                 "type":{"Tp":8,"Flag":1,"Flen":20,"Decimal":0,"Charset":"binary","Collate":"binary"}},
+                {"id":2,"name":{"O":"label","L":"label"},"offset":1,"state":5,
+                 "type":{"Tp":15,"Flag":1,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
+        "index_info":[],"tiflash_ngram_bloom":[{"column_id":2,"gram_size":3}],
+        "tiflash_replica":{"Count":1}})json";
+    for (bool disabled : {false, true})
+    {
+        const UInt64 flags = TiDBSQLFlags::IN_SELECT_STMT | (disabled ? TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM : 0);
+        auto filter = ::DB::tests::generatePushDownFilter(
+            *ctx,
+            table,
+            "select seq, label from default.docs where seq > 10 and label like '%needle%'",
+            std::nullopt,
+            -TiDB::ITiDBCollator::UTF8MB4_BIN,
+            flags);
+        ASSERT_TRUE(filter->rs_operator);
+        EXPECT_EQ(filter->rs_operator->getColumnIDs(), DM::ColIds{1});
+        DM::NGramPredicates predicates;
+        filter->rs_operator->collectNGramPredicates(predicates, {{2, 3}});
+        ASSERT_EQ(predicates.size(), disabled ? 0 : 1);
+        if (!disabled)
+            EXPECT_EQ(predicates.front().col_id, 2);
+
+        Block block{toVec<Int64>("seq", {7, 12, 13}), createColumn<String>({"needle", "hay", "xneedle"}, "label")};
+        filter->before_where->execute(block);
+        const auto & matches = *block.getByName(filter->filter_column_name).column;
+        EXPECT_EQ(matches.getUInt(0), 0);
+        EXPECT_EQ(matches.getUInt(1), 0);
+        EXPECT_EQ(matches.getUInt(2), 1);
+    }
+}
+CATCH
 
 // Test cases for col and literal
 TEST_F(ParsePushDownFilterTest, ColAndLiteral)

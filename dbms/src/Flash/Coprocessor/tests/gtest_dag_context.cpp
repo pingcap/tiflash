@@ -13,12 +13,41 @@
 // limitations under the License.
 
 #include <Flash/Coprocessor/DAGContext.h>
+#include <Flash/Coprocessor/RemoteRequest.h>
+#include <TiDB/Schema/TiDB.h>
 #include <gtest/gtest.h>
 
 namespace DB
 {
 namespace tests
 {
+TEST(DAGContextTest, NGramBloomSwitchSurvivesRemoteRead)
+{
+    tipb::DAGRequest request;
+    auto * root = request.mutable_root_executor();
+    root->set_tp(tipb::ExecType::TypeTableScan);
+    root->set_executor_id("scan");
+    auto * scan = root->mutable_tbl_scan();
+    scan->add_columns()->set_tp(TiDB::TypeLongLong);
+    request.add_output_offsets(0);
+    request.set_encode_type(tipb::EncodeType::TypeCHBlock);
+    TiDB::TableInfo table;
+    table.id = 42;
+    scan->set_table_id(table.id);
+    // The handle column is synthesized when building the retry schema.
+    scan->mutable_columns(0)->set_column_id(TiDBPkColumnID);
+    const auto log = Logger::get("DAGContextTest");
+    for (bool disabled : {false, true})
+    {
+        const UInt64 flags = TiDBSQLFlags::IN_SELECT_STMT | (disabled ? TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM : 0);
+        request.set_flags(flags);
+        DAGContext dag_context(request, TablesRegionsInfo{}, NullspaceID, "", DAGRequestKind::Cop, "", 0, "", log);
+        const TiDBTableScan table_scan(&request.root_executor(), "scan", dag_context);
+        auto retry = RemoteRequest::build({}, dag_context, table_scan, table, {}, 0, "", log);
+        EXPECT_EQ(retry.dag_request.flags(), flags);
+    }
+}
+
 TEST(DAGContextTest, FlagsTest)
 {
     DAGContext context(1024);

@@ -31,6 +31,12 @@ public:
 
     String name() override { return "and"; }
 
+    void collectNGramPredicates(NGramPredicates & result, const NGramBloomColumnSizes & columns) const override
+    {
+        for (const auto & child : children)
+            child->collectNGramPredicates(result, columns);
+    }
+
     RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) override
     {
         RSResults res(pack_count, RSResult::All); // All && X = X

@@ -29,7 +29,7 @@ namespace DB
 {
 // The enum results are completely the same as the DDL Action listed in the "parser/model/ddl.go" of TiDB codebase, which must be keeping in sync.
 // https://github.com/pingcap/tidb/blob/9dfbccb01b76e6a5f2fc6f6562b8645dd5a151b1/pkg/parser/model/ddl.go#L29-L30
-enum class SchemaActionType : Int8
+enum class SchemaActionType : UInt8
 {
     None = 0,
     CreateSchema = 1,
@@ -104,11 +104,10 @@ enum class SchemaActionType : Int8
     ActionAlterTablePartitioning = 71,
     ActionRemovePartitioning = 72,
     ActionAddVectorIndex = 73,
+    ModifyTiFlashNgramBloom = 201,
 
 
-    // If we support new type from TiDB.
-    // MaxRecognizedType also needs to be changed.
-    // It should always be equal to the maximum supported type + 1
+    // End of the contiguous range of recognized upstream actions.
     MaxRecognizedType = 74,
 };
 
@@ -149,10 +148,13 @@ struct SchemaGetter
 
     LoggerPtr log;
 
+    const UInt64 read_tso;
+
     SchemaGetter(pingcap::kv::Cluster * cluster_, UInt64 tso_, KeyspaceID keyspace_id_)
         : snap(keyspace_id_, cluster_, tso_)
         , keyspace_id(keyspace_id_)
         , log(Logger::get())
+        , read_tso(tso_)
     {}
 
     Int64 getVersion();

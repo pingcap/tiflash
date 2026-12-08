@@ -102,6 +102,13 @@ public:
 
     virtual const TiDB::TableInfo & getTableInfo() const = 0;
 
+    virtual void alterNGramBloomColumns(
+        const TableLockHolder &,
+        const TiDB::TableInfo & table_info,
+        const Context & context,
+        UInt64 read_tso)
+        = 0;
+
     bool isTombstone() const { return tombstone; }
     Timestamp getTombstone() const { return tombstone; }
     void setTombstone(Timestamp tombstone_) { IManageableStorage::tombstone = tombstone_; }
@@ -115,12 +122,16 @@ public:
         const Context & context)
         = 0;
 
+    // read_tso is paired with the complete TableInfo read. Zero means no watermark
+    // is available, as with local or partial metadata updates.
     virtual void alterSchemaChange(
         const TableLockHolder &,
         TiDB::TableInfo & table_info,
         const String & database_name,
         const String & table_name,
-        const Context & context)
+        const Context & context,
+        UInt64 read_tso,
+        bool from_history = false)
         = 0;
 
     virtual DM::ColumnDefines getStoreColumnDefines() const = 0;
