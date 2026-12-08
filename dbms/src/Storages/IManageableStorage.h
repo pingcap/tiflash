@@ -102,6 +102,13 @@ public:
 
     virtual const TiDB::TableInfo & getTableInfo() const = 0;
 
+    virtual void alterNGramBloomColumns(
+        const TableLockHolder &,
+        const TiDB::TableInfo & table_info,
+        const Context & context,
+        UInt64 read_tso)
+        = 0;
+
     bool isTombstone() const { return tombstone; }
     Timestamp getTombstone() const { return tombstone; }
     void setTombstone(Timestamp tombstone_) { IManageableStorage::tombstone = tombstone_; }
@@ -123,7 +130,8 @@ public:
         const String & database_name,
         const String & table_name,
         const Context & context,
-        UInt64 read_tso)
+        UInt64 read_tso,
+        bool from_history = false)
         = 0;
 
     virtual DM::ColumnDefines getStoreColumnDefines() const = 0;

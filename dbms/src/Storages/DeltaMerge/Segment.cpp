@@ -165,7 +165,11 @@ DMFilePtr writeIntoNewDMFile(
         dm_context.global_context.getSettingsRef().dt_small_file_size_threshold,
         dm_context.global_context.getSettingsRef().dt_merged_file_max_size,
         dm_context.keyspace_id);
-    auto output_stream = std::make_shared<DMFileBlockOutputStream>(dm_context.global_context, dmfile, *schema_snap);
+    auto output_stream = std::make_shared<DMFileBlockOutputStream>(
+        dm_context.global_context,
+        dmfile,
+        *schema_snap,
+        dm_context.ngram_bloom_columns);
     const auto * mvcc_stream
         = typeid_cast<const DMVersionFilterBlockInputStream<DM_VERSION_FILTER_MODE_COMPACT> *>(input_stream.get());
 
@@ -965,7 +969,8 @@ DMFilePackFilterResults Segment::loadDMFilePackFilters(
     const ReadLimiterPtr & read_limiter,
     const ScanContextPtr & scan_context,
     const String & tracing_id,
-    const ReadTag & read_tag)
+    const ReadTag & read_tag,
+    const NGramPredicates & ngram_predicates)
 {
     DMFilePackFilterResults pack_filters;
     pack_filters.reserve(dmfiles.size());
@@ -982,7 +987,8 @@ DMFilePackFilterResults Segment::loadDMFilePackFilters(
             read_limiter,
             scan_context,
             tracing_id,
-            read_tag);
+            read_tag,
+            ngram_predicates);
         pack_filters.emplace_back(std::move(pack_filter));
     }
     return pack_filters;
@@ -3552,7 +3558,8 @@ SkippableBlockInputStreamPtr Segment::getConcatSkippableBlockInputStream(
     const RSOperatorPtr & filter,
     UInt64 start_ts,
     size_t expected_block_size,
-    ReadTag read_tag)
+    ReadTag read_tag,
+    const DMFilePackFilterResults & pack_filters)
 {
     static constexpr bool NeedRowID = false;
     // set `is_fast_scan` to true to try to enable clean read
@@ -3573,7 +3580,8 @@ SkippableBlockInputStreamPtr Segment::getConcatSkippableBlockInputStream(
         enable_del_clean_read,
         /* read_packs */ {},
         NeedRowID,
-        bitmap_filter);
+        bitmap_filter,
+        pack_filters);
 
     auto columns_to_read_ptr = std::make_shared<ColumnDefines>(columns_to_read);
 
@@ -3612,7 +3620,8 @@ BlockInputStreamPtr Segment::getLateMaterializationStream(
     const RowKeyRanges & data_ranges,
     const PushDownFilterPtr & filter,
     UInt64 start_ts,
-    size_t expected_block_size)
+    size_t expected_block_size,
+    const DMFilePackFilterResults & pack_filters)
 {
     const auto & filter_columns = filter->filter_columns;
     BlockInputStreamPtr filter_column_stream = getConcatSkippableBlockInputStream(
@@ -3624,7 +3633,8 @@ BlockInputStreamPtr Segment::getLateMaterializationStream(
         filter->rs_operator,
         start_ts,
         expected_block_size,
-        ReadTag::LMFilter);
+        ReadTag::LMFilter,
+        pack_filters);
 
     if (unlikely(filter_columns->size() == columns_to_read.size()))
     {
@@ -3692,7 +3702,8 @@ BlockInputStreamPtr Segment::getLateMaterializationStream(
         filter->rs_operator,
         start_ts,
         expected_block_size,
-        ReadTag::Query);
+        ReadTag::Query,
+        pack_filters);
 
     // construct late materialization stream
     return std::make_shared<LateMaterializationBlockInputStream>(
@@ -3752,6 +3763,30 @@ BlockInputStreamPtr Segment::getBitmapFilterInputStream(
         segment_snap->stable->clearColumnCaches();
     }
 
+    // Only Stable payload reads may use LIKE pack decisions. The MVCC scan above
+    // must see every relevant version, including rows in packs that fail LIKE.
+    // Both LM streams must also agree on block boundaries if loading a summary fails.
+    DMFilePackFilterResults pack_filters;
+    const auto & ctx = dm_context.global_context;
+    const auto & indexed_columns = dm_context.ngram_bloom_columns;
+    if (!indexed_columns.empty() && filter && filter->rs_operator)
+    {
+        NGramPredicates requested;
+        filter->rs_operator->collectNGramPredicates(requested, indexed_columns);
+        if (!requested.empty())
+            pack_filters = loadDMFilePackFilters(
+                segment_snap->stable->getDMFiles(),
+                ctx.getMinMaxIndexCache(),
+                real_ranges,
+                filter->rs_operator,
+                ctx.getFileProvider(),
+                dm_context.getReadLimiter(),
+                dm_context.scan_context,
+                dm_context.tracing_id,
+                ReadTag::Query,
+                requested);
+    }
+
     if (filter && filter->before_where)
     {
         // if has filter conditions pushed down, use late materialization
@@ -3763,7 +3798,8 @@ BlockInputStreamPtr Segment::getBitmapFilterInputStream(
             real_ranges,
             filter,
             start_ts,
-            read_data_block_rows);
+            read_data_block_rows,
+            pack_filters);
     }
 
     auto skippable_stream = getConcatSkippableBlockInputStream(
@@ -3775,7 +3811,8 @@ BlockInputStreamPtr Segment::getBitmapFilterInputStream(
         filter ? filter->rs_operator : EMPTY_RS_OPERATOR,
         start_ts,
         read_data_block_rows,
-        ReadTag::Query);
+        ReadTag::Query,
+        pack_filters);
     auto * vector_index_stream = dynamic_cast<ConcatVectorIndexBlockInputStream *>(skippable_stream.get());
     auto stream = std::make_shared<BitmapFilterBlockInputStream>(columns_to_read, skippable_stream, bitmap_filter);
     if (vector_index_stream)
