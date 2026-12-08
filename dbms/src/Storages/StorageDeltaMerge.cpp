@@ -1477,22 +1477,19 @@ void StorageDeltaMerge::alterSchemaChange(
 
     ColumnsDescription new_columns = getNewColumnsDescription(table_info);
 
-    setColumns(std::move(new_columns));
-
     // Historical reads can advance decoding, but only a current snapshot can order Bloom configuration.
     const bool update_bloom = !from_history && read_tso >= ngram_read_tso;
-    auto current_bloom = std::move(tidb_table_info.tiflash_ngram_bloom);
-    tidb_table_info = table_info;
-    tidb_table_info.tiflash_ngram_bloom = std::move(current_bloom);
-    LOG_DEBUG(log, "Update table_info: {}", tidb_table_info.serialize());
-
     SYNC_FOR("schema_watermark_before_store_update");
     FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::exception_before_schema_store_update);
 
     {
-        // In order to avoid concurrent issue between init store and DDL,
-        // we must acquire the lock before schema changes is applied.
+        // First initialization reads TableInfo and the cached column definitions together under this lock.
+        // Keep the published Bloom configuration until the new metadata is durable.
         std::lock_guard lock(store_mutex);
+        setColumns(std::move(new_columns));
+        auto current_bloom = std::move(tidb_table_info.tiflash_ngram_bloom);
+        tidb_table_info = table_info;
+        tidb_table_info.tiflash_ngram_bloom = std::move(current_bloom);
         if (storeInited())
         {
             _store->applySchemaChanges(tidb_table_info);
@@ -1507,6 +1504,7 @@ void StorageDeltaMerge::alterSchemaChange(
         }
     }
 
+    LOG_DEBUG(log, "Update table_info: {}", tidb_table_info.serialize());
     // Should generate new decoding snapshot and cache block
     decoding_schema_changed = true;
 
