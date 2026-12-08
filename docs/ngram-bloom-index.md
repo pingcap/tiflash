@@ -7,34 +7,121 @@ rows are distributed in handle order. For example, if 64 matches are clustered
 in one of 64 packs, the filter can exclude up to 63 packs. If each pack contains
 one match, it must retain all 64, even at the same row selectivity.
 
-## Configure a column
+## Quick start
 
-Upgrade TiFlash and all TiDB nodes before enabling this feature. Configure at
-least one replica. SET can run while the replica is catching up. Each statement
-sets the size for one ordinary string column. Multiple columns can be configured.
+Upgrade TiFlash and all TiDB nodes before using this feature. TiDB needs
+[column-level DDL support](https://github.com/pingcap/tidb/pull/73969).
+Use a quiet Classic test cluster with one TiFlash instance and the new
+collation protocol. Open a UTF-8 TiDB session and a native TiFlash client
+(`tiflash client` on the replica with its configured host and TCP port).
+Run all blocks in the same TiDB session unless marked **TiFlash**.
 
-SET records the desired configuration in TiDB. Each TiFlash replica picks it
-up asynchronously and builds summaries as it writes Stable files. A successful
-SET does not start a backfill or guarantee coverage of existing rows.
+### 1. Configure a column and load data
+
+Use a fresh database. Stop if `ngram_demo` already exists. The three
+32-row inputs generate 32,768 consecutive primary keys. Only IDs 14 and 15
+contain `退款`, so the matches are close together in handle order.
 
 ```sql
-CREATE TABLE assets (id BIGINT PRIMARY KEY, label TEXT COLLATE utf8mb4_bin);
+CREATE DATABASE ngram_demo;
+USE ngram_demo;
+CREATE TABLE assets (
+    id BIGINT PRIMARY KEY CLUSTERED,
+    label TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+);
 ALTER TABLE assets SET TIFLASH REPLICA 1;
-ALTER TABLE assets SET TIFLASH NGRAM_BLOOM ON COLUMN label GRAM_SIZE 3;
-SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, GRAM_SIZE
-FROM INFORMATION_SCHEMA.TIFLASH_NGRAM_BLOOM
+ALTER TABLE assets SET TIFLASH NGRAM_BLOOM ON COLUMN label GRAM_SIZE 2;
+SELECT COLUMN_NAME, GRAM_SIZE FROM INFORMATION_SCHEMA.TIFLASH_NGRAM_BLOOM
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'assets';
+
+INSERT INTO assets
+WITH RECURSIVE seq(n) AS (
+    SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 31
+)
+SELECT i, CASE i WHEN 14 THEN '退款成功' WHEN 15 THEN '退款失败' ELSE '订单完成' END
+FROM (SELECT 1 + a.n + 32 * b.n + 1024 * c.n AS i
+      FROM seq a CROSS JOIN seq b CROSS JOIN seq c) AS ids;
+```
+
+### 2. Check the replica and write Stable data
+
+The configuration view should show `label` and `2`. Repeat the following
+query until `AVAILABLE` is 1. This means the replica can serve reads.
+
+```sql
+SELECT AVAILABLE FROM INFORMATION_SCHEMA.TIFLASH_REPLICA
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'assets';
 ```
 
-Load enough data to fill several packs and wait for the replica to become
-available before running the TiFlash queries below. An empty table may not
-have local storage yet. Replica availability alone cannot confirm that a
-particular SET has reached the writer.
+**TiFlash** — Check that this replica has persisted the setting before
+requesting a rewrite. Repeat until the query returns 1. This diagnostic
+depends on the local metadata format in this build and assumes only one
+configured column. It does not measure file coverage.
 
 ```sql
-SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) */ id
-FROM assets WHERE LOWER(label) LIKE '%needle%';
+SELECT create_table_query LIKE '%"tiflash_ngram_bloom"%"gram_size":2%' AS synced
+FROM system.tables
+WHERE tidb_database = 'ngram_demo' AND tidb_name = 'assets' AND is_tombstone = 0;
 ```
+
+In TiDB, confirm that the replica sees 32,768 rows. Request a rewrite for
+this small test table and check for warnings.
+
+```sql
+SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) */ COUNT(*) FROM assets;
+ALTER TABLE assets COMPACT TIFLASH REPLICA;
+SHOW WARNINGS;
+EXPLAIN SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) */ id
+FROM assets WHERE label LIKE '%退款%' ORDER BY id;
+```
+
+### 3. Compare the same query with pruning on and off
+
+Look for `mpp[tiflash]` or `cop[tiflash]` in the plan. Take a counter
+reading before the first query, between the two queries and after the last
+one. Subtract consecutive readings. Missing counters start at zero.
+
+**TiFlash** — Take each reading with this query.
+
+```sql
+SELECT event, value FROM system.events WHERE event LIKE 'DMFileNGramBloom%';
+```
+
+In TiDB, run the two statements separately.
+
+```sql
+SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) SET_VAR(tidb_enable_tiflash_ngram_bloom=ON) */ id
+FROM assets WHERE label LIKE '%退款%' ORDER BY id;
+```
+
+```sql
+SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) SET_VAR(tidb_enable_tiflash_ngram_bloom=OFF) */ id
+FROM assets WHERE label LIKE '%退款%' ORDER BY id;
+```
+
+Both queries should return IDs 14 and 15. One local run produced the
+following deltas. Pack counts vary with the physical layout.
+
+| Pruning | IDs | Δ DMFileNGramBloomPackProbes | Δ DMFileNGramBloomPackMisses |
+| --- | --- | ---: | ---: |
+| ON | 14, 15 | 4 | 3 |
+| OFF | 14, 15 | 0 | 0 |
+
+The ON query tested four packs and skipped three. See
+[Verify pruning](#verify-pruning) for the counter definitions and
+[Troubleshooting](#troubleshooting) if the counters stay at zero.
+
+If you want to try the later examples, keep the table until you finish.
+Otherwise, drop the test database you created in step 1.
+
+```sql
+DROP DATABASE ngram_demo;
+```
+
+## Configure a column
+
+Use a public, non-generated string or binary column long enough for the
+gram size. Each column has one setting. To change it, issue SET again.
 
 Choose the gram size by the shortest **consecutive literal** you want to
 search for. TiFlash counts Unicode scalar values. For example, `退款` is two
@@ -45,18 +132,49 @@ scalars and six UTF-8 bytes. All six bytes count toward the input budget.
 | 2 | `退款`, `款成`, `成功` | Two-character searches such as `%退款%` |
 | 3 | `退款成`, `款成功` | Longer literals where common pairs occur in many packs |
 
-Each column has one gram size. To make `%退款%` eligible, replace the previous
-setting with 2. A pattern such as `%退_款%` still has only one-character runs.
+To switch the quick start table to 3-grams, run the following statement.
 
 ```sql
-ALTER TABLE assets SET TIFLASH NGRAM_BLOOM ON COLUMN label GRAM_SIZE 2;
-SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) */ id FROM assets WHERE label LIKE '%退款%';
+ALTER TABLE assets SET TIFLASH NGRAM_BLOOM ON COLUMN label GRAM_SIZE 3;
 ```
 
-A scan ignores summaries with a different gram size until the next rewrite.
-The information schema table reports desired configuration, including when the
-replica count is zero. Save its rows with logical backups and replay SET after
-restoring tables and replicas. SHOW CREATE TABLE omits this storage setting.
+After the replica applies the change, `%退款%` is too short to probe.
+Set the size back to 2 to use the quick start query again. A pattern
+such as `%退_款%` has only one-character runs at either size.
+
+## Configuration lifecycle
+
+SET records one gram size per column ID in TiDB. Configure a positive
+replica count first. You can run SET while the replica is catching up and
+configure multiple columns with separate statements. Schema sync and
+Stable file creation happen separately on each replica.
+
+```mermaid
+flowchart TD
+    A[SET or UNSET in TiDB] --> B[Desired settings in TableInfo]
+    B -->|Async schema sync| C[Local settings per replica]
+    C --> D[New Stable writer]
+    E[Existing Stable files] -->|Only on rewrite| D
+    D -->|Configured and eligible| F[Pack with a summary]
+    D -->|Unset or ineligible| G[Pack without a summary]
+```
+
+The table below describes new reads and writers **after local sync**.
+An operation already in progress can keep its earlier settings. SET and
+UNSET schedule no backfill. Repeating either statement with the same
+effect publishes a fresh TiDB schema version without forcing a rebuild.
+
+| Operation | Existing Stable files | New Stable files |
+| --- | --- | --- |
+| SET size 3 | Only matching 3-gram summaries can be used | Build 3-grams for eligible packs |
+| Repeat SET size 3 | No change | Continue building 3-grams |
+| Change 3 to 2 | Ignore 3-gram summaries | Build 2-grams for eligible packs |
+| UNSET or repeat UNSET | Ignore any remaining summaries | Omit summaries for this column |
+| Disable pruning for a query | Bypass summaries for that query | Writer settings stay unchanged |
+
+The information schema view reports desired settings even when the replica
+count drops to zero. SHOW CREATE TABLE omits them. For a logical backup,
+save the view's rows and replay SET after restoring tables and replicas.
 
 ## How TiFlash builds a summary
 
@@ -76,39 +194,70 @@ restoring tables and replicas. SHOW CREATE TABLE omits this storage setting.
    finalization it writes a directory and the retained bitmaps into a merged
    `<column-id>.ngb` subfile. If no pack qualifies, it omits the subfile.
 
-For example, a pack containing `退款成功`, `退款失败` and NULL contributes
-five distinct 2-grams (`退款`, `款成`, `成功`, `款失` and `失败`). The repeated
-`退款` sets the same bits twice. No window joins `功` to the next row's `退`.
+### From rows to candidate packs
 
-For `LIKE '%支付%'`, a missing bit for `支付` rules out this pack. A positive
-probe only tells TiFlash to keep the pack. Different rows can supply different
-grams, and distinct grams can set the same bits. The original LIKE expression
-still decides which rows match, including for case-sensitive comparisons.
+Consider three small packs with `GRAM_SIZE 2`. The table shows distinct
+grams for illustration. The file stores their hashed bits. Repeated grams
+set the same bits, NULL contributes nothing, and no window crosses a row
+boundary.
+
+| Pack | Values of `label` | Distinct grams |
+| --- | --- | --- |
+| 1 | `退款成功`, `退款失败`, NULL | `退款`, `款成`, `成功`, `款失`, `失败` |
+| 2 | `支付成功`, `支付失败` | `支付`, `付成`, `成功`, `付失`, `失败` |
+| 3 | `退款申请`, `申请成功` | `退款`, `款申`, `申请`, `请成`, `成功` |
+
+For `label LIKE '%退款成功%'`, the literal run yields three overlapping
+grams. A single missing bit for **any** required gram rules out the pack.
+Assuming all three packs have usable summaries and no hash collisions,
+the decisions are as follows.
+
+| Pack | `退款` | `款成` | `成功` | Decision |
+| --- | --- | --- | --- | --- |
+| 1 | Present | Present | Present | Read the pack and evaluate LIKE |
+| 2 | Absent | Absent | Present | Skip |
+| 3 | Present | Absent | Present | Skip |
+
+Only `退款成功` in pack 1 matches. A positive probe cannot establish a match,
+even without a hash collision. For example, a pack containing only
+`退款成` and `款成功` supplies all three grams across two rows. TiFlash
+keeps the pack, then LIKE rejects both rows. Hash collisions can also
+retain a pack. The original predicate preserves case-sensitive semantics
+even though the bitmap uses lowercase grams.
 
 ## When a query can skip packs
 
-Use a positive LIKE predicate on the column or LOWER(column), on its own
-or as part of an AND. Predicates under OR or NOT do not qualify. At least
-one literal run must be as long as the gram size. An unescaped `%` or `_`
-ends the current literal run. The initial implementation
-supports binary, utf8_bin and utf8mb4_bin matching under the new collation
-protocol. Short patterns, unsupported collations and packs without usable
-summaries follow the existing scan path. SET warns for unsupported column
-collations such as utf8mb4_general_ci and utf8mb4_unicode_ci. A CAST (including
-one inserted for an explicit COLLATE) can also prevent pruning. Changing the
-collation to force a probe can change the query result.
+Use a positive LIKE predicate on a direct column or LOWER(column). The
+following examples assume `GRAM_SIZE 2` and pushdown to TiFlash.
+The pattern must be constant and the escape character must be ASCII.
+Under the new collation protocol, the LIKE expression must use
+`binary`, `utf8_bin` or `utf8mb4_bin`. Eligibility allows a probe.
+The pack must still have a usable summary and pass the cost check.
 
-TiDB enables NGram Bloom reads by default. Use a statement hint to bypass
-the summaries for one query, or set the variable for a session. A global
-setting supplies the default for new sessions.
+| Predicate | Eligible? | Reason |
+| --- | --- | --- |
+| `label LIKE '%退款%'` | Yes | One complete gram |
+| `label LIKE '%退款成功%'` | Yes | Three overlapping grams |
+| `label LIKE '%退%'` | No | The literal is too short |
+| `label LIKE '%退_款%'` | No | The wildcard splits the two characters |
+| `label LIKE '%退款%成功%'` | Yes | Two independent runs supply one gram each |
+| `LOWER(label) LIKE '%abc%'` | Yes | LOWER on a direct column is supported |
+| `label LIKE '%退款%' AND label LIKE '%成功%'` | Yes | Each eligible conjunct can prune |
+| `label LIKE '%退款%' OR label LIKE '%成功%'` | No | Predicates under OR are skipped |
+| `label NOT LIKE '%退款%'` | No | Absence cannot rule out a match for NOT LIKE |
+| `label LIKE '%abc%'` with `utf8mb4_general_ci` | No | Unsupported comparison collation |
 
-```sql
-SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) SET_VAR(tidb_enable_tiflash_ngram_bloom=OFF) */ id
-FROM assets WHERE label LIKE '%退款%';
-```
+An unescaped `%` or `_` ends a literal run. Escaped wildcards count as
+literal characters. SET warns for unsupported column collations such as
+utf8mb4_general_ci and utf8mb4_unicode_ci. A CAST (including one inserted
+for an explicit COLLATE) can also prevent pruning. Changing the collation
+to force a probe can change the query result.
 
-This switch controls query-time pruning. TiFlash continues to build summaries
-for configured columns during Stable rewrites.
+TiDB enables `tidb_enable_tiflash_ngram_bloom` by default. Use the
+[quick start](#quick-start) hint to bypass summaries for one query or set
+the variable for a session. A global setting supplies the default for new
+sessions. The switch controls query-time pruning. TiFlash continues to build
+summaries for configured columns during Stable rewrites.
 
 ### When probing costs more than scanning
 
@@ -125,6 +274,54 @@ pass, a query pays for the header, directory and framed bitmap of each covered
 candidate pack it probes, then scans the candidate data. For example, probing
 16 packs with 16 KiB bitmaps reads 256 KiB of bitmap payload plus metadata
 and checksum frames. The TiFlash profile events below count this work.
+
+## Rewrite existing data
+
+Old files gain or lose summaries only as they are rewritten.
+
+Manual COMPACT uses the configuration already applied on the replica. Running
+it immediately after SET or UNSET can still use the previous configuration.
+To cover existing data sooner, wait for schema sync before requesting compaction.
+
+```sql
+ALTER TABLE assets COMPACT TIFLASH REPLICA;
+SHOW WARNINGS;
+```
+
+Compaction consumes I/O. Successful completion does not guarantee that every
+pack has a summary.
+
+## Verify pruning
+
+Follow the [quick start](#quick-start) to compare ordered IDs and counter
+deltas for the same query. EXPLAIN identifies the engine. Only runtime
+measurements tell you whether the filter excluded any packs. The native
+`system.events` counters are cumulative across the TiFlash process.
+With multiple replicas, check every instance serving the query and avoid
+concurrent workloads when attributing deltas.
+
+- `DMFileNGramBloomPackProbes` counts bitmap tests. Multiple predicates can
+  probe the same pack. For example, 24 probes and 12 misses across 12
+  candidate packs can mean all 12 were skipped. Dividing misses by probes
+  would give a misleading 50% skip rate.
+- `DMFileNGramBloomPackMisses` counts packs excluded by a negative probe.
+- `DMFileNGramBloomReadBytes` includes metadata as well as bitmap reads.
+- `DMFileNGramBloomRangeSkips` counts bypasses by the single-candidate
+  cost check. A file with no candidates contributes no range skip.
+
+## Troubleshooting
+
+Start with the TiDB plan, then compare counter deltas on the serving
+replica. The short counter names below omit the `DMFileNGramBloom` prefix.
+
+| Observation | What to check |
+| --- | --- |
+| SET succeeded and the replica is available, but probes stay at zero | Confirm a TiFlash scan, the query switch and [predicate eligibility](#when-a-query-can-skip-packs). Check local schema sync and whether the data has reached Stable files. |
+| ReadBytes rises but PackProbes stays at zero | Reading a header alone costs bytes. After changing gram size, old summaries can still carry the previous size. |
+| RangeSkips rises | A file had one candidate left and the [cost check](#when-probing-costs-more-than-scanning) bypassed the filter. |
+| PackProbes rises but PackMisses stays at zero | Every tested pack may contain the required grams. Check how matches are distributed in handle order and consider false positives. |
+| Only some packs have summaries | Check for older files, invalid UTF-8, saturation and [per-pack and file limits](#estimate-construction-cost). Uncovered packs remain eligible for a normal scan. |
+| The query is slower with pruning on | Compare ReadBytes and PackMisses. Reading bitmaps can outweigh the savings when few packs are excluded. Compare with the OFF hint on the same data. |
 
 ## Configure Stable writers
 
@@ -187,61 +384,6 @@ one-byte zero bitmap and can rule out a match. An uncovered pack must
 be scanned if it remains a candidate.
 See [construction and lookup](ngram-bloom-format.md#construction-and-lookup)
 for the hash, folding rule and file limits.
-
-## Rewrite existing data
-
-SET and UNSET take effect asynchronously on each TiFlash replica.
-After schema sync, subsequent Stable writes use the local configuration.
-Old files gain or lose summaries only as they are rewritten.
-
-Manual COMPACT uses the configuration already applied on the replica. Running
-it immediately after SET or UNSET can still use the previous configuration.
-To cover existing data sooner, wait for schema sync before requesting compaction.
-
-```sql
-ALTER TABLE assets COMPACT TIFLASH REPLICA;
-SHOW WARNINGS;
-```
-
-Compaction consumes I/O. Successful completion does not guarantee that every
-pack has a summary.
-
-## Verify pruning
-
-Use a populated table with several Stable packs and a selective pattern.
-For this example, keep `GRAM_SIZE 2` enabled on `assets.label`. Check the
-TiDB plan with EXPLAIN to confirm a TiFlash scan. The information schema
-view shows the requested setting. It cannot report coverage of a particular file.
-
-On the serving TiFlash instance, use its native client to read these counters
-immediately before and after the query. They are process-wide and cumulative.
-Use a quiet instance for attribution and treat missing counters as zero.
-
-```sql
-SELECT event, value FROM system.events WHERE event LIKE 'DMFileNGramBloom%';
-```
-
-Run the query through TiDB, then repeat with the hint set to OFF. Compare
-the returned IDs and the counter changes for each run separately.
-
-```sql
-SELECT /*+ READ_FROM_STORAGE(TIFLASH[assets]) SET_VAR(tidb_enable_tiflash_ngram_bloom=ON) */ id
-FROM assets WHERE label LIKE '%退款%' ORDER BY id;
-```
-
-- An increase in `DMFileNGramBloomPackProbes` shows that TiFlash tested
-  bitmaps. Multiple predicates can probe a pack more than once.
-- An increase in `DMFileNGramBloomPackMisses` shows that the filter excluded
-  packs. Probes without misses mean Bloom filtering excluded no packs.
-- `DMFileNGramBloomReadBytes` includes metadata. Reading a header alone can
-  increase it without a probe, for example after a gram size change.
-- `DMFileNGramBloomRangeSkips` counts bypasses by the single-candidate
-  cost check. A file with no candidates contributes no range skip.
-
-For example, on a quiet replica with four covered packs, a query that
-probes all four and excludes three adds 4 to the probe counter and 3 to
-the miss counter. With the hint set to OFF, the same query returns the
-same IDs and adds zero to both counters.
 
 ## Remove the configuration
 
