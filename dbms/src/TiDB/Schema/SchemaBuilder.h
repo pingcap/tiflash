@@ -20,6 +20,8 @@
 #include <TiDB/Schema/SchemaGetter.h>
 #include <TiDB/Schema/TableIDMap.h>
 
+#include <unordered_set>
+
 namespace DB
 {
 class IManageableStorage;
@@ -38,6 +40,7 @@ private:
     DatabaseInfoCache & databases;
 
     TableIDMap & table_id_map;
+    std::unordered_set<TableID> exchanged;
 
     const KeyspaceID keyspace_id;
 
@@ -54,6 +57,7 @@ public:
     {}
 
     void applyDiff(const SchemaDiff & diff);
+    void finishBatch();
 
     void syncAllSchema();
 
@@ -97,7 +101,8 @@ private:
         const TiDB::TableInfoPtr & table_info,
         std::string_view action);
 
-    void applyPartitionDiff(DatabaseID database_id, TableID table_id);
+    void tryDropPartition(TableID owner, TableID id, std::string_view reason);
+    void applyPartitionDiff(const SchemaDiff & diff);
     void applyPartitionDiffOnLogicalTable(
         DatabaseID database_id,
         const TiDB::TableInfoPtr & table_info,
@@ -125,6 +130,11 @@ private:
         const TiDB::TableInfoPtr & table_info);
 
     void applyExchangeTablePartition(const SchemaDiff & diff);
+    TiDB::TableInfoPtr moveExchangedTable(
+        DatabaseID db,
+        TableID owner,
+        TableID id,
+        const ManageableStoragePtr & storage);
 
     String tryGetDatabaseDisplayNameFromLocal(DatabaseID database_id);
 

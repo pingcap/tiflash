@@ -40,6 +40,7 @@
 #include <Storages/registerStorages.h>
 #include <TestUtils/TiFlashTestBasic.h>
 #include <TestUtils/TiFlashTestEnv.h>
+#include <TiDB/Decode/DatumCodec.h>
 #include <TiDB/Decode/RowCodec.h>
 #include <TiDB/Schema/SchemaBuilder.h>
 #include <TiDB/Schema/SchemaSyncService.h>
@@ -54,6 +55,7 @@
 #include <ext/scope_guard.h>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 
 namespace DB
@@ -1192,18 +1194,78 @@ private:
 class WatermarkMetadataService : public tikvpb::Tikv::Service
 {
 public:
-    grpc::Status KvGet(grpc::ServerContext *, const kvrpcpb::GetRequest *, kvrpcpb::GetResponse *) override
+    static String stringKey(const String & name)
+    {
+        WriteBufferFromOwnString key;
+        key.write("m", 1);
+        EncodeBytes(name, key);
+        EncodeUInt<UInt64>('s', key);
+        return key.releaseStr();
+    }
+
+    grpc::Status KvScan(grpc::ServerContext *, const kvrpcpb::ScanRequest *, kvrpcpb::ScanResponse *) override
+    {
+        return grpc::Status::OK; // Empty keyspace at bootstrap.
+    }
+
+    std::function<void(const kvrpcpb::GetRequest &)> after_get;
+
+    static String tableKey(DatabaseID db_id, TableID table_id)
+    {
+        WriteBufferFromOwnString key;
+        key.write("m", 1);
+        EncodeBytes(SchemaGetter::getDBKey(db_id), key);
+        EncodeUInt<UInt64>('h', key);
+        EncodeBytes(SchemaGetter::getTableKey(table_id), key);
+        return key.releaseStr();
+    }
+
+    void start()
+    {
+        grpc::ServerBuilder server_builder;
+        int port = 0;
+        server_builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        server_builder.RegisterService(this);
+        server = server_builder.BuildAndStart();
+        RUNTIME_CHECK(server);
+        // Stop the default mock cluster's workers before replacing its RPC/PD
+        // endpoints. This test uses synchronous RPCs only.
+        cluster.rpc_client->stop();
+        cluster.mpp_prober->stop();
+        cluster.thread_pool->stop();
+        cluster.pd_client = std::make_shared<WatermarkMetadataPD>(fmt::format("127.0.0.1:{}", port));
+        cluster.region_cache = std::make_unique<pingcap::kv::RegionCache>(cluster.pd_client, pingcap::ClusterConfig{});
+        cluster.rpc_client = std::make_unique<pingcap::kv::RpcClient>(cluster.pd_client, pingcap::ClusterConfig{});
+    }
+
+    ~WatermarkMetadataService() override
+    {
+        if (server)
+        {
+            server->Shutdown();
+            server->Wait();
+        }
+    }
+
+    grpc::Status KvGet(grpc::ServerContext *, const kvrpcpb::GetRequest * request, kvrpcpb::GetResponse * response)
+        override
     {
         ++snapshot_reads;
-        return grpc::Status::OK; // No live metadata: the table was dropped.
+        if (const auto it = current.find(request->key()); it != current.end())
+            response->set_value(it->second);
+        if (after_get)
+            after_get(*request);
+        return grpc::Status::OK;
     }
 
     grpc::Status MvccGetByKey(
         grpc::ServerContext *,
-        const kvrpcpb::MvccGetByKeyRequest *,
+        const kvrpcpb::MvccGetByKeyRequest * request,
         kvrpcpb::MvccGetByKeyResponse * response) override
     {
         ++historical_reads;
+        if (request->key() != history_key)
+            return grpc::Status::OK;
         // Deliberately return out-of-order historical versions. The real
         // TxnStructure::mvccGet must select the newest TableInfo.
         for (auto [tso, value] : {std::pair{10, old_info}, {30, latest_info}, {20, old_info}})
@@ -1215,6 +1277,10 @@ public:
         return grpc::Status::OK;
     }
 
+    pingcap::kv::Cluster cluster;
+    std::unique_ptr<grpc::Server> server;
+    std::map<String, String> current;
+    String history_key;
     String old_info;
     String latest_info;
     std::atomic<UInt64> snapshot_reads{0};
@@ -1234,31 +1300,14 @@ TEST_F(SchemaWatermarkBoundaryTest, HistoricalMVCCFallbackPublishesLatestSchema)
     column.name = "historical_col4";
     historical_info.columns.push_back(column);
     service.latest_info = historical_info.serialize();
-    grpc::ServerBuilder server_builder;
-    int port = 0;
-    server_builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-    server_builder.RegisterService(&service);
-    auto server = server_builder.BuildAndStart();
-    ASSERT_NE(server, nullptr);
-    SCOPE_EXIT({
-        server->Shutdown();
-        server->Wait();
-    });
-
-    pingcap::kv::Cluster cluster;
-    // Stop the default mock cluster's workers before replacing its RPC/PD
-    // endpoints. This test uses synchronous RPCs only.
-    cluster.rpc_client->stop();
-    cluster.mpp_prober->stop();
-    cluster.thread_pool->stop();
-    cluster.pd_client = std::make_shared<WatermarkMetadataPD>(fmt::format("127.0.0.1:{}", port));
-    cluster.region_cache = std::make_unique<pingcap::kv::RegionCache>(cluster.pd_client, pingcap::ClusterConfig{});
-    cluster.rpc_client = std::make_unique<pingcap::kv::RpcClient>(cluster.pd_client, pingcap::ClusterConfig{});
+    const auto db_id = MockTiDB::instance().getDBIDByName(db_name).second;
+    service.history_key = service.tableKey(db_id, table_id);
+    service.start();
+    auto & cluster = service.cluster;
     SchemaGetter getter(&cluster, 300, NullspaceID);
     DatabaseInfoCache databases;
     TableIDMap mapping(Logger::get());
     SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, databases, mapping);
-    const auto db_id = MockTiDB::instance().getDBIDByName(db_name).second;
     EXPECT_FALSE(builder.applyTable(db_id, table_id, table_id, false));
     EXPECT_EQ(snapshot()->schema_read_tso, 100);
     EXPECT_EQ(service.historical_reads.load(), 0);
@@ -1310,6 +1359,292 @@ TEST_F(SchemaWatermarkBoundaryTest, HistoricalMVCCFallbackPublishesLatestSchema)
         stream->readSuffix();
     }
     EXPECT_EQ(count, 2);
+}
+
+// Each batch sees only the final metadata, including the database prefix of a renamed table.
+class ExchangeSchemaSyncTest : public SchemaSyncTest
+{
+protected:
+    WatermarkMetadataService service;
+    TiDBSchemaSyncer<false, false> syncer{KVClusterPtr(&service.cluster, [](auto *) {}), NullspaceID};
+    Int64 version = 1;
+    DatabaseID db, dest;
+    TiDB::TableInfo p, q, ordinary;
+    TableID incoming, outgoing, other;
+
+    void put(DatabaseID database, const TiDB::TableInfo & info)
+    {
+        service.current[service.tableKey(database, info.id)] = info.serialize();
+    }
+
+    void diff(SchemaActionType type, DatabaseID database, TableID id, TableID old = 0, TableID owner = 0)
+    {
+        const bool exchange = type == SchemaActionType::ExchangeTablePartition;
+        ++version;
+        service.current[service.stringKey("SchemaVersionKey")] = std::to_string(version);
+        service.current[service.stringKey(SchemaGetter::getSchemaDiffKey(version))] = fmt::format(
+            R"({{"version":{},"type":{},"schema_id":{},"table_id":{},"old_schema_id":{},"old_table_id":{},)"
+            R"("affected_options":[{{"schema_id":{},"table_id":{},"old_schema_id":0,"old_table_id":{}}}]}})",
+            version,
+            static_cast<int>(type),
+            database,
+            id,
+            exchange ? database : db,
+            exchange ? old : 0,
+            exchange ? db : 0,
+            exchange ? owner : old,
+            exchange ? 0 : old);
+    }
+
+    void SetUp() override
+    {
+        SchemaSyncTest::SetUp();
+        service.current[service.stringKey("SchemaVersionKey")] = "1";
+        service.current[service.stringKey("Diff:1")] = "1";
+        service.start();
+        ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+
+        auto & mock = MockTiDB::instance();
+        db = mock.newDataBase("src");
+        dest = mock.newDataBase("dest");
+        const ColumnsDescription columns({{"s", typeFromString("String")}});
+        auto [pid, parts] = mock.newPartitionTable("src", "p", columns, 10, "", {"p0", "p1"});
+        auto [qid, others] = mock.newPartitionTable("src", "q", columns, 10, "", {"q0", "q1"});
+        incoming = mock.newTable("src", "n", columns, 10, "");
+        outgoing = parts.front();
+        other = parts.back();
+        p = *mock.getTableInfoByID(pid);
+        q = *mock.getTableInfoByID(qid);
+        ordinary = *mock.getTableInfoByID(incoming);
+        for (auto * info : {&p, &q, &ordinary})
+        {
+            info->state = TiDB::StatePublic;
+            put(db, *info);
+            diff(SchemaActionType::CreateTable, db, info->id);
+        }
+        ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+        for (auto id : {incoming, outgoing, other, others.front()})
+            ASSERT_TRUE(syncer.syncTableSchema(global_ctx, id));
+    }
+
+    void renameOrdinary()
+    {
+        service.current.erase(service.tableKey(db, incoming));
+        put(dest, ordinary);
+        diff(SchemaActionType::RenameTable, dest, incoming);
+        ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    }
+
+    void exchange()
+    {
+        service.current.erase(service.tableKey(db, incoming));
+        p.partition.definitions.front().id = incoming;
+        ordinary.id = outgoing;
+        put(db, p);
+        put(db, ordinary);
+        diff(SchemaActionType::ExchangeTablePartition, db, outgoing, incoming, p.id);
+    }
+
+    void dropThenExchange()
+    {
+        p.partition.definitions.pop_back();
+        --p.partition.num;
+        diff(SchemaActionType::DropTablePartition, db, p.id, other);
+        exchange();
+    }
+
+    void exchangeAndDropIncoming()
+    {
+        exchange();
+        p.partition.definitions.erase(p.partition.definitions.begin());
+        --p.partition.num;
+        put(db, p);
+        diff(SchemaActionType::DropTablePartition, db, p.id, incoming);
+    }
+
+    void checkLive(TableID id, DatabaseID database, TableID owner)
+    {
+        SCOPED_TRACE(id);
+        auto storage = mustGetSyncedTable(id);
+        EXPECT_FALSE(storage->isTombstone());
+        ASSERT_EQ(storage->getDatabaseName(), fmt::format("db_{}", database));
+        // Only after checking liveness, verify the mapping through the first lookup.
+        String key;
+        service.after_get = [&](const auto & request) {
+            if (key.empty())
+                key = request.key();
+        };
+        EXPECT_TRUE(syncer.syncTableSchema(global_ctx, id));
+        service.after_get = {};
+        EXPECT_EQ(key, service.tableKey(database, owner));
+    }
+};
+
+TEST_F(ExchangeSchemaSyncTest, MovesToAnotherPartitionBeforeEmptyFinalDiff)
+{
+    dropThenExchange();
+    service.current.erase(service.tableKey(db, outgoing));
+    ordinary.id = q.partition.definitions.front().id;
+    q.partition.definitions.front().id = outgoing;
+    put(db, q);
+    put(db, ordinary);
+    diff(SchemaActionType::ExchangeTablePartition, db, ordinary.id, outgoing, q.id);
+    service.current[service.stringKey("SchemaVersionKey")] = std::to_string(version + 1);
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    EXPECT_TRUE(mustGetSyncedTable(other)->isTombstone());
+    checkLive(outgoing, db, q.id);
+    checkLive(incoming, db, p.id);
+    checkLive(ordinary.id, db, ordinary.id);
+}
+
+TEST_F(ExchangeSchemaSyncTest, CrossDatabaseRename)
+{
+    dropThenExchange();
+    service.current.erase(service.tableKey(db, outgoing));
+    diff(SchemaActionType::RenameTable, dest, outgoing);
+    // Fail after the new partition list has been persisted. The retry must reconstruct the exchange.
+    service.current[service.tableKey(dest, outgoing)] = "{";
+    ASSERT_THROW(syncer.syncSchemas(global_ctx), DB::Exception);
+    ASSERT_TRUE(mustGetSyncedTable(other)->isTombstone());
+    put(dest, ordinary);
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    EXPECT_FALSE(syncer.syncSchemas(global_ctx));
+    EXPECT_TRUE(mustGetSyncedTable(other)->isTombstone());
+    checkLive(outgoing, dest, outgoing);
+    checkLive(incoming, db, p.id);
+}
+
+TEST_F(ExchangeSchemaSyncTest, DropsIncomingPartition)
+{
+    exchangeAndDropIncoming();
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    EXPECT_TRUE(mustGetSyncedTable(incoming)->isTombstone());
+    checkLive(other, db, p.id);
+    checkLive(outgoing, db, outgoing);
+}
+
+TEST_F(ExchangeSchemaSyncTest, DropsPartitionOwner)
+{
+    exchange();
+    service.current.erase(service.tableKey(db, p.id));
+    diff(SchemaActionType::DropTable, db, p.id);
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    for (auto id : {p.id, incoming, other})
+        EXPECT_TRUE(mustGetSyncedTable(id)->isTombstone());
+    checkLive(outgoing, db, outgoing);
+}
+
+TEST_F(ExchangeSchemaSyncTest, HistoricalRenameFollowedByDrop)
+{
+    dropThenExchange();
+    service.current.erase(service.tableKey(db, outgoing));
+    service.history_key = service.tableKey(dest, outgoing);
+    service.latest_info = ordinary.serialize();
+    diff(SchemaActionType::RenameTable, dest, outgoing);
+    diff(SchemaActionType::DropTable, dest, outgoing);
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    EXPECT_GT(service.historical_reads.load(), 0);
+    EXPECT_TRUE(mustGetSyncedTable(outgoing)->isTombstone());
+    checkLive(incoming, db, p.id);
+}
+
+TEST_F(ExchangeSchemaSyncTest, DropInProgress)
+{
+    dropThenExchange();
+    ordinary.state = TiDB::StateWriteOnly;
+    put(db, ordinary);
+    diff(SchemaActionType::DropTable, db, outgoing);
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    EXPECT_TRUE(mustGetSyncedTable(outgoing)->isTombstone());
+    checkLive(incoming, db, p.id);
+}
+
+TEST_F(ExchangeSchemaSyncTest, RetryWithPersistedPartitionList)
+{
+    exchangeAndDropIncoming();
+    // A prior attempt persisted the final list, but did not finish retiring the physical ID.
+    ASSERT_TRUE(syncer.syncTableSchema(global_ctx, p.id));
+    ASSERT_EQ(mustGetSyncedTable(p.id)->getTableInfo().partition.definitions.size(), 1);
+    ASSERT_FALSE(mustGetSyncedTable(incoming)->isTombstone());
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    EXPECT_TRUE(mustGetSyncedTable(incoming)->isTombstone());
+    checkLive(outgoing, db, outgoing);
+}
+
+TEST_F(ExchangeSchemaSyncTest, AddPartitionAfterExchange)
+{
+    exchange();
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    auto & added = p.partition.definitions.emplace_back();
+    added.id = MockTiDB::instance().newTableID();
+    added.name = "p2";
+    ++p.partition.num;
+    put(db, p);
+    diff(SchemaActionType::AddTablePartition, db, p.id);
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    checkLive(outgoing, db, outgoing);
+    checkLive(incoming, db, p.id);
+}
+
+TEST_F(ExchangeSchemaSyncTest, LateRegistrationInOldDatabase)
+{
+    renameOrdinary();
+    mustDropSyncedTable(fmt::format("db_{}", db), fmt::format("t_{}", outgoing));
+    service.current.erase(service.tableKey(dest, incoming));
+    p.partition.definitions.front().id = incoming;
+    ordinary.id = outgoing;
+    put(db, p);
+    put(dest, ordinary);
+    diff(SchemaActionType::ExchangeTablePartition, dest, outgoing, incoming, p.id);
+
+    // A table-level request opened the previous snapshot, but only registers its storage
+    // after EXCHANGE has been applied and before the batch's empty final diff returns.
+    const auto last_key = service.stringKey(SchemaGetter::getSchemaDiffKey(version + 1));
+    service.current[service.stringKey("SchemaVersionKey")] = std::to_string(version + 1);
+    service.after_get = [&](const auto & request) {
+        if (request.key() != last_key)
+            return;
+        MockSchemaGetter stale;
+        DatabaseInfoCache databases;
+        TableIDMap mapping(Logger::get());
+        SchemaBuilder<MockSchemaGetter, SchemaNameMapper> builder(stale, global_ctx, databases, mapping);
+        ASSERT_TRUE(builder.applyTable(db, p.id, outgoing, false));
+        ASSERT_EQ(mustGetSyncedTable(outgoing)->getDatabaseName(), fmt::format("db_{}", db));
+    };
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    service.after_get = {};
+    checkLive(outgoing, dest, outgoing);
+    checkLive(incoming, db, p.id);
+}
+
+TEST_F(ExchangeSchemaSyncTest, OfflineFlashbackAndCrossDatabaseExchange)
+{
+    renameOrdinary();
+    diff(SchemaActionType::DropTable, dest, incoming);
+    ASSERT_TRUE(syncer.syncSchemas(global_ctx));
+    ASSERT_TRUE(mustGetSyncedTable(incoming)->isTombstone());
+    ASSERT_EQ(mustGetSyncedTable(incoming)->getDatabaseName(), fmt::format("db_{}", dest));
+
+    // While TiFlash was offline, the ordinary table was restored and exchanged with src.p.
+    auto & mock = MockTiDB::instance();
+    mock.dropTable(global_ctx, "src", "n", false);
+    ordinary.id = outgoing;
+    mock.addTable("dest", std::move(ordinary));
+    p.partition.definitions.front().id = incoming;
+    mock.getTableByName("src", "p")->table_info = p;
+    MockSchemaGetter getter;
+    DatabaseInfoCache databases;
+    TableIDMap mapping(Logger::get());
+    SchemaBuilder<MockSchemaGetter, SchemaNameMapper> restore(getter, global_ctx, databases, mapping);
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        ASSERT_NO_THROW(restore.syncAllSchema());
+        EXPECT_FALSE(mustGetSyncedTable(incoming)->isTombstone());
+        EXPECT_EQ(mustGetSyncedTable(incoming)->getDatabaseName(), fmt::format("db_{}", db));
+        EXPECT_EQ(mustGetSyncedTable(outgoing)->getDatabaseName(), fmt::format("db_{}", dest));
+        EXPECT_EQ(mapping.findTableIDInPartitionMap(incoming), p.id);
+        EXPECT_EQ(mapping.findTableIDInDatabaseMap(outgoing), dest);
+    }
 }
 
 TEST_F(SchemaSyncTest, SchemaDiff)
