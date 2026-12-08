@@ -833,7 +833,7 @@ void MockTiDB::renameTables(const std::vector<std::tuple<std::string, std::strin
 {
     std::scoped_lock lock(tables_mutex);
     version++;
-    SchemaDiff diff{};
+    SchemaDiff diff;
     for (const auto & [database_name, table_name, new_table_name] : table_name_map)
     {
         TablePtr table = getTableByNameInternal(database_name, table_name);
@@ -862,9 +862,9 @@ void MockTiDB::renameTables(const std::vector<std::tuple<std::string, std::strin
 
     diff.type = SchemaActionType::RenameTables;
     diff.schema_id = diff.affected_opts[0].schema_id;
-    diff.old_schema_id = diff.affected_opts[0].old_schema_id;
+    diff.old_schema_id = diff.affected_opts[0].schema_id;
     diff.table_id = diff.affected_opts[0].table_id;
-    diff.affected_opts.erase(diff.affected_opts.begin());
+    diff.old_table_id = diff.affected_opts[0].old_table_id;
     diff.version = version;
     version_diff[version] = diff;
 }

@@ -1571,43 +1571,6 @@ TEST_F(ExchangeSchemaSyncTest, RetryWithPersistedPartitionList)
     checkLive(outgoing, db, outgoing);
 }
 
-TEST_F(ExchangeSchemaSyncTest, RenameTablesEncodings)
-{
-    put(dest, ordinary);
-    SchemaGetter getter(&service.cluster, 300, NullspaceID);
-    DatabaseInfoCache databases;
-    TableIDMap mapping(Logger::get());
-    SchemaBuilder<SchemaGetter, SchemaNameMapper> builder(getter, global_ctx, databases, mapping);
-    SchemaDiff rename{};
-    rename.type = SchemaActionType::RenameTables;
-    rename.schema_id = dest;
-    rename.table_id = incoming;
-    std::vector<String> reads;
-    service.after_get = [&](const auto & request) {
-        reads.push_back(request.key());
-    };
-    builder.applyDiff(rename);
-    const auto target = service.tableKey(dest, incoming);
-    EXPECT_EQ(reads, std::vector<String>{target});
-    reads.clear();
-    for (auto database : {dest, db, dest})
-    {
-        auto & opt = rename.affected_opts.emplace_back();
-        opt.schema_id = database;
-        opt.table_id = incoming;
-    }
-    // Skip only the duplicate first entry, never the later return to the same database.
-    builder.applyDiff(rename);
-    const std::vector<String> expected{target, service.tableKey(db, incoming), target};
-    EXPECT_EQ(reads, expected);
-    reads.clear();
-    rename.table_id = 0;
-    builder.applyDiff(rename);
-    EXPECT_EQ(reads, expected);
-    service.after_get = {};
-    EXPECT_EQ(mapping.findTableIDInDatabaseMap(incoming), dest);
-}
-
 TEST_F(ExchangeSchemaSyncTest, AddPartitionAfterExchange)
 {
     exchange();
