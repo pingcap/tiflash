@@ -241,8 +241,9 @@ public: // Stats
     RegionData::OrphanKeysInfo & orphanKeysInfo() { return data.orphan_keys_info; }
     const RegionData::OrphanKeysInfo & orphanKeysInfo() const { return data.orphan_keys_info; }
 
-    // Bind a region to a RegionTable. It could not be bound to another table any more.
-    // All memory changes to this region would reflect to the binded table.
+    // Bind this Region's table-level memory accounting to ctx. Changing contexts transfers
+    // the Region's total size from the old context to the new one. Pass nullptr to unbind.
+    // Passing the current context keeps the existing accounting.
     void setRegionTableCtx(RegionTableCtxPtr ctx) const;
     RegionTableCtxPtr getRegionTableCtx() const { return data.getRegionTableCtx(); }
     RegionTableCtxPtr resetRegionTableCtx() const { return data.resetRegionTableCtx(); }
