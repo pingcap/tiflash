@@ -1,5 +1,7 @@
 # NGram Bloom summary layout
 
+For SQL examples and writer settings, see the [usage guide](ngram-bloom-index.md).
+
 A classic Stable V3 DMFile can store one `<column-id>.ngb` merged subfile per
 configured text column. The containing DMFile supplies its physical range,
 checksum algorithm and frame length. Writers require a persisted checksum
@@ -63,10 +65,16 @@ XXH3 setting a frame header occupies 16 bytes.
 
 ## Construction and lookup
 
-Within one literal run the builder lowercases each Unicode scalar and packs
+The writer starts a fresh window for each non-NULL value and treats every
+character in the stored value literally. The query compiler uses the same
+window for each literal run of the LIKE pattern. Unescaped `%` and `_`
+reset the query window. Escaped wildcards contribute literal characters.
+
+Both paths apply the same lowercase mapping to each Unicode scalar and pack
 the most recent `gram_size` consecutive scalars into an unsigned integer,
 using 21 bits per scalar and placing the oldest scalar first (most significant).
-The resulting gram occupies 42 bits for size 2 or 63 bits for size 3. It applies CityHash v1.0.2 `Hash128to64` to the pair
+Both supported sizes fit in one UInt64 (42 bits for size 2 and 63 bits for
+size 3). Each path applies CityHash v1.0.2 `Hash128to64` to the pair
 `(gram, 0x9e3779b97f4a7c15)`. For hash h, probe i tests bit
 `(low32(h) + i * (high32(h) | 1)) & (8*B - 1)`, with i from 0 through
 k−1. Bit 0 is the low bit of byte 0. The original LIKE expression evaluates
