@@ -43,7 +43,7 @@ private:
 
     Int64 cur_version;
     // Publish the snapshot before replay can skip an unregistered physical table.
-    std::atomic<UInt64> schema_sync_tso{0};
+    std::atomic<UInt64> ngram_sync_tso{0};
 
     // Ensure `syncSchemas` will only executed by one thread.
     std::mutex mutex_for_sync_schema;
@@ -111,7 +111,7 @@ private:
         databases.clear();
         table_id_map.clear();
         cur_version = 0;
-        schema_sync_tso = 0;
+        ngram_sync_tso = 0;
     }
 };
 

@@ -69,7 +69,7 @@ extern const char exception_before_rename_table_old_meta_removed[];
 extern const char force_context_path[];
 extern const char force_set_num_regions_for_table[];
 extern const char random_ddl_fail_when_rename_partitions[];
-extern const char exception_before_schema_metadata_persist[];
+extern const char exception_before_ngram_metadata_persist[];
 } // namespace FailPoints
 
 // defined in StorageSystemDTLocalIndexes.cpp
@@ -173,13 +173,18 @@ public:
         }
     }
 
-    NGramBloomColumnSizes persistedNGramBloomColumns(const ManageableStoragePtr & storage)
+    TiDB::TableInfo persistedTableInfo(const ManageableStoragePtr & storage)
     {
         const auto database = global_ctx.getDatabase(storage->getDatabaseName());
         const auto ast = database->getCreateTableQuery(global_ctx, storage->getTableName());
         const auto & engine = *typeid_cast<const ASTCreateQuery &>(*ast).storage->engine;
         const auto & field = typeid_cast<const ASTLiteral &>(*engine.arguments->children.at(1)).value;
-        return TiDB::TableInfo(field.safeGet<String>(), NullspaceID).tiflash_ngram_bloom;
+        return TiDB::TableInfo(field.safeGet<String>(), NullspaceID);
+    }
+
+    NGramBloomColumnSizes persistedNGramBloomColumns(const ManageableStoragePtr & storage)
+    {
+        return persistedTableInfo(storage).tiflash_ngram_bloom;
     }
 
     // Reset the schema syncer to mock TiFlash shutdown
@@ -802,7 +807,7 @@ try
 }
 CATCH
 
-class SchemaWatermarkBoundaryTest : public SchemaSyncTest
+class NGramBloomSchemaTest : public SchemaSyncTest
 {
 protected:
     void SetUp() override
@@ -830,19 +835,29 @@ protected:
         ASSERT_TRUE(builder.applyTable(db_id, table_id, table_id, false));
     }
 
-    DecodingStorageSchemaSnapshotConstPtr snapshot(bool with_version = true)
-    {
-        auto lock = storage->lockStructureForShare(getThreadNameAndID());
-        return storage->getSchemaSnapshotAndBlockForDecoding(lock, false, with_version).first;
-    }
-
-    const String db_name = "watermark_boundary_db";
+    const String db_name = "ngram_schema_db";
     TableID table_id = 0;
     ManageableStoragePtr storage;
     TiDB::TableInfo table_info;
 };
 
-TEST_F(SchemaWatermarkBoundaryTest, NGramBloomStoreInitBeforeSchemaPublication)
+TEST_F(NGramBloomSchemaTest, OrdinaryAlterStillAppliesDelayedColumns)
+{
+    auto store = std::static_pointer_cast<StorageDeltaMerge>(storage)->getStore();
+    table_info.columns.back().name = "newer";
+    applySchema(table_info, 300);
+    ASSERT_TRUE(store->getHeader()->has("newer"));
+
+    // The release branch applies full ALTERs in arrival order, even without Bloom configuration.
+    table_info.columns.back().name = "delayed";
+    applySchema(table_info, 200);
+    EXPECT_EQ(storage->getTableInfo().columns.back().name, "delayed");
+    EXPECT_FALSE(store->getHeader()->has("newer"));
+    EXPECT_TRUE(store->getHeader()->has("delayed"));
+    EXPECT_EQ(persistedTableInfo(storage).columns.back().name, "delayed");
+}
+
+TEST_F(NGramBloomSchemaTest, NGramBloomStoreInitBeforeSchemaPublication)
 {
     auto dm = std::static_pointer_cast<StorageDeltaMerge>(storage);
     table_info.columns.back().tp = TiDB::TypeString;
@@ -855,7 +870,7 @@ TEST_F(SchemaWatermarkBoundaryTest, NGramBloomStoreInitBeforeSchemaPublication)
     next.columns.back().id = 4;
     next.columns.back().name = "col4";
     next.tiflash_ngram_bloom = {{4, 2}};
-    auto point = SyncPointCtl::enableInScope("schema_watermark_before_store_update");
+    auto point = SyncPointCtl::enableInScope("ngram_bloom_before_store_update");
     auto ddl = std::async(std::launch::async, [&] { applySchema(next, 200); });
     point.waitAndPause();
     DM::DeltaMergeStorePtr store;
@@ -878,7 +893,7 @@ TEST_F(SchemaWatermarkBoundaryTest, NGramBloomStoreInitBeforeSchemaPublication)
 }
 
 #ifndef NDEBUG
-TEST_F(SchemaWatermarkBoundaryTest, NGramBloomStoreInitAfterFailedSchemaPersistence)
+TEST_F(NGramBloomSchemaTest, NGramBloomStoreInitAfterFailedSchemaPersistence)
 {
     auto dm = std::static_pointer_cast<StorageDeltaMerge>(storage);
     auto next = table_info;
@@ -889,8 +904,8 @@ TEST_F(SchemaWatermarkBoundaryTest, NGramBloomStoreInitAfterFailedSchemaPersiste
     next.columns.push_back(column);
     next.tiflash_ngram_bloom = {{4, 2}};
     {
-        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
-        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
         EXPECT_THROW(applySchema(next, 200), DB::Exception);
     }
 
@@ -900,10 +915,17 @@ TEST_F(SchemaWatermarkBoundaryTest, NGramBloomStoreInitAfterFailedSchemaPersiste
     EXPECT_TRUE(store->getHeader()->has("col4"));
     EXPECT_TRUE(store->getNGramBloomColumns().empty());
     EXPECT_TRUE(persistedNGramBloomColumns(storage).empty());
-    EXPECT_EQ(snapshot()->schema_read_tso, 0);
-    applySchema(next, 200);
+    EXPECT_TRUE(storage->getTableInfo().tiflash_ngram_bloom.empty());
+    EXPECT_EQ(persistedTableInfo(storage).columns.size(), table_info.columns.size());
+
+    // A configuration-only retry must finish the interrupted ALTER with the local columns.
+    {
+        auto lock = storage->lockForAlter(getThreadNameAndID());
+        storage->alterNGramBloomColumns(lock, next, global_ctx, 200);
+    }
     EXPECT_EQ(dm->getStore(), store);
-    EXPECT_EQ(snapshot()->schema_read_tso, 200);
+    EXPECT_EQ(persistedTableInfo(storage).columns.back().name, "col4");
+    EXPECT_EQ(storage->getTableInfo().tiflash_ngram_bloom, next.tiflash_ngram_bloom);
     EXPECT_EQ(store->getNGramBloomColumns(), next.tiflash_ngram_bloom);
     EXPECT_EQ(persistedNGramBloomColumns(storage), next.tiflash_ngram_bloom);
 }
@@ -911,10 +933,10 @@ TEST_F(SchemaWatermarkBoundaryTest, NGramBloomStoreInitAfterFailedSchemaPersiste
 
 namespace
 {
-class WatermarkMetadataPD : public pingcap::pd::MockPDClient
+class NGramMetadataPD : public pingcap::pd::MockPDClient
 {
 public:
-    explicit WatermarkMetadataPD(String address_)
+    explicit NGramMetadataPD(String address_)
         : address(std::move(address_))
     {}
 
@@ -944,7 +966,7 @@ private:
     const String address;
 };
 
-class WatermarkMetadataService : public tikvpb::Tikv::Service
+class NGramMetadataService : public tikvpb::Tikv::Service
 {
 public:
     static String stringKey(const String & name)
@@ -986,12 +1008,12 @@ public:
         cluster.rpc_client->stop();
         cluster.mpp_prober->stop();
         cluster.thread_pool->stop();
-        cluster.pd_client = std::make_shared<WatermarkMetadataPD>(fmt::format("127.0.0.1:{}", port));
+        cluster.pd_client = std::make_shared<NGramMetadataPD>(fmt::format("127.0.0.1:{}", port));
         cluster.region_cache = std::make_unique<pingcap::kv::RegionCache>(cluster.pd_client, pingcap::ClusterConfig{});
         cluster.rpc_client = std::make_unique<pingcap::kv::RpcClient>(cluster.pd_client, pingcap::ClusterConfig{});
     }
 
-    ~WatermarkMetadataService() override
+    ~NGramMetadataService() override
     {
         if (server)
         {
@@ -1057,7 +1079,7 @@ try
     const auto physical = partitioned ? mock.newPartition(logical, "p0", 20, true) : logical;
     auto & info = mock.getTableByName("lazy", "t")->table_info;
     info.replica_info.count = 1;
-    WatermarkMetadataService service;
+    NGramMetadataService service;
     const auto table_key = service.tableKey(db, logical);
     const auto version_key = service.stringKey("SchemaVersionKey");
     const auto last_diff = service.stringKey("Diff:4");
@@ -1267,7 +1289,7 @@ try
     auto & current = tables.table("nt");
     auto historical = current;
     historical.tiflash_ngram_bloom.clear();
-    WatermarkMetadataService service;
+    NGramMetadataService service;
     service.history_key = service.tableKey(tables.db_id, id);
     service.latest_info = historical.serialize();
     service.start();
@@ -1281,18 +1303,20 @@ try
     tables.replayDDL(id);
     tables.checkConfig(id, current.tiflash_ngram_bloom);
 
-    // The current full read is stale for decoding but newer than the last configuration.
+    // The historical read at 300 must not block a current UNSET at 250.
     current.tiflash_ngram_bloom.clear();
     tables.getter.read_tso = 250;
     ASSERT_TRUE(tables.builder.applyTable(tables.db_id, id, id, false));
     tables.checkConfig(id, {});
+    // The delayed ALTER still updates columns, but cannot resurrect the old SET.
+    current.columns.front().name = "delayed_label";
     current.tiflash_ngram_bloom = tables.trigram;
     tables.getter.read_tso = 225;
     ASSERT_TRUE(tables.builder.applyTable(tables.db_id, id, id, false));
     tables.checkConfig(id, {});
-    auto storage = mustGetSyncedTable(id);
-    auto lock = storage->lockStructureForShare(getThreadNameAndID());
-    EXPECT_EQ(storage->getSchemaSnapshotAndBlockForDecoding(lock, false, true).first->schema_read_tso, 300);
+    auto storage = std::static_pointer_cast<StorageDeltaMerge>(mustGetSyncedTable(id));
+    EXPECT_TRUE(storage->getStore()->getHeader()->has("delayed_label"));
+    EXPECT_EQ(persistedTableInfo(storage).columns.front().name, "delayed_label");
 }
 CATCH
 
@@ -1440,7 +1464,7 @@ try
     NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
     const auto nt = afterDDL(tables.table("nt"));
     const auto pt = afterDDL(tables.table("pt"));
-    WatermarkMetadataService service;
+    NGramMetadataService service;
     service.current[service.tableKey(target, nt.id)] = nt.serialize();
     service.current[service.tableKey(target, pt.id)] = pt.serialize();
     service.start();
@@ -1472,8 +1496,8 @@ try
 #ifndef NDEBUG
     {
         // Fail the first configuration publication after its rename. The second table must still be in the source database.
-        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
-        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
         EXPECT_THROW(builder.applyDiff(rename), DB::Exception);
         checkTable(tables, tables.table("nt"), partition_first ? tables.db_id : target);
         checkTable(tables, tables.table("pt"), partition_first ? target : tables.db_id);
@@ -1516,7 +1540,7 @@ try
     const auto & initial = tables.table("nt");
     const auto nt = afterDDL(initial);
     const auto pt = afterDDL(tables.table("pt"));
-    WatermarkMetadataService service;
+    NGramMetadataService service;
     service.current[service.tableKey(tables.db_id, nt.id)] = nt.serialize();
     service.current[service.tableKey(tables.nt_db_id, pt.id)] = pt.serialize();
     service.history_key = service.tableKey(middle, nt.id);
@@ -1562,7 +1586,7 @@ try
     NGramBloomExchange tables(*this, global_ctx, GetParam() != 3, /*cross_database=*/true);
     const auto & pt = tables.table("pt");
     const auto final_info = afterDDL(pt);
-    WatermarkMetadataService service;
+    NGramMetadataService service;
     service.current[service.tableKey(tables.nt_db_id, pt.id)] = final_info.serialize();
     service.start();
     SchemaGetter getter(&service.cluster, 300, NullspaceID);
@@ -1593,7 +1617,7 @@ try
     auto historical = initial;
     historical.tiflash_ngram_bloom = {{initial.columns.front().id, 2}};
 
-    WatermarkMetadataService service;
+    NGramMetadataService service;
     service.history_key = service.tableKey(middle, initial.id);
     service.latest_info = historical.serialize();
     service.current[service.tableKey(tables.db_id, initial.id)] = final_info.serialize();
@@ -1615,8 +1639,8 @@ try
     diff.schema_id = tables.db_id;
 #ifndef NDEBUG
     {
-        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
-        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
         EXPECT_THROW(builder.applyDiff(diff), DB::Exception);
         // Rename succeeded, so replay must refresh even if the table is already at the destination.
         checkTable(tables, initial, tables.db_id);
@@ -1634,7 +1658,7 @@ TEST_P(NGramBloomRenameTest, RecoverTableAfterConfigDDL)
 try
 {
     NGramBloomExchange tables(*this, global_ctx, GetParam() != 3);
-    WatermarkMetadataService absent;
+    NGramMetadataService absent;
     absent.start();
     SchemaGetter getter(&absent.cluster, 200, NullspaceID);
     SchemaBuilder<SchemaGetter, SchemaNameMapper> dropper(getter, global_ctx, tables.databases, tables.mapping);
@@ -1651,7 +1675,7 @@ try
     ASSERT_EQ(absent.snapshot_reads.load(), 2);
     for (auto id : {tables.logical, tables.incoming, tables.outgoing, tables.unchanged})
         ASSERT_TRUE(mustGetSyncedTable(id)->isTombstone());
-    WatermarkMetadataService current;
+    NGramMetadataService current;
     const auto pt = afterDDL(tables.table("pt"));
     const auto nt = afterDDL(tables.table("nt"));
     for (const auto * info : {&pt, &nt})
@@ -1691,8 +1715,8 @@ try
     diff.type = SchemaActionType::ActionRecoverSchema;
 #ifndef NDEBUG
     {
-        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
-        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
         EXPECT_THROW(tables.builder.applyDiff(diff), DB::Exception);
         EXPECT_TRUE(db->isTombstone());
         EXPECT_FALSE(tables.databases.exists(tables.db_id));
@@ -1720,7 +1744,7 @@ try
     tables.builder.applyDiff(diff);
     for (auto id : {tables.logical, tables.outgoing, tables.unchanged})
         ASSERT_TRUE(mustGetSyncedTable(id)->isTombstone());
-    WatermarkMetadataService archive;
+    NGramMetadataService archive;
     archive.history_key = archive.tableKey(tables.db_id, initial.id);
     archive.latest_info = afterDDL(initial).serialize();
     archive.start();
@@ -1751,8 +1775,8 @@ try
     diff.type = SchemaActionType::RecoverTable;
 #ifndef NDEBUG
     {
-        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
-        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
         EXPECT_THROW(tables.builder.applyDiff(diff), DB::Exception);
         // All partitions are already live when persistence fails. Retry must still publish the configuration.
         for (auto id : {tables.logical, tables.outgoing, tables.unchanged})
@@ -1776,7 +1800,7 @@ try
     tables.mapping.emplaceTableID(std::numeric_limits<TableID>::max(), tables.db_id);
     const auto & pt = tables.table("pt");
     const auto nt = afterDDL(tables.table("nt"));
-    WatermarkMetadataService service;
+    NGramMetadataService service;
     WriteBufferFromOwnString db_key;
     db_key.write("m", 1);
     EncodeBytes("DBs", db_key);
@@ -1992,11 +2016,13 @@ try
         getter.read_tso = tso;
         ASSERT_TRUE(builder.applyTable(db_id, table_id, table_id, false));
     };
-    auto schema_tso = [&] {
+    auto decoding_epoch = [&] {
         auto lock = storage->lockStructureForShare(getThreadNameAndID());
-        return storage->getSchemaSnapshotAndBlockForDecoding(lock, false, true).first->schema_read_tso;
+        return storage->getSchemaSnapshotAndBlockForDecoding(lock, false, true).first->decoding_schema_epoch;
     };
     full_read(100);
+    const auto initial_epoch = decoding_epoch();
+    auto store = std::static_pointer_cast<StorageDeltaMerge>(storage)->getStore();
     mock.addColumnToTable(db, "t", {"other", typeFromString("Int64")}, Field(Int64(0)));
     std::swap(info.columns[1], info.columns[2]);
     info.columns[1].offset = 1;
@@ -2005,14 +2031,17 @@ try
     sync_config(200);
     EXPECT_EQ(storage->getTableInfo().columns.size(), 2);
     EXPECT_EQ(storage->getTableInfo().getNGramBloomColumns(), trigram);
-    EXPECT_EQ(schema_tso(), 100);
+    EXPECT_EQ(decoding_epoch(), initial_epoch);
+    EXPECT_EQ(store->getNGramBloomColumns(), trigram);
 
     // A delayed full read can publish its columns without replacing a newer configuration.
     info.tiflash_ngram_bloom.clear();
     full_read(175);
     EXPECT_EQ(storage->getTableInfo().columns.size(), 3);
     EXPECT_EQ(storage->getTableInfo().getNGramBloomColumns(), trigram);
-    EXPECT_EQ(schema_tso(), 175);
+    EXPECT_GT(decoding_epoch(), initial_epoch);
+    EXPECT_TRUE(store->getHeader()->has("other"));
+    EXPECT_EQ(store->getNGramBloomColumns(), trigram);
     sync_config(150);
     EXPECT_EQ(storage->getTableInfo().getNGramBloomColumns(), trigram);
 
@@ -2027,7 +2056,8 @@ try
     info.tiflash_ngram_bloom = trigram;
     sync_config(275);
     EXPECT_TRUE(storage->getTableInfo().getNGramBloomColumns().empty());
-    EXPECT_EQ(schema_tso(), 300);
+    EXPECT_TRUE(store->getNGramBloomColumns().empty());
+    const auto unset_epoch = decoding_epoch();
 
     // A future column reusing the name and position of the old column has a different physical ID.
     info.columns[2].id += 100;
@@ -2038,16 +2068,19 @@ try
     EXPECT_EQ(persistedNGramBloomColumns(storage), replaced);
     EXPECT_TRUE(storage->getTableInfo().getNGramBloomColumns().empty());
     EXPECT_EQ(storage->getTableInfo().columns[2].id, label_id);
+    EXPECT_EQ(decoding_epoch(), unset_epoch);
+    EXPECT_TRUE(store->getNGramBloomColumns().empty());
     // This complete snapshot contains the replacement column but predates its SET.
     info.tiflash_ngram_bloom.clear();
     full_read(325);
     EXPECT_EQ(storage->getTableInfo().getNGramBloomColumns(), replaced);
     EXPECT_EQ(persistedNGramBloomColumns(storage), replaced);
-    EXPECT_EQ(schema_tso(), 325);
+    EXPECT_EQ(store->getNGramBloomColumns(), replaced);
+    const auto replaced_epoch = decoding_epoch();
+    EXPECT_GT(replaced_epoch, unset_epoch);
 
     // Fail the metadata write and verify that retrying the same timestamp updates both disk and the live writer.
     info.tiflash_ngram_bloom.clear();
-    auto store = std::static_pointer_cast<StorageDeltaMerge>(storage)->getStore();
     const auto path = global_ctx.getDatabase(storage->getDatabaseName())->getTableMetadataPath(storage->getTableName());
     const auto backup = path + ".backup";
     {
@@ -2065,7 +2098,7 @@ try
     sync_config(375);
     EXPECT_TRUE(persistedNGramBloomColumns(storage).empty());
     EXPECT_TRUE(store->getNGramBloomColumns().empty());
-    EXPECT_EQ(schema_tso(), 325);
+    EXPECT_EQ(decoding_epoch(), replaced_epoch);
 }
 CATCH
 
@@ -2087,8 +2120,8 @@ try
             tables.checkConfig(id, expected);
     };
     auto replay_unchanged = [&] {
-        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
-        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
         EXPECT_NO_THROW(apply());
     };
     info.tiflash_ngram_bloom = tables.trigram;
@@ -2106,8 +2139,8 @@ try
     check(bigram);
 #ifndef NDEBUG
     {
-        FailPointHelper::enableFailPoint(FailPoints::exception_before_schema_metadata_persist);
-        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_schema_metadata_persist); });
+        FailPointHelper::enableFailPoint(FailPoints::exception_before_ngram_metadata_persist);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_before_ngram_metadata_persist); });
         EXPECT_THROW(apply(), DB::Exception);
         check(bigram);
     }

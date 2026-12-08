@@ -171,8 +171,7 @@ public:
         const String & database_name,
         const String & table_name,
         const Context & context,
-        UInt64 read_tso,
-        bool from_history = false) override;
+        std::optional<UInt64> ngram_config_tso = std::nullopt) override;
 
     void setTableInfo(const TiDB::TableInfo & table_info_) override { tidb_table_info = table_info_; }
 
@@ -304,16 +303,17 @@ private:
     // The table schema synced from TiDB
     TiDB::TableInfo tidb_table_info;
 
+    // Protected by the alter lock. Even an empty configuration orders later Bloom updates.
+    UInt64 last_ngram_config_tso = 0;
+    // A configuration-only write must not persist columns from an unfinished ALTER.
+    bool schema_update_pending = false;
+
     mutable std::mutex decode_schema_mutex;
     DecodingStorageSchemaSnapshotPtr decoding_schema_snapshot;
     // The following two members must be used under the protection of table structure lock
     bool decoding_schema_changed = false;
     // internal epoch for `decoding_schema_snapshot`
     Int64 decoding_schema_epoch = 1;
-    // An incomplete alter has no value. A committed schema without a known watermark has value zero.
-    std::optional<UInt64> schema_read_tso = 0;
-    // A configuration-only refresh may be newer than the local decoding schema.
-    UInt64 ngram_read_tso = 0;
 
     // avoid creating block every time when decoding row
     std::vector<BlockUPtr> cache_blocks;

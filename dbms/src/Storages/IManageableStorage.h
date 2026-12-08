@@ -24,6 +24,7 @@
 #include <Storages/KVStore/StorageEngineType.h>
 #include <Storages/KVStore/Types.h>
 
+#include <optional>
 
 namespace TiDB
 {
@@ -122,16 +123,15 @@ public:
         const Context & context)
         = 0;
 
-    // read_tso is paired with the complete TableInfo read. Zero means no watermark
-    // is available, as with local or partial metadata updates.
+    // Only current TiDB snapshots can publish Bloom settings. Partial updates and
+    // historical reads still apply their schema but leave the configuration intact.
     virtual void alterSchemaChange(
         const TableLockHolder &,
         TiDB::TableInfo & table_info,
         const String & database_name,
         const String & table_name,
         const Context & context,
-        UInt64 read_tso,
-        bool from_history = false)
+        std::optional<UInt64> ngram_config_tso = std::nullopt)
         = 0;
 
     virtual DM::ColumnDefines getStoreColumnDefines() const = 0;

@@ -96,7 +96,7 @@ bool TiDBSchemaSyncer<mock_getter, mock_mapper>::syncSchemasByGetter(Context & c
             cur_version,
             version);
 
-        schema_sync_tso = std::max(schema_sync_tso.load(), getter.read_tso);
+        ngram_sync_tso = std::max(ngram_sync_tso.load(), getter.read_tso);
         if (cur_version <= 0)
         {
             // first load all db and tables
@@ -251,7 +251,7 @@ std::tuple<bool, String> TiDBSchemaSyncer<mock_getter, mock_mapper>::trySyncTabl
 
     // After registration, later replays will see this storage. An earlier replay may have
     // missed it even while cur_version is unchanged. Recheck just this ID at a fresh snapshot.
-    if (created && getter.read_tso < schema_sync_tso.load())
+    if (created && getter.read_tso < ngram_sync_tso.load())
     {
         const auto [mapped, db, owner] = table_id_map.findDatabaseIDAndLogicalTableID(physical_table_id);
         if (!mapped)
