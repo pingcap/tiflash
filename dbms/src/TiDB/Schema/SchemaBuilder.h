@@ -40,6 +40,7 @@ private:
     DatabaseInfoCache & databases;
 
     TableIDMap & table_id_map;
+    std::unordered_set<TableID> exchanged;
 
     const KeyspaceID keyspace_id;
 
@@ -55,8 +56,8 @@ public:
         , log(Logger::get(fmt::format("keyspace={}", keyspace_id)))
     {}
 
-    void applyDiff(const SchemaDiff & diff, std::unordered_set<TableID> * exchanged = nullptr);
-    void reconcileExchange(TableID physical_id, bool rename_only = false);
+    void applyDiff(const SchemaDiff & diff);
+    void finishBatch();
 
     void syncAllSchema();
 
@@ -107,11 +108,7 @@ private:
         const TiDB::TableInfoPtr & table_info,
         std::string_view action);
 
-    void applyPartitionDiff(DatabaseID database_id, TableID table_id);
-    void applyPartitionDiffOnLogicalTable(
-        DatabaseID database_id,
-        const TiDB::TableInfoPtr & table_info,
-        const ManageableStoragePtr & storage);
+    void applyPartitionDiff(const SchemaDiff & diff);
 
     void applyRenameTable(DatabaseID database_id, TableID table_id);
 
@@ -135,7 +132,12 @@ private:
         const ManageableStoragePtr & storage,
         const TiDB::TableInfoPtr & table_info);
 
-    void applyExchangeTablePartition(const SchemaDiff & diff, std::unordered_set<TableID> * exchanged);
+    void applyExchangeTablePartition(const SchemaDiff & diff);
+    TiDB::TableInfoPtr moveExchangedTable(
+        DatabaseID db,
+        TableID owner,
+        TableID id,
+        const ManageableStoragePtr & storage);
 
     String tryGetDatabaseDisplayNameFromLocal(DatabaseID database_id);
 

@@ -1038,6 +1038,7 @@ TEST_F(SchemaWatermarkBoundaryTest, ExchangePartitionPreservesPublishedSchemaPai
     affected.table_id = logical_id;
     exchange.affected_opts.push_back(affected);
     builder.applyDiff(exchange);
+    builder.finishBatch();
     EXPECT_EQ(mapping.findTableIDInPartitionMap(table_id), logical_id);
     EXPECT_EQ(mapping.findTableIDInDatabaseMap(partition_id), db_id);
     // Exchanging ownership does not change the physical rows or the published
@@ -2140,6 +2141,12 @@ struct NGramBloomExchange
         return diff;
     }
 
+    void exchange()
+    {
+        builder.applyDiff(exchangeInTiDB());
+        builder.finishBatch();
+    }
+
     void replayDDL(TableID id, SchemaActionType action = SchemaActionType::ModifyTiFlashNgramBloom)
     {
         SchemaDiff diff{};
@@ -2301,6 +2308,7 @@ try
     tables.builder.applyDiff(exchange);
     if (GetParam())
         tables.replayDDL(tables.outgoing);
+    tables.builder.finishBatch();
     EXPECT_TRUE(mustGetSyncedTable(removed)->isTombstone());
     for (auto id : {tables.outgoing, tables.incoming, tables.unchanged})
         EXPECT_FALSE(mustGetSyncedTable(id)->isTombstone());
@@ -2370,6 +2378,17 @@ struct ExchangeBatch
         put(t.db_id, t.table("pt"));
         diff(SchemaActionType::DropTablePartition, t.db_id, t.logical, t.unchanged);
         diff(SchemaActionType::ExchangeTablePartition, t.db_id, t.outgoing, t.incoming, t.logical);
+    }
+
+    void exchangeAndDropIncoming(NGramBloomExchange & t)
+    {
+        t.exchangeInTiDB();
+        service.current.erase(service.tableKey(t.db_id, t.incoming));
+        put(t.db_id, t.table("nt"));
+        diff(SchemaActionType::ExchangeTablePartition, t.db_id, t.outgoing, t.incoming, t.logical);
+        t.mock.dropPartition(t.db, "pt", t.incoming);
+        put(t.db_id, t.table("pt"));
+        diff(SchemaActionType::DropTablePartition, t.db_id, t.logical, t.incoming);
     }
 
     void check(NGramBloomExchange & t, TableID id, DatabaseID db, const TiDB::TableInfo & owner)
@@ -2539,13 +2558,28 @@ try
     ExchangeBatch batch(global_ctx);
     NGramBloomExchange t(*this, global_ctx, GetParam());
     batch.prepare(t);
-    t.exchangeInTiDB();
-    batch.service.current.erase(batch.service.tableKey(t.db_id, t.incoming));
-    batch.put(t.db_id, t.table("nt"));
-    batch.diff(SchemaActionType::ExchangeTablePartition, t.db_id, t.outgoing, t.incoming, t.logical);
-    t.mock.dropPartition(t.db, "pt", t.incoming);
-    batch.put(t.db_id, t.table("pt"));
-    batch.diff(SchemaActionType::DropTablePartition, t.db_id, t.logical, t.incoming);
+    batch.exchangeAndDropIncoming(t);
+    ASSERT_TRUE(batch.syncer.syncSchemas(global_ctx));
+    EXPECT_TRUE(mustGetSyncedTable(t.incoming)->isTombstone());
+    batch.check(t, t.unchanged, t.db_id, t.table("pt"));
+    batch.check(t, t.outgoing, t.db_id, t.table("nt"));
+}
+CATCH
+
+TEST_F(SchemaSyncTest, NGramBloomBatchRetriesDropWithPersistedPartitionList)
+try
+{
+    ExchangeBatch batch(global_ctx);
+    NGramBloomExchange t(*this, global_ctx, true);
+    batch.prepare(t);
+    batch.exchangeAndDropIncoming(t);
+    // Simulate a prior attempt that persisted the final partition list but missed the physical DROP.
+    ASSERT_TRUE(t.builder.applyTable(t.db_id, t.logical, t.logical, false));
+    const auto & defs = mustGetSyncedTable(t.logical)->getTableInfo().partition.definitions;
+    ASSERT_EQ(defs.size(), 1);
+    ASSERT_EQ(defs.front().id, t.unchanged);
+    ASSERT_FALSE(mustGetSyncedTable(t.incoming)->isTombstone());
+
     ASSERT_TRUE(batch.syncer.syncSchemas(global_ctx));
     EXPECT_TRUE(mustGetSyncedTable(t.incoming)->isTombstone());
     batch.check(t, t.unchanged, t.db_id, t.table("pt"));
@@ -2583,7 +2617,12 @@ try
     tables.table("nt").tiflash_ngram_bloom.clear();
     tables.replayDDL(tables.logical, SchemaActionType::AddTablePartition);
     tables.builder.applyDiff(exchange);
+    // The next DDL needs the new directory, but only the final owner can authorize recovery.
+    const auto moved = mustGetSyncedTable(tables.outgoing);
+    EXPECT_EQ(moved->getDatabaseName(), fmt::format("db_{}", tables.nt_db_id));
+    EXPECT_TRUE(moved->isTombstone());
     tables.replayDDL(tables.outgoing);
+    tables.builder.finishBatch();
     const auto storage = mustGetSyncedTable(tables.outgoing);
     EXPECT_FALSE(storage->isTombstone());
     EXPECT_EQ(storage->getDatabaseName(), fmt::format("db_{}", tables.nt_db_id));
@@ -2601,6 +2640,7 @@ try
     tables.replayDDL(tables.logical, SchemaActionType::AddTablePartition);
     ASSERT_TRUE(mustGetSyncedTable(tables.outgoing)->isTombstone());
     tables.builder.applyDiff(exchange);
+    tables.builder.finishBatch();
     EXPECT_TRUE(mustGetSyncedTable(tables.outgoing)->isTombstone());
     tables.checkConfig(tables.incoming, tables.trigram);
 }
@@ -2610,7 +2650,7 @@ TEST_F(SchemaSyncTest, NGramBloomExchangeThenUnset)
 try
 {
     NGramBloomExchange tables(*this, global_ctx, /*configured=*/true);
-    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.exchange();
     tables.table("pt").tiflash_ngram_bloom.clear();
     tables.getter.read_tso = 300;
     tables.replayDDL(tables.logical);
@@ -2622,7 +2662,7 @@ TEST_F(SchemaSyncTest, NGramBloomExchangeThenSet)
 try
 {
     NGramBloomExchange tables(*this, global_ctx, /*configured=*/false);
-    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.exchange();
     tables.table("pt").tiflash_ngram_bloom = tables.trigram;
     tables.getter.read_tso = 300;
     tables.replayDDL(tables.logical);
@@ -2638,7 +2678,7 @@ try
     tables.table("nt").tiflash_ngram_bloom = bigram;
     tables.replayDDL(tables.incoming);
     tables.getter.read_tso = 300;
-    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.exchange();
     tables.checkAfterExchange(tables.trigram, bigram);
 
     // Only the partitioned table is configured when the same IDs are exchanged back.
@@ -2647,7 +2687,7 @@ try
     tables.replayDDL(tables.outgoing);
     std::swap(tables.incoming, tables.outgoing);
     tables.getter.read_tso = 500;
-    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.exchange();
     tables.checkAfterExchange(tables.trigram, {});
 }
 CATCH
@@ -2656,7 +2696,7 @@ TEST_F(SchemaSyncTest, NGramBloomExchangeThenAddPartitionAndUnset)
 try
 {
     NGramBloomExchange tables(*this, global_ctx, true);
-    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.exchange();
     // The previous partition list still includes the ID now owned by the standalone table.
     tables.mock.newPartition(tables.logical, "p2", 30, true);
     tables.getter.read_tso = 300;
@@ -2682,6 +2722,7 @@ try
     // The final partition list is ahead of the local mapping. Do not publish to the standalone table yet.
     tables.checkConfig(tables.incoming, tables.trigram);
     tables.builder.applyDiff(exchange);
+    tables.builder.finishBatch();
     tables.checkAfterExchange({}, {});
 }
 CATCH
@@ -2701,6 +2742,7 @@ try
     tables.checkConfig(tables.outgoing, tables.trigram);
     tables.builder.applyDiff(second);
     tables.replayDDL(tables.logical);
+    tables.builder.finishBatch();
     tables.checkAfterExchange({}, tables.trigram);
     EXPECT_TRUE(getTiFlashDatabase(tables.nt_db)
                     ->isTableExist(global_ctx, mustGetSyncedTable(tables.outgoing)->getTableName()));
@@ -2713,7 +2755,7 @@ TEST_F(SchemaSyncTest, NGramBloomExchangeColdFullSync)
 try
 {
     NGramBloomExchange tables(*this, global_ctx, /*configured=*/true);
-    tables.builder.applyDiff(tables.exchangeInTiDB());
+    tables.exchange();
     ASSERT_EQ(mustGetSyncedTable(tables.incoming)->getTableInfo().belonging_table_id, InvalidTableID);
     ASSERT_EQ(mustGetSyncedTable(tables.outgoing)->getTableInfo().belonging_table_id, tables.logical);
 

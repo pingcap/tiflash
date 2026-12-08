@@ -141,7 +141,6 @@ Int64 TiDBSchemaSyncer<mock_getter, mock_mapper>::syncSchemaDiffs(
     fiu_do_on(FailPoints::force_schema_sync_diff_fail, { return SchemaGetter::SchemaVersionNotExist; });
 
     SchemaBuilder<Getter, NameMapper> builder(getter, context, databases, table_id_map);
-    std::unordered_set<TableID> exchanged;
     Int64 cur_apply_version = cur_version;
 
     // If `schema diff` got empty `schema diff`, we should handle it these ways:
@@ -194,13 +193,12 @@ Int64 TiDBSchemaSyncer<mock_getter, mock_mapper>::syncSchemaDiffs(
             return SchemaGetter::SchemaVersionNotExist;
         }
 
-        builder.applyDiff(*diff, &exchanged);
+        builder.applyDiff(*diff);
     }
 
     // Diffs share the final snapshot, but only now does the ID map reflect the entire applied prefix.
     // Rebuild the candidates from the diffs on retry, even if a previous attempt already cleared a tombstone.
-    for (const auto id : exchanged)
-        builder.reconcileExchange(id);
+    builder.finishBatch();
     return cur_apply_version;
 }
 
