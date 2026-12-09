@@ -323,6 +323,23 @@ replica. The short counter names below omit the `DMFileNGramBloom` prefix.
 | Only some packs have summaries | Check for older files, invalid UTF-8, saturation and [per-pack and file limits](#estimate-construction-cost). Uncovered packs remain eligible for a normal scan. |
 | The query is slower with pruning on | Compare ReadBytes and PackMisses. Reading bitmaps can outweigh the savings when few packs are excluded. Compare with the OFF hint on the same data. |
 
+## Which settings to tune
+
+| Setting | Scope and default | Why this scope |
+| --- | --- | --- |
+| `GRAM_SIZE` | TiDB column DDL, explicitly 2 or 3 | Pick the shortest consecutive literal that matters for searches on that column. Each replica applies SET and UNSET through schema sync. |
+| `dt_ngram_bloom_max_pack_input_bytes` | TiFlash instance profile, 524288 bytes | Bounds background work on each configured column in each pack. The operator can trade compaction and ingestion CPU for coverage. |
+| `dt_ngram_bloom_hash_count` | TiFlash instance profile, 1–7, default 7 | Shared Stable writers use this count to build bitmaps. Changing it affects write CPU, folding and eventual read costs across queries. |
+| `tidb_enable_tiflash_ngram_bloom` | TiDB statement or session, enabled by default. A global value supplies the session default. | Lets a query bypass pruning or compare ON and OFF on the same files. |
+
+The engine fixes the working bitmap at 16 KiB. Retaining a larger bitmap
+could help exclude packs, but would cost more to read and leave less of the
+file's 16 MiB per-column budget for later packs. Average column width alone
+cannot predict that trade-off. The engine derives both thresholds from the
+hash count. The folding threshold limits estimated false positives for a
+single absent gram. The saturation threshold stops spending CPU once even
+several absent grams are unlikely to exclude the pack.
+
 ## Configure Stable writers
 
 These TiFlash profile settings control construction for all configured columns
@@ -343,10 +360,13 @@ the last value for background writers. A new session can then show the
 default in `system.settings`. To reset the writer value, set the default
 explicitly or omit the key and restart the server.
 
-Each DMFile writer takes a snapshot of both values at creation. A reload
-affects only subsequent writers, even during compaction. Existing files keep
-their summaries until rewritten. A scan can read packs built with different
-probe counts because each bitmap records its own count.
+Reloading the TiFlash profile updates the pair of settings used by subsequent
+DMFile writers. A writer that has already started finishes with its original
+snapshot, even during compaction. TiDB SQL exposes no session or per-query
+override for the writer's hash count. Operators can reload it independently
+of TiDB schema sync. New or rewritten files use the new writer settings.
+Existing bitmaps keep their recorded count and remain readable alongside
+new ones until their files are rewritten.
 
 - `dt_ngram_bloom_max_pack_input_bytes` bounds the sum of uncompressed,
   non-NULL bytes in one configured column of one pack. Each value also has an
@@ -357,8 +377,12 @@ probe counts because each bitmap records its own count.
   usage during compaction and snapshot ingestion.
 - `dt_ngram_bloom_hash_count` accepts integers from 1 to 7. It sets the number
   of bitmap positions per gram. Fewer probes may reduce CPU and delay
-  saturation, but can increase false positives for short patterns. The SQL
-  `GRAM_SIZE` setting independently controls the length of each gram.
+  saturation. To control false positives for short patterns, the writer uses
+  a tighter folding limit for smaller counts. For example, at 3 probes it
+  accepts a half-sized bitmap when its set-bit density is at most about 21.54%,
+  compared with 50% at 7 probes. A smaller count can therefore retain a
+  larger bitmap and increase summary bytes read. Compare build CPU, bytes read
+  and packs excluded on rewritten data before choosing a new setting.
 
 ### Estimate construction cost
 

@@ -181,7 +181,8 @@
 ## also fit within 1 MiB. Exceeding either limit leaves the pack uncovered.
 ## A budget of 0 allows only packs with zero input bytes.
 # dt_ngram_bloom_max_pack_input_bytes = 524288
-## Number of bitmap probes per gram (1 to 7). Readers use each pack's stored count.
+## Bitmap probes per gram (1 to 7). Lower counts use a tighter folding threshold
+## and may retain larger bitmaps. Readers use each pack's stored count.
 # dt_ngram_bloom_hash_count = 7
 
 ## Compression algorithm of DeltaTree Storage Engine

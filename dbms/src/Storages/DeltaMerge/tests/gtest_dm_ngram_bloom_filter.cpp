@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <random>
 #include <string>
 
@@ -237,7 +238,10 @@ TEST_P(NGramBloomProbeCountTest, FoldingUsesSmallestAcceptableBitmap)
     EXPECT_FALSE(empty.mayMatch(compileTrigrams("abc")));
 
     std::mt19937_64 rows(11390);
+    // Together these grams occupy exactly 8 of 16 bits at k=6 and k=7.
+    // The 2-byte fold meets the target at k=7, but exceeds it at k=6.
     filter.add("abc");
+    filter.add("but");
     size_t row = 0;
     size_t last_size = 0;
     for (size_t row_count : {0, 5, 30, 200, 1200})
@@ -263,6 +267,7 @@ TEST_P(NGramBloomProbeCountTest, FoldingUsesSmallestAcceptableBitmap)
         last_size = payload.bytes.size();
         EXPECT_TRUE(filter.mayMatch(compileTrigrams("abc")));
         EXPECT_TRUE(payload.mayMatch(compileTrigrams("abc")));
+        EXPECT_TRUE(payload.mayMatch(compileTrigrams("but")));
         if (!value.empty())
             EXPECT_TRUE(payload.mayMatch(compileTrigrams(value)));
 
@@ -276,7 +281,8 @@ TEST_P(NGramBloomProbeCountTest, FoldingUsesSmallestAcceptableBitmap)
             size_t occupied = 0;
             for (auto byte : expected)
                 occupied += std::popcount(byte);
-            if (occupied <= size * 4 || size == NGramBloomFilter::Bytes)
+            const double density = static_cast<double>(occupied) / (size * 8);
+            if ((density <= 0.5 && std::pow(density, GetParam()) <= 0.01) || size == NGramBloomFilter::Bytes)
             {
                 EXPECT_EQ(payload.bytes, expected);
                 break;

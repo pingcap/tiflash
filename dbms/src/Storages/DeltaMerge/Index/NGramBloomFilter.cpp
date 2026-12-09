@@ -232,7 +232,11 @@ NGramBloomPayload NGramBloomPayload::encode(const NGramBloomFilter & filter)
     UInt32 size = filter.bits.size();
     std::array<UInt8, NGramBloomFilter::Bytes - 1> workspace;
     UInt8 * next = workspace.data();
-    if (filter.set_bits <= size * 4)
+    // For one absent gram the estimated false-positive probability is density^k.
+    // Cap folding at 1% estimated probability and at 50% density.
+    const double max_density = std::min(0.5, std::pow(0.01, 1.0 / filter.hash_count));
+    auto max_set_bits = static_cast<UInt32>(size * 8 * max_density);
+    if (filter.set_bits <= max_set_bits)
     {
         while (size > 1)
         {
@@ -243,7 +247,8 @@ NGramBloomPayload NGramBloomPayload::encode(const NGramBloomFilter & filter)
                 next[i] = data[i] | data[half + i];
                 occupied += std::popcount(next[i]);
             }
-            if (occupied > half * 4)
+            max_set_bits /= 2;
+            if (occupied > max_set_bits)
                 break;
             data = next;
             next += half;

@@ -81,13 +81,19 @@ k−1. Bit 0 is the low bit of byte 0. The original LIKE expression evaluates
 the remaining rows.
 
 The writer selects k from 1 through 7 (default 7) and starts with a
-16,384-byte working bitmap. After completing a pack, it folds the upper
-half onto the lower half by bitwise OR
-while the resulting density is at most 50%. Each halving maps all the original
-probe positions into the smaller mask and can introduce extra positives. The
-reader probes the stored B and k directly. If the full working bitmap is
-already denser than 50%, the writer retains it at full size while the pack is
-eligible. The folding density limit stays at 50% for every k.
+16,384-byte working bitmap. After completing a pack it tries halving the
+bitmap by OR-ing the upper half onto the lower half. It measures the fraction
+`d` of set bits in the **candidate** bitmap. Under the independent-bit model,
+a single absent gram passes with probability approximately `d^k`. The writer
+accepts the fold when `d <= min(0.50, 0.01^(1/k))` and tries the next halving.
+At k = 3 the limit is about 21.54%. At k = 7 the model gives 51.79%,
+so the 50% cap applies.
+
+A rejected fold leaves the last accepted bitmap in place, or the full
+working bitmap if the first fold would exceed the limit. The 1% target
+only governs folding. Even a denser full bitmap can help rule out a query
+with several absent grams. The reader uses the stored size B and k. OR
+preserves the bits for every inserted gram.
 
 The builder skips NULL rows. A covered pack containing no grams, including an
 all-NULL pack, stores a one-byte zero bitmap with the selected k. Before
