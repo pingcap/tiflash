@@ -189,10 +189,19 @@ save the view's rows and replay SET after restoring tables and replicas.
    UTF-8. It lowercases each scalar and slides the window one scalar at a time.
    The window starts over at each row. All rows in that column and pack
    contribute to the same bitmap.
-4. The writer hashes each gram into a 16 KiB working bitmap. It discards a
-   nearly saturated bitmap and folds a sparse one to save space. At file
-   finalization it writes a directory and the retained bitmaps into a merged
-   `<column-id>.ngb` subfile. If no pack qualifies, it omits the subfile.
+4. The writer hashes each gram into a 16 KiB working bitmap. After hashing,
+   it tries folding the bitmap in half. At file finalization it writes the
+   directory and retained bitmaps to `<column-id>.ngb` if any pack qualifies.
+
+| Trigger | Writer action | Keep the summary for this column and pack? |
+| --- | --- | --- |
+| The next fold would exceed the density threshold | Stop folding. Keep the last accepted bitmap, or the full 16 KiB if the first fold would exceed the threshold. | Yes |
+| The working bitmap reaches the saturation threshold during hashing | Stop hashing immediately and discard the partial bitmap. | No |
+| Pack input exceeds its budget, a value exceeds 1 MiB, UTF-8 is invalid, or the file budget cannot fit the summary | Leave this column uncovered in this pack. | No |
+
+Early stop is one reason a pack can lack a summary. A surviving candidate
+with no summary for this column takes the normal scan path. A covered all-NULL
+pack can store a one-byte zero bitmap.
 
 ### From rows to candidate packs
 
@@ -325,20 +334,22 @@ replica. The short counter names below omit the `DMFileNGramBloom` prefix.
 
 ## Which settings to tune
 
-| Setting | Scope and default | Why this scope |
-| --- | --- | --- |
-| `GRAM_SIZE` | TiDB column DDL, explicitly 2 or 3 | Pick the shortest consecutive literal that matters for searches on that column. Each replica applies SET and UNSET through schema sync. |
-| `dt_ngram_bloom_max_pack_input_bytes` | TiFlash instance profile, 524288 bytes | Bounds background work on each configured column in each pack. The operator can trade compaction and ingestion CPU for coverage. |
-| `dt_ngram_bloom_hash_count` | TiFlash instance profile, 1–7, default 7 | Shared Stable writers use this count to build bitmaps. Changing it affects write CPU, folding and eventual read costs across queries. |
-| `tidb_enable_tiflash_ngram_bloom` | TiDB statement or session, enabled by default. A global value supplies the session default. | Lets a query bypass pruning or compare ON and OFF on the same files. |
+| Setting | Who sets it | When it takes effect | What it controls |
+| --- | --- | --- | --- |
+| `GRAM_SIZE` (2 or 3) | A user with ALTER privilege on the table, by TiDB column DDL | After each replica syncs, new scans use matching summaries and new writers use the selected size. Existing files gain the new size on rewrite. | The shortest consecutive literal that can prune on that column. |
+| `dt_ngram_bloom_max_pack_input_bytes` (default 524288 B) | TiFlash operator, in the instance profile | Each new DMFile writer snapshots it at creation, including after a profile reload. | Trades ingestion and compaction CPU for coverage of larger inputs per column and pack. |
+| `dt_ngram_bloom_hash_count` (`k` = 1–7, default 7) | TiFlash operator, in the instance profile | Same writer snapshot. Each bitmap retains its own `k` until rewrite. | Trades the cost of hashing each gram against bitmap size and false positives. |
+| `tidb_enable_tiflash_ngram_bloom` (default ON) | SQL user, by TiDB statement hint or session variable. An administrator can set the global default for new sessions. | When TiDB plans the query. | Enables or bypasses summary reads, including for ON/OFF comparisons on the same data. |
 
-The engine fixes the working bitmap at 16 KiB. Retaining a larger bitmap
-could help exclude packs, but would cost more to read and leave less of the
-file's 16 MiB per-column budget for later packs. Average column width alone
-cannot predict that trade-off. The engine derives both thresholds from the
-hash count. The folding threshold limits estimated false positives for a
-single absent gram. The saturation threshold stops spending CPU once even
-several absent grams are unlikely to exclude the pack.
+**Fixed heuristics.** For a candidate fold with set-bit fraction `d`, the
+writer requires both `d^k ≤ 0.01` and `d ≤ 0.50`. The 1% target estimates
+the chance that one absent gram passes and applies only to candidate folds.
+The 50% cap limits further space savings once a fold would set more than
+half the bits. During hashing, early stop saves CPU once the working bitmap reaches
+`d^(16*k) ≥ 0.5`. At that density, even 16 distinct absent grams would all
+pass at least half the time under the independent-bit model.
+The [format description](ngram-bloom-format.md#construction-and-lookup)
+gives the folding calculation for each `k`.
 
 ## Configure Stable writers
 
@@ -375,14 +386,9 @@ new ones until their files are rewritten.
   either limit leaves the whole pack uncovered for that column. A zero
   budget permits only zero input bytes. Raising the budget can increase CPU
   usage during compaction and snapshot ingestion.
-- `dt_ngram_bloom_hash_count` accepts integers from 1 to 7. It sets the number
-  of bitmap positions per gram. Fewer probes may reduce CPU and delay
-  saturation. To control false positives for short patterns, the writer uses
-  a tighter folding limit for smaller counts. For example, at 3 probes it
-  accepts a half-sized bitmap when its set-bit density is at most about 21.54%,
-  compared with 50% at 7 probes. A smaller count can therefore retain a
-  larger bitmap and increase summary bytes read. Compare build CPU, bytes read
-  and packs excluded on rewritten data before choosing a new setting.
+- A smaller `k` uses fewer probes per gram but tightens the folding limit.
+  This can leave larger bitmaps to read. Compare build CPU, summary bytes read
+  and packs excluded on rewritten data when choosing `k`.
 
 ### Estimate construction cost
 
@@ -392,22 +398,23 @@ skips hashing that column for the pack. The same applies to 22 three-byte
 Chinese characters per value (66 bytes). Actual pack sizes and stored row
 versions matter. A table-wide average can hide packs that exceed the limit.
 
-| Resource | Limit | Scope |
+| Resource | Limit | Scope and trade-off |
 | --- | ---: | --- |
-| Uncompressed input | 512 KiB by default | One column in one pack |
-| Single value | 1 MiB | One non-NULL value |
-| Stored bitmap | 1 byte to 16 KiB | One covered column and pack, before framing |
-| Retained bitmap capacity | 16 MiB | One column in one DMFile writer |
-| Framed summary | 32 MiB | One column in one DMFile, including metadata |
+| Uncompressed input | 512 KiB by default | Configurable budget for one column in one pack. |
+| Single value | 1 MiB | Fixed cap on input from any one non-NULL value. |
+| Working bitmap | 16 KiB | Fixed construction space per column and pack. A larger bitmap could exclude more packs but would cost more to read if retained at full size. Folding can reduce the stored bitmap to one byte. |
+| Retained bitmap capacity | 16 MiB | Fixed memory budget per column in one DMFile writer until finalization. Larger early bitmaps leave less room for later packs. |
+| [Framed summary](ngram-bloom-format.md#bounds-and-failure-handling) | 32 MiB | Fixed on-disk limit per column in one DMFile, including the directory and checksum frames. A pack that would exceed the limit stays uncovered. |
 
-The 16 MiB limit covers retained bitmap capacity only. Each configured
-column has its own budget. Invalid UTF-8, near saturation or insufficient
-space can also leave a pack uncovered. Other packs can still have usable
-bitmaps. A covered pack with no grams (for example, all NULLs) uses a
-one-byte zero bitmap and can rule out a match. An uncovered pack must
-be scanned if it remains a candidate.
-See [construction and lookup](ngram-bloom-format.md#construction-and-lookup)
-for the hash, folding rule and file limits.
+A [DMFile experiment](benchmarks/fold-vs-fixed.csv) compared fixed 16 KiB
+bitmaps with the current folding policy on the same 10 synthetic packs.
+The table shows fixed → folded for each metric. Skips are cumulative over
+144 short patterns and 144 long patterns, with 1,440 pack decisions per group.
+
+| `k` | Summary bytes per query | Short-pattern packs skipped | Long-pattern packs skipped |
+| ---: | ---: | ---: | ---: |
+| 7 | 115,005 → 60,285 B (−47.6%) | 909 → 909 | 1,008 → 1,008 |
+| 3 | 131,405 → 76,685 B (−41.6%) | 969 → 968 | 1,103 → 1,103 |
 
 ## Remove the configuration
 
