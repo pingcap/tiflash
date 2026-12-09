@@ -20,8 +20,6 @@
 #include <Storages/KVStore/MultiRaft/RegionData.h>
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 
-#include <utility>
-
 namespace DB
 {
 namespace ErrorCodes
@@ -32,33 +30,20 @@ extern const int ILLFORMAT_RAFT_ROW;
 
 void RegionData::reportAlloc(size_t delta)
 {
-<<<<<<< HEAD
-    root_of_kvstore_mem_trackers->alloc(delta, false);
+    KVStorePayloadDeltaBatcher::add(static_cast<Int64>(delta));
 }
 
 void RegionData::reportDealloc(size_t delta)
 {
-    root_of_kvstore_mem_trackers->free(delta);
+    KVStorePayloadDeltaBatcher::add(-static_cast<Int64>(delta));
 }
 
 void RegionData::reportDelta(size_t prev, size_t current)
 {
     if (current >= prev)
-    {
-        root_of_kvstore_mem_trackers->alloc(current - prev, false);
-    }
+        reportAlloc(current - prev);
     else
-    {
-        root_of_kvstore_mem_trackers->free(prev - current);
-=======
-    // Only track the payload size. Excluding the decoded data size.
-    KVStorePayloadDeltaBatcher::add(delta.payload);
-    if (region_table_ctx)
-    {
-        // Add both payload and decoded size to the table_ctx total.
-        region_table_ctx->table_size += delta.total();
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
-    }
+        reportDealloc(prev - current);
 }
 
 RegionDataRes RegionData::insert(ColumnFamilyType cf, TiKVKey && key, TiKVValue && value, DupCheck mode)
@@ -279,7 +264,6 @@ std::shared_ptr<const TiKVValue> RegionData::getLockByKey(const TiKVKey & key) c
 
 void RegionData::splitInto(const RegionRange & range, RegionData & new_region_data)
 {
-<<<<<<< HEAD
     size_t size_changed = 0;
     size_changed += default_cf.splitInto(range, new_region_data.default_cf);
     size_changed += write_cf.splitInto(range, new_region_data.write_cf);
@@ -287,38 +271,17 @@ void RegionData::splitInto(const RegionRange & range, RegionData & new_region_da
     size_changed += lock_cf.splitInto(range, new_region_data.lock_cf);
     cf_data_size -= size_changed;
     new_region_data.cf_data_size += size_changed;
-=======
-    // Bind the child while it is empty, so this adds zero to the shared table_size.
-    new_region_data.setRegionTableCtx(region_table_ctx);
-    RegionDataMemDiff size_changed;
-    size_changed.add(default_cf.splitInto(range, new_region_data.default_cf));
-    size_changed.add(write_cf.splitInto(range, new_region_data.write_cf));
-    size_changed.add(lock_cf.splitInto(range, new_region_data.lock_cf));
-    // Moving entries changes only the per-Region sizes. Each Region deducts its own
-    // totalSize() from the shared table_size when it unbinds or is destroyed.
-    updateMemoryUsage(size_changed);
-    new_region_data.updateMemoryUsage(size_changed.negative());
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
 }
 
 void RegionData::mergeFrom(const RegionData & ori_region_data)
 {
-<<<<<<< HEAD
     size_t size_changed = 0;
     size_changed += default_cf.mergeFrom(ori_region_data.default_cf);
     size_changed += write_cf.mergeFrom(ori_region_data.write_cf);
-    // reportAlloc: Remember to track memory here if we have a region-wise metrics later.
     size_changed += lock_cf.mergeFrom(ori_region_data.lock_cf);
     cf_data_size += size_changed;
-=======
-    RegionDataMemDiff size_changed;
-    size_changed.add(default_cf.mergeFrom(ori_region_data.default_cf));
-    size_changed.add(write_cf.mergeFrom(ori_region_data.write_cf));
-    size_changed.add(lock_cf.mergeFrom(ori_region_data.lock_cf));
-    updateMemoryUsage(size_changed);
-    // The merge copies entries, so the source retains its accounting.
-    recordMemChange(size_changed);
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
+    // The destination owns copies while the source remains charged for its entries.
+    reportAlloc(size_changed);
 }
 
 size_t RegionData::dataSize() const
@@ -333,30 +296,9 @@ void RegionData::assignRegionData(RegionData && new_region_data)
     lock_cf = std::move(new_region_data.lock_cf);
     orphan_keys_info = std::move(new_region_data.orphan_keys_info);
 
-<<<<<<< HEAD
-    cf_data_size = new_region_data.cf_data_size.load();
-=======
-void RegionData::assignRegionData(RegionData && rhs)
-{
-    // Start from the destination's table ctx. Replace it with rhs's ctx when rhs is bound.
-    // clearAllData assigns an empty RegionData, which has no ctx, so the destination stays on its table.
-    auto table_ctx = resetRegionTableCtx();
-    if (auto rhs_table_ctx = rhs.resetRegionTableCtx())
-        table_ctx = std::move(rhs_table_ctx);
-    KVStorePayloadDeltaBatcher::add(-cf_data_size.load());
-    resetMemoryUsage();
-
-    default_cf = std::move(rhs.default_cf);
-    write_cf = std::move(rhs.write_cf);
-    lock_cf = std::move(rhs.lock_cf);
-    orphan_keys_info = std::move(rhs.orphan_keys_info);
-
-    updateMemoryUsage(RegionDataMemDiff{rhs.cf_data_size.load(), rhs.decoded_data_size.load()});
-    setRegionTableCtx(std::move(table_ctx));
-    // Only the replaced destination payload was released above. Clear the rhs counters
-    // so its destructor does not release the moved payload again.
-    rhs.resetMemoryUsage();
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
+    // Release the old destination payload and transfer the source's existing charge.
+    reportDealloc(cf_data_size.load());
+    cf_data_size = new_region_data.cf_data_size.exchange(0);
 }
 
 size_t RegionData::serialize(WriteBuffer & buf) const
@@ -408,7 +350,6 @@ bool RegionData::isEqual(const RegionData & r2) const
         && cf_data_size == r2.cf_data_size;
 }
 
-<<<<<<< HEAD
 RegionData::RegionData(RegionData && data)
     : write_cf(std::move(data.write_cf))
     , default_cf(std::move(data.default_cf))
@@ -424,108 +365,6 @@ RegionData & RegionData::operator=(RegionData && rhs)
     reportDelta(cf_data_size, rhs.cf_data_size.load());
     cf_data_size = rhs.cf_data_size.load();
     return *this;
-=======
-RegionData::~RegionData()
-{
-    recordMemChange(RegionDataMemDiff{-cf_data_size.load(), -decoded_data_size.load()});
-}
-
-String RegionData::summary() const
-{
-    return fmt::format("write:{},lock:{},default:{}", write_cf.getSize(), lock_cf.getSize(), default_cf.getSize());
-}
-
-size_t RegionData::tryCompactionFilter(Timestamp safe_point)
-{
-    RegionDataMemDiff delta;
-    size_t del_write = 0;
-    auto & write_map = write_cf.getDataMut();
-    auto & default_map = default_cf.getDataMut();
-    for (auto write_map_it = write_map.begin(); write_map_it != write_map.end();)
-    {
-        const auto & decoded_val = std::get<2>(write_map_it->second);
-        const auto & [pk, ts] = write_map_it->first;
-
-        if (decoded_val.write_type == RecordKVFormat::CFModifyFlag::PutFlag)
-        {
-            if (!decoded_val.short_value)
-            {
-                if (auto data_it = default_map.find({pk, decoded_val.prewrite_ts}); data_it == default_map.end())
-                {
-                    // if key-val in write cf can not find matched data in default cf and its commit-ts < gc-safe-point, we can clean it safely.
-                    if (ts < safe_point)
-                    {
-                        del_write += 1;
-                        delta.sub(RegionWriteCFData::calcTotalKVSize(write_map_it->second));
-                        write_map_it = write_map.erase(write_map_it);
-                        continue;
-                    }
-                }
-            }
-        }
-        ++write_map_it;
-    }
-    recordMemChange(delta);
-    updateMemoryUsage(delta);
-    // No need to check default cf. Because tikv will gc default cf before write cf.
-    return del_write;
-}
-
-void RegionData::setRegionTableCtx(RegionTableCtxPtr ctx) const
-{
-    // The current context already counts this Region's size, including when
-    // RegionTable registers a split child that inherited its parent's context.
-    if (region_table_ctx == ctx)
-        return;
-
-    resetRegionTableCtx();
-    region_table_ctx = std::move(ctx);
-    if (region_table_ctx)
-    {
-        region_table_ctx->table_size.fetch_add(totalSize());
-    }
-}
-
-RegionTableCtxPtr RegionData::getRegionTableCtx() const
-{
-    return region_table_ctx;
-}
-
-RegionTableCtxPtr RegionData::resetRegionTableCtx() const
-{
-    if (region_table_ctx)
-    {
-        region_table_ctx->table_size.fetch_sub(totalSize());
-    }
-    return std::exchange(region_table_ctx, nullptr);
-}
-
-size_t RegionData::getRegionTableSize() const
-{
-    if (region_table_ctx)
-    {
-        return region_table_ctx->table_size;
-    }
-    return 0;
-}
-
-bool RegionData::getRegionTableWarned() const
-{
-    if (region_table_ctx)
-    {
-        return region_table_ctx->warned;
-    }
-    return false;
-}
-
-bool RegionData::setRegionTableWarned(bool desired) const
-{
-    if (region_table_ctx)
-    {
-        return region_table_ctx->warned.exchange(desired);
-    }
-    return false;
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
 }
 
 } // namespace DB
