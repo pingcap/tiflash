@@ -392,6 +392,7 @@ new ones until their files are rewritten.
 
 ### Estimate construction cost
 
+The target number of rows per stable pack defaults to 8,192 and can be configured with `dt_segment_stable_pack_rows`.
 For 8,192 non-NULL values of 64 bytes each, the pack uses exactly 512 KiB
 of input. At 65 bytes each it exceeds the default budget and the writer
 skips hashing that column for the pack. The same applies to 22 three-byte
