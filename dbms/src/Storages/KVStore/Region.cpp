@@ -312,7 +312,9 @@ void Region::tryCompactionFilter(const Timestamp safe_point)
                     if (ts < safe_point)
                     {
                         del_write += 1;
-                        data.cf_data_size -= RegionWriteCFData::calcTiKVKeyValueSize(write_map_it->second);
+                        const auto removed_size = RegionWriteCFData::calcTiKVKeyValueSize(write_map_it->second);
+                        data.cf_data_size -= removed_size;
+                        data.reportDealloc(removed_size);
                         write_map_it = write_map.erase(write_map_it);
                         continue;
                     }

@@ -21,6 +21,7 @@
 #include <common/likely.h>
 #include <common/logger_useful.h>
 
+#include <cassert>
 #include <iomanip>
 
 namespace CurrentMetrics
@@ -261,6 +262,18 @@ void MemoryTracker::free(Int64 size)
         loaded_next->free(size);
     else
         CurrentMetrics::sub(metric, size);
+}
+
+
+void MemoryTracker::addSignedDelta(Int64 delta) noexcept
+{
+    assert(is_global_root);
+    const auto current = amount.fetch_add(delta, std::memory_order_relaxed) + delta;
+    CurrentMetrics::add(metric, delta);
+    reportAmount();
+
+    auto previous_peak = peak.load(std::memory_order_relaxed);
+    while (current > previous_peak && !peak.compare_exchange_weak(previous_peak, current, std::memory_order_relaxed)) {}
 }
 
 

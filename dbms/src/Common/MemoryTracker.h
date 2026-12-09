@@ -105,6 +105,10 @@ public:
       */
     void free(Int64 size);
 
+    /// Apply a signed batch to a global root. A release may be flushed before its matching allocation,
+    /// so temporarily negative balances must be retained for the next batch.
+    void addSignedDelta(Int64 delta) noexcept;
+
     Int64 get() const { return amount.load(std::memory_order_relaxed); }
 
     Int64 getPeak() const { return peak.load(std::memory_order_relaxed); }

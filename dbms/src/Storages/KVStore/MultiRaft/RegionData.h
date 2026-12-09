@@ -81,7 +81,7 @@ public:
 
     RegionData() = default;
 
-    RegionData(RegionData && data);
+    RegionData(RegionData &&) noexcept = delete;
     RegionData & operator=(RegionData &&);
 
     struct OrphanKeysInfo
