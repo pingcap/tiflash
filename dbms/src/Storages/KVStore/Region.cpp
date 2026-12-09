@@ -99,7 +99,7 @@ void Region::doRemove(ColumnFamilyType type, const TiKVKey & key)
 void Region::clearAllData()
 {
     std::unique_lock lock(mutex);
-    data.assignRegionData(RegionData());
+    data = RegionData();
 }
 
 UInt64 Region::appliedIndex() const
