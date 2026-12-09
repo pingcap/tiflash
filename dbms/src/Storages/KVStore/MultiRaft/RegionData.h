@@ -80,9 +80,9 @@ public:
     const RegionLockCFData & lockCF() const;
 
     RegionData() = default;
-    RegionData(RegionData &&) noexcept = delete;
 
-    RegionData & operator=(RegionData && rhs);
+    RegionData(RegionData &&) noexcept = delete;
+    RegionData & operator=(RegionData &&);
 
     struct OrphanKeysInfo
     {
