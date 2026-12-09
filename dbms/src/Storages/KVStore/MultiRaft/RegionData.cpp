@@ -38,14 +38,6 @@ void RegionData::reportDealloc(size_t delta)
     KVStorePayloadDeltaBatcher::add(-static_cast<Int64>(delta));
 }
 
-void RegionData::reportDelta(size_t prev, size_t current)
-{
-    if (current >= prev)
-        reportAlloc(current - prev);
-    else
-        reportDealloc(prev - current);
-}
-
 RegionDataRes RegionData::insert(ColumnFamilyType cf, TiKVKey && key, TiKVValue && value, DupCheck mode)
 {
     switch (cf)
@@ -348,23 +340,6 @@ bool RegionData::isEqual(const RegionData & r2) const
 {
     return default_cf == r2.default_cf && write_cf == r2.write_cf && lock_cf == r2.lock_cf
         && cf_data_size == r2.cf_data_size;
-}
-
-RegionData::RegionData(RegionData && data)
-    : write_cf(std::move(data.write_cf))
-    , default_cf(std::move(data.default_cf))
-    , lock_cf(std::move(data.lock_cf))
-    , cf_data_size(data.cf_data_size.load())
-{}
-
-RegionData & RegionData::operator=(RegionData && rhs)
-{
-    write_cf = std::move(rhs.write_cf);
-    default_cf = std::move(rhs.default_cf);
-    lock_cf = std::move(rhs.lock_cf);
-    reportDelta(cf_data_size, rhs.cf_data_size.load());
-    cf_data_size = rhs.cf_data_size.load();
-    return *this;
 }
 
 } // namespace DB

@@ -81,9 +81,9 @@ TEST(KVStorePayloadDeltaBatcherTest, FlushesAtSignedThreshold)
 
     RegionData::reportAlloc(threshold - 1);
     EXPECT_EQ(memory.get(), 0);
-    RegionData::reportDelta(threshold - 1, threshold);
+    RegionData::reportAlloc(1);
     EXPECT_EQ(memory.get(), threshold);
-    RegionData::reportDelta(threshold, 1);
+    RegionData::reportDealloc(threshold - 1);
     EXPECT_EQ(memory.get(), threshold);
     RegionData::reportDealloc(1);
     EXPECT_EQ(memory.get(), 0);

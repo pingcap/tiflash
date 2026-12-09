@@ -39,7 +39,6 @@ public:
 
     static void reportAlloc(size_t delta);
     static void reportDealloc(size_t delta);
-    static void reportDelta(size_t prev, size_t current);
 
     RegionDataRes insert(ColumnFamilyType cf, TiKVKey && key, TiKVValue && value, DupCheck mode = DupCheck::Deny);
     void remove(ColumnFamilyType cf, const TiKVKey & key);
@@ -81,8 +80,7 @@ public:
 
     RegionData() = default;
 
-    RegionData(RegionData && data);
-    RegionData & operator=(RegionData &&);
+    RegionData & operator=(RegionData &&) = delete; // explicit use `assignRegionData` instead
 
     struct OrphanKeysInfo
     {
