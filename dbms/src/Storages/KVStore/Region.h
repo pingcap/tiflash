@@ -222,21 +222,6 @@ public: // Stats
     RegionData::OrphanKeysInfo & orphanKeysInfo() { return data.orphan_keys_info; }
     const RegionData::OrphanKeysInfo & orphanKeysInfo() const { return data.orphan_keys_info; }
 
-<<<<<<< HEAD
-=======
-    // Bind this Region's table-level memory accounting to ctx. Changing contexts transfers
-    // the Region's total size from the old context to the new one. Pass nullptr to unbind.
-    // Passing the current context keeps the existing accounting.
-    void setRegionTableCtx(RegionTableCtxPtr ctx) const;
-    RegionTableCtxPtr getRegionTableCtx() const { return data.getRegionTableCtx(); }
-    RegionTableCtxPtr resetRegionTableCtx() const { return data.resetRegionTableCtx(); }
-    size_t getRegionTableSize() const { return data.getRegionTableSize(); }
-    bool getRegionTableWarned() const { return data.getRegionTableWarned(); }
-    bool setRegionTableWarned(bool desired) const { return data.setRegionTableWarned(desired); }
-    void resetWarnMemoryLimitByTable() const;
-    void maybeWarnMemoryLimitByTable(TMTContext & tmt, const char * from);
-
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
 public: // Raft Read and Write
     CommittedScanner createCommittedScanner(bool use_lock, bool need_value);
     CommittedRemover createCommittedRemover(bool use_lock = true);

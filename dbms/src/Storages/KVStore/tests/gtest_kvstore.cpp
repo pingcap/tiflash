@@ -390,10 +390,6 @@ static void testRaftSplit(KVStore & kvs, TMTContext & tmt, std::unique_ptr<MockR
         // We don't force migration of committed data from derived region to dm store.
         ASSERT_EQ(kvs.getRegion(region_id)->dataInfo(), "[write 1 lock 1 default 1 ]");
         ASSERT_EQ(kvs.getRegion(region_id2)->dataInfo(), "[lock 1 ]");
-        // These are the only two Regions in the table after either split attempt.
-        ASSERT_EQ(
-            kvs.getRegion(region_id)->getRegionTableSize(),
-            kvs.getRegion(region_id)->getData().totalSize() + kvs.getRegion(region_id2)->getData().totalSize());
     }
     // Rollback 1 to before split
     // 7 is persisted
@@ -446,9 +442,6 @@ static void testRaftSplit(KVStore & kvs, TMTContext & tmt, std::unique_ptr<MockR
     {
         ASSERT_EQ(kvs.getRegion(1)->dataInfo(), "[write 1 lock 1 default 1 ]");
         ASSERT_EQ(kvs.getRegion(7)->dataInfo(), "[lock 1 ]");
-        ASSERT_EQ(
-            kvs.getRegion(1)->getRegionTableSize(),
-            kvs.getRegion(1)->getData().totalSize() + kvs.getRegion(7)->getData().totalSize());
     }
 }
 
@@ -552,11 +545,6 @@ void RegionKVStoreOldTest::testRaftMerge(Context & ctx, KVStore & kvs, TMTContex
     {
         /// Commit merge for merging region 7 -> region 1
         auto source_region = kvs.getRegion(source_region_id);
-        auto target_region = kvs.getRegion(target_region_id);
-        // This fixture has only the source and target in the table before the merge.
-        ASSERT_EQ(
-            target_region->getRegionTableSize(),
-            target_region->getData().totalSize() + source_region->getData().totalSize());
         auto && [request, response]
             = MockRaftStoreProxy::composeCommitMerge(source_region->cloneMetaRegion(), source_region->appliedIndex());
 
@@ -578,8 +566,6 @@ void RegionKVStoreOldTest::testRaftMerge(Context & ctx, KVStore & kvs, TMTContex
 
         // checks after commit merge
         ASSERT_EQ(kvs.getRegion(source_region_id), nullptr);
-        ASSERT_EQ(source_region->getRegionTableCtx(), nullptr);
-        ASSERT_EQ(target_region->getRegionTableSize(), target_region->getData().totalSize());
         {
             auto mmp = kvs.getRegionsByRangeOverlap(RegionRangeKeys::makeComparableKeys(
                 RecordKVFormat::genKey(table_id, 0),

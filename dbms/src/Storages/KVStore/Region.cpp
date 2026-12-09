@@ -312,7 +312,9 @@ void Region::tryCompactionFilter(const Timestamp safe_point)
                     if (ts < safe_point)
                     {
                         del_write += 1;
-                        data.cf_data_size -= RegionWriteCFData::calcTiKVKeyValueSize(write_map_it->second);
+                        const auto removed_size = RegionWriteCFData::calcTiKVKeyValueSize(write_map_it->second);
+                        data.cf_data_size -= removed_size;
+                        data.reportDealloc(removed_size);
                         write_map_it = write_map.erase(write_map_it);
                         continue;
                     }
@@ -414,60 +416,4 @@ Timestamp Region::getLastObservedReadTso() const
     return last_observed_read_tso.load();
 }
 
-<<<<<<< HEAD
-=======
-void Region::setRegionTableCtx(RegionTableCtxPtr ctx) const
-{
-    data.setRegionTableCtx(ctx);
-}
-
-void Region::maybeWarnMemoryLimitByTable(TMTContext & tmt, const char * from)
-{
-    // If there are data flow in, we will check if the memory is exhausted.
-    auto limit = tmt.getKVStore()->getKVStoreMemoryLimit();
-    size_t current = real_rss.load() > 0 ? real_rss.load() : 0;
-    if unlikely (limit == 0 || current == 0)
-        return;
-    // A split moves entries within the table's accounting. A merge counts the source entries
-    // and the destination's copies while the source remains bound and alive.
-    // Log once per table to avoid repeating the warning on successive writes. Raft apply clears
-    // the flag when it flushes committed rows. Snapshot prehandling clears it on entry and on success.
-    if unlikely (current >= limit * 0.9)
-    {
-        auto table_size = getRegionTableSize();
-        auto grown_memory = current > tranquil_time_rss ? current - tranquil_time_rss : 0;
-        // 15% of the total non-tranquil-time memory, but not exceed 10GB.
-        auto table_memory_limit = std::min(grown_memory * 0.15, 10 * 1024ULL * 1024 * 1024);
-        if (grown_memory && table_size > table_memory_limit)
-        {
-            if (!setRegionTableWarned(true))
-            {
-                // If it is the first time.
-#ifdef DBMS_PUBLIC_GTEST
-                tmt.getKVStore()->debug_memory_limit_warning_count++;
-#endif
-                LOG_INFO(
-                    log,
-                    "Memory limit exceeded, current={} limit={} table_limit={} table_in_mem_size={} table_id={} "
-                    "keyspace={} "
-                    "region_id={} from={}",
-                    current,
-                    limit,
-                    table_memory_limit,
-                    table_size,
-                    mapped_table_id,
-                    keyspace_id,
-                    id(),
-                    from);
-            }
-        }
-    }
-}
-
-void Region::resetWarnMemoryLimitByTable() const
-{
-    setRegionTableWarned(false);
-}
-
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
 } // namespace DB

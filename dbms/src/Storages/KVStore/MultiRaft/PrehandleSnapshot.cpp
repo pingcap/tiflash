@@ -24,11 +24,7 @@
 #include <Storages/KVStore/FFI/ProxyFFI.h>
 #include <Storages/KVStore/FFI/SSTReader.h>
 #include <Storages/KVStore/KVStore.h>
-<<<<<<< HEAD
-=======
 #include <Storages/KVStore/KVStorePayloadDeltaBatcher.h>
-#include <Storages/KVStore/MultiRaft/ApplySnapshot.h>
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
 #include <Storages/KVStore/MultiRaft/Disagg/FastAddPeerContext.h>
 #include <Storages/KVStore/MultiRaft/PreHandlingTrace.h>
 #include <Storages/KVStore/Region.h>

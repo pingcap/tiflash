@@ -21,11 +21,8 @@
 #include <common/likely.h>
 #include <common/logger_useful.h>
 
-<<<<<<< HEAD
-#include <iomanip>
-=======
 #include <cassert>
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
+#include <iomanip>
 
 namespace CurrentMetrics
 {
@@ -266,6 +263,7 @@ void MemoryTracker::free(Int64 size)
     else
         CurrentMetrics::sub(metric, size);
 }
+
 
 void MemoryTracker::addSignedDelta(Int64 delta) noexcept
 {

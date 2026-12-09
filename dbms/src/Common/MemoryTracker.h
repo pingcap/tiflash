@@ -105,18 +105,10 @@ public:
       */
     void free(Int64 size);
 
-<<<<<<< HEAD
-=======
-    /// Apply a signed batch to a global root. Currently used only for KVStore's thread-local payload accounting.
-    /// A release may be flushed before its matching allocation, temporarily making the root's balance negative.
-    /// The usual alloc()/free() path would lose that balance because free() clamps it to zero.
+    /// Apply a signed batch to a global root. A release may be flushed before its matching allocation,
+    /// so temporarily negative balances must be retained for the next batch.
     void addSignedDelta(Int64 delta) noexcept;
 
-    /// Explicitly checks whether process RSS is already much larger than the configured limit.
-    /// Unlike alloc(0), this probe does not require tracked memory growth in the current tracker.
-    void checkRssLimit() const;
-
->>>>>>> d9cc7d0d45 (kvstore: batch payload memory updates per thread (#11416))
     Int64 get() const { return amount.load(std::memory_order_relaxed); }
 
     Int64 getPeak() const { return peak.load(std::memory_order_relaxed); }
