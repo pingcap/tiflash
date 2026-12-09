@@ -18,6 +18,7 @@
 #include <Common/SyncPoint/SyncPoint.h>
 #include <DataTypes/DataTypeMyDateTime.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <Functions/FunctionFactory.h>
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
 #include <Storages/DeltaMerge/DeltaMergeHelpers.h>
@@ -36,6 +37,7 @@
 #include <TestUtils/FunctionTestUtils.h>
 #include <TestUtils/InputStreamTestUtils.h>
 #include <TestUtils/TiFlashTestEnv.h>
+#include <TiDB/Collation/Collator.h>
 #include <common/logger_useful.h>
 #include <common/types.h>
 #include <gtest/gtest.h>
@@ -72,7 +74,9 @@ DM::PushDownFilterPtr generatePushDownFilter(
     Context & ctx,
     const String & table_info_json,
     const String & query,
-    const std::optional<TimezoneInfo> & opt_tz = std::nullopt);
+    const std::optional<TimezoneInfo> & opt_tz = std::nullopt,
+    Int32 collator_id = 0,
+    UInt64 flags = 0);
 } // namespace DB::tests
 
 namespace DB::DM::tests
@@ -4059,6 +4063,12 @@ try
 }
 CATCH
 
+static void ensurePushDownFunctionsRegistered(const Context & context)
+{
+    if (!FunctionFactory::instance().tryGet("like3Args", context))
+        DB::registerFunctions();
+}
+
 TEST_F(DeltaMergeStoreTest, RSResult)
 try
 {
@@ -4147,7 +4157,7 @@ try
         return filter;
     };
 
-    DB::registerFunctions();
+    ensurePushDownFunctionsRegistered(*db_context);
 
     constexpr Int64 num_rows = 128;
     auto filter_all = create_filter(0);
@@ -4175,6 +4185,180 @@ try
     check(filter_all, RSResult::All, filter_all_data);
     check(filter_some, RSResult::Some, filter_some_data);
     check(filter_none, RSResult::Some, filter_none_data);
+}
+CATCH
+
+TEST_F(DeltaMergeStoreTest, NGramBloomLikeAfterMVCC)
+try
+{
+    ensurePushDownFunctionsRegistered(*db_context);
+    const ColumnDefine label(2, "label", std::make_shared<DataTypeString>());
+    auto schema = DMTestEnv::getDefaultColumns();
+    schema->push_back(label);
+    store = reload(schema);
+    auto & settings = db_context->getSettingsRef();
+    settings.dt_segment_stable_pack_rows = 16;
+    settings.dt_enable_read_thread = false;
+
+    auto write = [&](size_t first, const Strings & labels, UInt64 tso, bool deleted = false) {
+        auto block = DMTestEnv::prepareSimpleWriteBlock(first, first + labels.size(), false, tso);
+        if (deleted)
+            block.getByName(TAG_COLUMN_NAME).column = createColumn<UInt8>(std::vector<UInt64>(labels.size(), 1)).column;
+        block.insert(createColumn<String>(labels, label.name, label.id));
+        store->write(*db_context, settings, block);
+    };
+    const String table_json = R"json({
+        "cols":[{"comment":"","default":null,"default_bit":null,"id":2,"name":{"L":"label","O":"label"},
+        "offset":0,"origin_default":null,"state":5,"type":{"Charset":"utf8mb4","Collate":"utf8mb4_bin",
+        "Decimal":0,"Elems":null,"Flag":1,"Flen":128,"Tp":15}}],
+        "pk_is_handle":false,"index_info":[],"is_common_handle":false,"name":{"L":"t_100","O":"t_100"},
+        "partition":null,"comment":"","id":100,"schema_version":-1,"state":0,
+        "tiflash_replica":{"Count":1},"update_timestamp":0})json";
+    TiDB::TableInfo table_info(table_json, NullspaceID);
+    auto scan = [&](UInt64 tso, bool pruned, UInt64 expected_packs = 0) {
+        auto filter = generatePushDownFilter(
+            *db_context,
+            table_info.serialize(),
+            "select label from default.t_100 where label like '%needle%'",
+            std::nullopt,
+            -TiDB::ITiDBCollator::UTF8MB4_BIN);
+        NGramPredicates groups;
+        const auto indexed_columns = table_info.getNGramBloomColumns();
+        filter->rs_operator->collectNGramPredicates(groups, indexed_columns);
+        EXPECT_EQ(groups.size(), indexed_columns.size());
+        if (!groups.empty() && !indexed_columns.empty())
+            EXPECT_EQ(groups.front().col_id, indexed_columns.begin()->first);
+        auto stats = std::make_shared<ScanContext>();
+        auto in = store->read(
+            *db_context,
+            settings,
+            {store->getHandle(), label},
+            {RowKeyRange::newAll(false, 1)},
+            1,
+            tso,
+            filter,
+            {},
+            0,
+            "",
+            DMReadOptions{},
+            16,
+            {},
+            InvalidColumnID,
+            stats)[0];
+        std::vector<Int64> keys;
+        in->readPrefix();
+        while (auto block = in->read())
+        {
+            const auto & handles = block.getByName(store->getHandle().name).column;
+            for (size_t row = 0; row < block.rows(); ++row)
+                keys.push_back(handles->getInt(row));
+        }
+        in->readSuffix();
+        std::sort(keys.begin(), keys.end());
+        if (expected_packs)
+        {
+            EXPECT_EQ(stats->ngram_candidate_packs.load(), expected_packs);
+            EXPECT_EQ(stats->ngram_covered_packs.load(), expected_packs);
+            EXPECT_EQ(stats->ngram_probes.load(), expected_packs);
+        }
+        if (pruned)
+            EXPECT_GT(stats->ngram_skipped_packs.load(), 0);
+        else
+        {
+            EXPECT_EQ(stats->ngram_skipped_packs.load(), 0);
+            EXPECT_EQ(stats->ngram_probes.load(), 0);
+            if (indexed_columns.empty())
+                EXPECT_EQ(stats->ngram_read_bytes.load(), 0);
+        }
+        return keys;
+    };
+    Strings labels(128, "ordinary");
+    labels[0] = "first-needle";
+    labels[1] = "NEEDLE"; // The normalized grams match, the exact binary LIKE does not.
+    labels[17] = "other-needle";
+    write(0, labels, 10);
+    store->mergeDeltaAll(*db_context);
+
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
+    store->applySchemaChanges(table_info);
+    // SET registers the column. The existing Stable predates the configuration.
+    EXPECT_EQ(scan(10, false), (std::vector<Int64>{0, 17}));
+    // Manual compaction can populate the index even with no new writes.
+    ASSERT_TRUE(store->mergeDeltaAll(*db_context));
+    // Both late-materialization streams share a single decision for each of the eight packs.
+    EXPECT_EQ(scan(10, true, 8), (std::vector<Int64>{0, 17}));
+
+    // Keep the first match in the original k=7 file and rewrite only the second segment with k=3.
+    const auto split_key = RowKeyRange::fromHandleRange(HandleRange{0, 17}).end;
+    {
+        auto dm_context = store->newDMContext(*db_context, settings);
+        const auto original = store->segments.begin()->second;
+        const auto [left, right] = store->segmentSplit(
+            *dm_context,
+            original,
+            DeltaMergeStore::SegmentSplitReason::ForegroundWrite,
+            split_key,
+            DeltaMergeStore::SegmentSplitMode::Logical);
+        ASSERT_TRUE(left && right);
+        // The split cuts through pack [16,32). Each segment must probe that pack once for its own range.
+        EXPECT_EQ(scan(10, true, 9), (std::vector<Int64>{0, 17}));
+        auto writer_context = *db_context;
+        writer_context.setGlobalContext(writer_context);
+        writer_context.getSettingsRef().dt_ngram_bloom_hash_count = 3;
+        ASSERT_TRUE(store->mergeDeltaBySegment(writer_context, right->getRowKeyRange().start));
+        ASSERT_EQ(store->segments.size(), 2);
+        for (const auto & [_, segment] : store->segments)
+        {
+            const auto & files = segment->getStable()->getDMFiles();
+            ASSERT_EQ(files.size(), 1);
+            const auto packs = files.front()->loadNGramBloomFilter(label.id, 2, db_context->getFileProvider(), nullptr);
+            ASSERT_TRUE(packs && !packs->empty() && packs->front());
+            EXPECT_EQ(packs->front()->params.hash_count, segment == left ? 7u : 3u);
+        }
+    }
+    EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
+
+    // Only the right segment gets trigrams. The old bigram file must still return its match.
+    table_info.tiflash_ngram_bloom = {{label.id, 3}};
+    store->applySchemaChanges(table_info);
+    ASSERT_TRUE(store->mergeDeltaBySegment(*db_context, split_key));
+    EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
+    store->applySchemaChanges(table_info);
+    ASSERT_TRUE(store->mergeDeltaBySegment(*db_context, split_key));
+
+    // The newer Delta versions shadow matches in Stable. Delta can also introduce matches
+    // for a key in a pruned Stable pack, and for a key absent from the Stable file.
+    write(0, {"ordinary"}, 20);
+    write(17, {""}, 20, true);
+    write(50, {"updated-needle"}, 20);
+    write(130, {"delta-needle"}, 20);
+
+    const auto check_snapshots = [&](bool pruned) {
+        EXPECT_EQ(scan(10, pruned), (std::vector<Int64>{0, 17}));
+        EXPECT_EQ(scan(20, pruned), (std::vector<Int64>{50, 130}));
+    };
+    check_snapshots(true);
+
+    table_info.tiflash_ngram_bloom.clear();
+    store->applySchemaChanges(table_info);
+    check_snapshots(false);
+
+    // A different gram size cannot probe the old Stable files. Restoring the original size can.
+    table_info.tiflash_ngram_bloom = {{label.id, 3}};
+    store->applySchemaChanges(table_info);
+    check_snapshots(false);
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
+    store->applySchemaChanges(table_info);
+    check_snapshots(true);
+
+    // After UNSET the next rewrite creates no summary, even if a subsequent SET requests the old size.
+    table_info.tiflash_ngram_bloom.clear();
+    store->applySchemaChanges(table_info);
+    ASSERT_TRUE(store->mergeDeltaAll(*db_context));
+    table_info.tiflash_ngram_bloom = {{label.id, 2}};
+    store->applySchemaChanges(table_info);
+    EXPECT_EQ(scan(20, false), (std::vector<Int64>{50, 130}));
 }
 CATCH
 
@@ -4269,7 +4453,7 @@ try
         return filter;
     };
 
-    DB::registerFunctions();
+    ensurePushDownFunctionsRegistered(*db_context);
 
     constexpr Int64 num_rows = 128;
     auto filter_all = create_filter(0);

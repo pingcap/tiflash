@@ -24,6 +24,7 @@
 #include <Storages/KVStore/StorageEngineType.h>
 #include <Storages/KVStore/Types.h>
 
+#include <optional>
 
 namespace TiDB
 {
@@ -102,6 +103,13 @@ public:
 
     virtual const TiDB::TableInfo & getTableInfo() const = 0;
 
+    virtual void alterNGramBloomColumns(
+        const TableLockHolder &,
+        const TiDB::TableInfo & table_info,
+        const Context & context,
+        UInt64 read_tso)
+        = 0;
+
     bool isTombstone() const { return tombstone; }
     Timestamp getTombstone() const { return tombstone; }
     void setTombstone(Timestamp tombstone_) { IManageableStorage::tombstone = tombstone_; }
@@ -115,12 +123,15 @@ public:
         const Context & context)
         = 0;
 
+    // Only current TiDB snapshots can publish Bloom settings. Partial updates and
+    // historical reads still apply their schema but leave the configuration intact.
     virtual void alterSchemaChange(
         const TableLockHolder &,
         TiDB::TableInfo & table_info,
         const String & database_name,
         const String & table_name,
-        const Context & context)
+        const Context & context,
+        std::optional<UInt64> ngram_config_tso = std::nullopt)
         = 0;
 
     virtual DM::ColumnDefines getStoreColumnDefines() const = 0;

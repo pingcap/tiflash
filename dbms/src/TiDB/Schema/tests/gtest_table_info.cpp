@@ -14,6 +14,7 @@
 
 #include <Common/Exception.h>
 #include <Debug/MockSchemaNameMapper.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ParserCreateQuery.h>
@@ -24,6 +25,7 @@
 #include <Storages/registerStorages.h>
 #include <TestUtils/TiFlashTestBasic.h>
 #include <TiDB/Decode/TypeMapping.h>
+#include <TiDB/Schema/SchemaGetter.h>
 #include <TiDB/Schema/SchemaSyncer.h>
 #include <TiDB/Schema/TiDB.h>
 #include <TiDB/Schema/TiDBTypes.h>
@@ -178,6 +180,82 @@ try
     }
 }
 CATCH
+
+TEST(TiDBTableInfoTest, NGramBloomColumns)
+{
+    static_assert(static_cast<UInt8>(SchemaActionType::ModifyTiFlashNgramBloom) == 201);
+    static_assert(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM == 4096);
+
+    // TiDB serializes these entries by column ID, independently of the column order.
+    const String json = R"json({
+        "id":113,"name":{"O":"t_plan","L":"t_plan"},"state":5,"pk_is_handle":false,"update_timestamp":0,
+        "cols":[{"id":7,"name":{"O":"body","L":"body"},"offset":0,"state":5,
+                 "type":{"Tp":15,"Flag":0,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}},
+                {"id":2,"name":{"O":"label","L":"label"},"offset":1,"state":5,
+                 "type":{"Tp":15,"Flag":0,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
+        "index_info":[{"id":1,"idx_name":{"O":"regular","L":"regular"},"index_type":1,"state":5,"is_unique":false,
+             "is_primary":false,"idx_cols":[{"name":{"O":"label","L":"label"},"offset":1,"length":-1}]}],
+        "tiflash_ngram_bloom":[{"column_id":2,"gram_size":3},{"column_id":7,"gram_size":2}],
+        "tiflash_replica":{"Count":1}})json";
+    const NGramBloomColumnSizes both{{2, 3}, {7, 2}};
+    const NGramBloomColumnSizes label{{2, 3}};
+    TableInfo table(json, NullspaceID);
+    EXPECT_TRUE(table.index_infos.empty());
+    EXPECT_EQ(table.getNGramBloomColumns(), both);
+    const auto serialized = table.serialize();
+    const auto entries
+        = Poco::JSON::Parser().parse(serialized).extract<Poco::JSON::Object::Ptr>()->getArray("tiflash_ngram_bloom");
+    ASSERT_TRUE(entries);
+    ASSERT_EQ(entries->size(), 2);
+    EXPECT_EQ(entries->getObject(0)->getValue<Int64>("column_id"), 2);
+    EXPECT_EQ(entries->getObject(1)->getValue<Int64>("column_id"), 7);
+    EXPECT_EQ(TableInfo(serialized, NullspaceID).getNGramBloomColumns(), both);
+
+    auto copy = table;
+    copy.columns.front().name = "renamed";
+    EXPECT_EQ(copy.getNGramBloomColumns(), both);
+    copy.columns.front().setGeneratedColumnFlag();
+    EXPECT_EQ(copy.getNGramBloomColumns(), label);
+    copy.tiflash_ngram_bloom.clear();
+    EXPECT_EQ(copy.serialize().find("tiflash_ngram_bloom"), String::npos);
+    EXPECT_EQ(table.tiflash_ngram_bloom, both);
+
+    // A lazy local schema can be missing a configured ID. It must survive a metadata round-trip.
+    copy = table;
+    copy.columns.front().id = 42;
+    const TableInfo restored(copy.serialize(), NullspaceID);
+    EXPECT_EQ(restored.tiflash_ngram_bloom, both);
+    EXPECT_EQ(restored.getNGramBloomColumns(), label);
+
+    auto obj = Poco::JSON::Parser().parse(json).extract<Poco::JSON::Object::Ptr>();
+    obj->set("tiflash_ngram_bloom", Poco::JSON::Array::Ptr(new Poco::JSON::Array()));
+    table.deserialize(obj);
+    EXPECT_TRUE(table.tiflash_ngram_bloom.empty());
+    obj->remove("tiflash_ngram_bloom");
+    table.tiflash_ngram_bloom = both;
+    table.deserialize(obj);
+    EXPECT_TRUE(table.tiflash_ngram_bloom.empty());
+
+    // Reject invalid entries before narrowing. A conflicting duplicate disables that ID in either order.
+    const auto parse = [&](const String & extra) {
+        auto malformed = json;
+        malformed.insert(malformed.find("],", malformed.find("tiflash_ngram_bloom")), "," + extra);
+        return TableInfo(TableInfo(malformed, NullspaceID).serialize(), NullspaceID).tiflash_ngram_bloom;
+    };
+    EXPECT_EQ(parse(R"({"column_id":7,"gram_size":2})"), both);
+    for (const auto * size : {"0", "1", "3", "259", "-1", "2.5", "false", "null", R"("2")"})
+    {
+        SCOPED_TRACE(size);
+        EXPECT_EQ(parse(fmt::format(R"({{"column_id":7,"gram_size":{}}})", size)), label);
+    }
+    EXPECT_EQ(parse(R"({"column_id":7})"), label);
+    EXPECT_EQ(parse(R"({"column_id":7,"gram_size":3},{"column_id":7,"gram_size":2})"), label);
+    for (const auto * id : {"0", "-1", "9223372036854775808", "7.1", "true", "null", R"("7")"})
+    {
+        SCOPED_TRACE(id);
+        EXPECT_EQ(parse(fmt::format(R"({{"column_id":{},"gram_size":3}})", id)), both);
+    }
+}
 
 TEST(TiDBTableInfoTest, ParseVectorIndexJSON)
 try

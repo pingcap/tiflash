@@ -16,6 +16,7 @@
 #include <Common/FailPoint.h>
 #include <Common/FmtUtils.h>
 #include <Common/Logger.h>
+#include <Common/SyncPoint/SyncPoint.h>
 #include <Common/TiFlashMetrics.h>
 #include <Common/formatReadable.h>
 #include <Common/typeid_cast.h>
@@ -72,6 +73,7 @@ namespace DB
 namespace FailPoints
 {
 extern const char exception_during_write_to_storage[];
+extern const char exception_before_ngram_metadata_persist[];
 } // namespace FailPoints
 
 namespace ErrorCodes
@@ -841,7 +843,13 @@ BlockInputStreams StorageDeltaMerge::read(
         query_info.req_id,
         tracing_logger);
 
-    auto filter = PushDownFilter::build(query_info, columns_to_read, store->getTableColumns(), context, tracing_logger);
+    auto filter = PushDownFilter::build(
+        query_info,
+        columns_to_read,
+        store->getTableColumns(),
+        context,
+        tracing_logger,
+        !store->getNGramBloomColumns().empty());
 
     auto runtime_filter_list = parseRuntimeFilterList(query_info, store->getTableColumns(), context, tracing_logger);
 
@@ -928,7 +936,13 @@ void StorageDeltaMerge::read(
         query_info.req_id,
         tracing_logger);
 
-    auto filter = PushDownFilter::build(query_info, columns_to_read, store->getTableColumns(), context, tracing_logger);
+    auto filter = PushDownFilter::build(
+        query_info,
+        columns_to_read,
+        store->getTableColumns(),
+        context,
+        tracing_logger,
+        !store->getNGramBloomColumns().empty());
 
     auto runtime_filter_list = parseRuntimeFilterList(query_info, store->getTableColumns(), context, tracing_logger);
 
@@ -1390,12 +1404,54 @@ ColumnsDescription StorageDeltaMerge::getNewColumnsDescription(const TiDB::Table
     return new_columns;
 }
 
+void StorageDeltaMerge::alterNGramBloomColumns(
+    const TableLockHolder & lock,
+    const TiDB::TableInfo & table_info,
+    const Context & context,
+    UInt64 read_tso)
+{
+    if (read_tso < last_ngram_config_tso)
+        return;
+
+    if (tidb_table_info.tiflash_ngram_bloom != table_info.tiflash_ngram_bloom)
+    {
+        if (schema_update_pending)
+        {
+            // Complete the local ALTER before writing a new configuration into its CREATE statement.
+            auto pending = tidb_table_info;
+            alterSchemaChange(lock, pending, getDatabaseName(), getTableName(), context);
+        }
+        auto next = tidb_table_info;
+        next.tiflash_ngram_bloom = table_info.tiflash_ngram_bloom;
+        auto columns = next.getNGramBloomColumns();
+        // Publish only after persistence so a failed SET or UNSET can be retried.
+        FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::exception_before_ngram_metadata_persist);
+        updateDeltaMergeTableCreateStatement(
+            getDatabaseName(),
+            getTableName(),
+            getPrimarySortDescription(),
+            getColumns(),
+            hidden_columns,
+            next,
+            getTombstone(),
+            context);
+
+        std::lock_guard store_lock(store_mutex);
+        if (storeInited())
+            _store->setNGramBloomColumns(std::move(columns));
+        tidb_table_info.tiflash_ngram_bloom.swap(next.tiflash_ngram_bloom);
+    }
+    // Even an unchanged definition is evidence that an older snapshot cannot supersede it.
+    last_ngram_config_tso = read_tso;
+}
+
 void StorageDeltaMerge::alterSchemaChange(
     const TableLockHolder &,
     TiDB::TableInfo & table_info,
     const String & database_name,
     const String & table_name,
-    const Context & context)
+    const Context & context,
+    std::optional<UInt64> ngram_config_tso)
 {
     /// 1. update columnsDescription of ITableDeclaration
     /// 2. update table info
@@ -1404,18 +1460,22 @@ void StorageDeltaMerge::alterSchemaChange(
 
     ColumnsDescription new_columns = getNewColumnsDescription(table_info);
 
-    setColumns(std::move(new_columns));
-
-    tidb_table_info = table_info;
-    LOG_DEBUG(log, "Update table_info: {} => {}", tidb_table_info.serialize(), table_info.serialize());
+    // Always apply the columns. The snapshot timestamp orders only the Bloom configuration.
+    const bool update_bloom = ngram_config_tso && *ngram_config_tso >= last_ngram_config_tso;
+    SYNC_FOR("ngram_bloom_before_store_update");
 
     {
-        // In order to avoid concurrent issue between init store and DDL,
-        // we must acquire the lock before schema changes is applied.
+        // First initialization reads TableInfo and the cached column definitions together under this lock.
+        // Keep the published Bloom configuration until the new metadata is durable.
         std::lock_guard lock(store_mutex);
+        schema_update_pending = true;
+        setColumns(std::move(new_columns));
+        auto current_bloom = std::move(tidb_table_info.tiflash_ngram_bloom);
+        tidb_table_info = table_info;
+        tidb_table_info.tiflash_ngram_bloom = std::move(current_bloom);
         if (storeInited())
         {
-            _store->applySchemaChanges(table_info);
+            _store->applySchemaChanges(tidb_table_info);
         }
         else
         {
@@ -1427,6 +1487,7 @@ void StorageDeltaMerge::alterSchemaChange(
         }
     }
 
+    LOG_DEBUG(log, "Update table_info: {}", tidb_table_info.serialize());
     // Should generate new decoding snapshot and cache block
     decoding_schema_changed = true;
 
@@ -1435,15 +1496,34 @@ void StorageDeltaMerge::alterSchemaChange(
 
     // after update `new_columns` and store's table columns, we need to update create table statement,
     // so that we can restore table next time.
+    if (update_bloom && tidb_table_info.tiflash_ngram_bloom != table_info.tiflash_ngram_bloom)
+    {
+        FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::exception_before_ngram_metadata_persist);
+    }
     updateDeltaMergeTableCreateStatement(
         database_name,
         table_name,
         pk_desc,
         getColumns(),
         hidden_columns,
-        table_info,
+        update_bloom ? table_info : tidb_table_info,
         getTombstone(),
         context);
+
+    // Only publish after both store changes and metadata persistence succeed.
+    if (update_bloom)
+    {
+        if (tidb_table_info.tiflash_ngram_bloom != table_info.tiflash_ngram_bloom)
+        {
+            auto columns = table_info.getNGramBloomColumns();
+            std::lock_guard store_lock(store_mutex);
+            tidb_table_info.tiflash_ngram_bloom = table_info.tiflash_ngram_bloom;
+            if (storeInited())
+                _store->setNGramBloomColumns(std::move(columns));
+        }
+        last_ngram_config_tso = *ngram_config_tso;
+    }
+    schema_update_pending = false;
 }
 
 ColumnDefines StorageDeltaMerge::getStoreColumnDefines() const
@@ -1851,7 +1931,8 @@ DeltaMergeStorePtr & StorageDeltaMerge::getAndMaybeInitStore(ThreadPool * thread
             rowkey_column_size,
             std::move(index_infos),
             DeltaMergeStore::Settings(),
-            thread_pool);
+            thread_pool,
+            tidb_table_info.getNGramBloomColumns());
         table_column_info.reset(nullptr);
         store_inited.store(true, std::memory_order_release);
     }

@@ -14,6 +14,8 @@
 
 #include <Interpreters/Settings.h>
 
+#include <charconv>
+
 namespace DB
 {
 namespace ErrorCodes
@@ -23,6 +25,48 @@ extern const int THERE_IS_NO_PROFILE;
 extern const int NO_ELEMENTS_IN_CONFIG;
 } // namespace ErrorCodes
 
+
+template <bool is_hash_count>
+void SettingNGramBloomUInt64<is_hash_count>::invalid()
+{
+    throw Exception(
+        is_hash_count ? "dt_ngram_bloom_hash_count requires an integer in [1, 7]"
+                      : "dt_ngram_bloom_max_pack_input_bytes requires an unsigned decimal integer in bytes",
+        ErrorCodes::INVALID_CONFIG_PARAMETER);
+}
+
+template <bool is_hash_count>
+void SettingNGramBloomUInt64<is_hash_count>::set(const String & input)
+{
+    UInt64 value = 0;
+    const auto * end = input.data() + input.size();
+    const auto [ptr, error] = std::from_chars(input.data(), end, value);
+    if (error != std::errc{} || ptr != end)
+        invalid();
+    set(value);
+}
+
+template <bool is_hash_count>
+void SettingNGramBloomUInt64<is_hash_count>::set(const Field & input)
+{
+    if (input.getType() == Field::Types::String)
+        set(input.safeGet<String>());
+    else if (input.getType() == Field::Types::Int64)
+        set(input.safeGet<Int64>());
+    else
+        set(input.safeGet<UInt64>());
+}
+
+template <bool is_hash_count>
+void SettingNGramBloomUInt64<is_hash_count>::set(ReadBuffer & buf)
+{
+    UInt64 value = 0;
+    readVarUInt(value, buf);
+    set(value);
+}
+
+template struct SettingNGramBloomUInt64<false>;
+template struct SettingNGramBloomUInt64<true>;
 
 /// Set the configuration by name.
 void Settings::set(const String & name, const Field & value)

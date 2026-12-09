@@ -32,7 +32,7 @@
 #include <Storages/IStorage.h>
 #include <Storages/KVStore/Decode/DecodingStorageSchemaSnapshot.h>
 #include <Storages/KVStore/StorageEngineType.h>
-#include <TiDB/Schema/TiDB_fwd.h>
+#include <TiDB/Schema/TiDB.h>
 
 #include <ext/shared_ptr_helper.h>
 
@@ -170,13 +170,20 @@ public:
         TiDB::TableInfo & table_info,
         const String & database_name,
         const String & table_name,
-        const Context & context) override;
+        const Context & context,
+        std::optional<UInt64> ngram_config_tso = std::nullopt) override;
 
     void setTableInfo(const TiDB::TableInfo & table_info_) override { tidb_table_info = table_info_; }
 
     TiDB::StorageEngine engineType() const override { return TiDB::StorageEngine::DT; }
 
     const TiDB::TableInfo & getTableInfo() const override { return tidb_table_info; }
+
+    void alterNGramBloomColumns(
+        const TableLockHolder &,
+        const TiDB::TableInfo & table_info,
+        const Context & context,
+        UInt64 read_tso) override;
 
     void startup() override;
 
@@ -295,6 +302,11 @@ private:
 
     // The table schema synced from TiDB
     TiDB::TableInfo tidb_table_info;
+
+    // Protected by the alter lock. Even an empty configuration orders later Bloom updates.
+    UInt64 last_ngram_config_tso = 0;
+    // A configuration-only write must not persist columns from an unfinished ALTER.
+    bool schema_update_pending = false;
 
     mutable std::mutex decode_schema_mutex;
     DecodingStorageSchemaSnapshotPtr decoding_schema_snapshot;
