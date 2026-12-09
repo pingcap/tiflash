@@ -79,6 +79,7 @@ public:
     const RegionLockCFData & lockCF() const;
 
     RegionData() = default;
+    RegionData(RegionData &&) noexcept = delete;
 
     RegionData & operator=(RegionData &&) = delete; // explicit use `assignRegionData` instead
 
