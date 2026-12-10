@@ -644,7 +644,7 @@ impl CloudHelper {
     }
 
     pub fn clear_shared_snap_access_by_start_ts(&self, start_ts: u64) {
-        if start_ts == 0 {
+        if !is_shareable_snapshot_ts(start_ts) {
             return;
         }
 
@@ -727,6 +727,10 @@ fn build_ia_mgr(
     mgr
 }
 
+fn is_shareable_snapshot_ts(start_ts: u64) -> bool {
+    start_ts != 0 && start_ts != u64::MAX
+}
+
 async fn request_snapshot_from_leader(
     pd_client: Arc<PdClientWithCache>,
     http_client: RefreshingHttpClient,
@@ -761,6 +765,12 @@ async fn request_snapshot_from_leader(
         BACKOFF_MAX,
         BACKOFF_RETRY_COUNT,
     );
+    // CSE uses `start_ts != u64::MAX` to select the new snapshot cache protocol
+    // (which checks locks before returning 304 and attaches the capability header).
+    // Legitimate TiDB autocommit point-get queries can send `start_ts == u64::MAX`,
+    // so bypass snapshot cache and avoid mutating store capability for them.
+    let allow_snap_cache = start_ts != u64::MAX;
+    let mut use_snap_cache = allow_snap_cache;
     let start = Instant::now_coarse();
     let start_table_id = tables[0].table_id;
     let end_table_id = tables[tables.len() - 1].table_id;
@@ -804,12 +814,14 @@ async fn request_snapshot_from_leader(
         // Try to get snapshot from local cache first.
         let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id);
         let store_id = store.as_ref().unwrap().get_id();
-        let snap_cache_supported = snap_cache_capable_stores.contains_key(&store_id);
+        let snap_cache_supported =
+            use_snap_cache && snap_cache_capable_stores.contains_key(&store_id);
         let snap_entry = if snap_cache_supported {
             snap_cache.get(&snap_cache_key)
         } else {
             None
         };
+        let sent_cache_validation = snap_entry.is_some();
         let mut uri_str = format!(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
             store.as_ref().unwrap().status_address,
@@ -836,18 +848,25 @@ async fn request_snapshot_from_leader(
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
             Ok((resp, cache_valid, server_supports_snap_cache)) => {
-                if server_supports_snap_cache {
-                    snap_cache_capable_stores.insert(store_id, ());
-                } else if snap_cache_supported {
-                    snap_cache_capable_stores.remove(&store_id);
-                    if cache_valid {
-                        warn!(
-                            "{} store does not support snapshot cache but returned cache valid, ignore cache and retry, uri: {}",
-                            tag, uri_str
-                        );
-                        tokio::time::sleep(next_delay).await;
-                        continue;
+                if allow_snap_cache {
+                    if server_supports_snap_cache {
+                        snap_cache_capable_stores.insert(store_id, ());
+                    } else if snap_cache_supported {
+                        snap_cache_capable_stores.remove(&store_id);
                     }
+                }
+                if cache_valid && (!server_supports_snap_cache || !sent_cache_validation) {
+                    warn!(
+                        "{} store does not support snapshot cache or returned unexpected cache valid, ignore cache and retry, uri: {}",
+                        tag, uri_str
+                    );
+                    use_snap_cache = false;
+                    last_err = Some(Error::Other(format!(
+                        "{} store {} returned cache valid without snapshot cache support, uri: {}",
+                        tag, store_id, uri_str
+                    )));
+                    tokio::time::sleep(next_delay).await;
+                    continue;
                 }
                 let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
@@ -929,7 +948,7 @@ async fn request_snapshot_from_leader(
                 .await?;
                 touch_snapshot_schema_file_cache_keyspace(&schema_file_cache_state, tables);
                 // Fill cache if not hit.
-                if !cache_valid && server_supports_snap_cache {
+                if allow_snap_cache && !cache_valid && server_supports_snap_cache {
                     snap_cache.insert(
                         SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
                         SnapCacheEntry {
@@ -956,7 +975,12 @@ async fn request_snapshot_from_leader(
         }
     }
     error!("get snapshot failed"; "shard_id" => shard_id, "shard_ver" => shard_ver, "tag" => &tag, "err" => ?last_err);
-    Err(last_err.unwrap())
+    Err(last_err.unwrap_or_else(|| {
+        Error::Other(format!(
+            "get snapshot failed for shard {}:{} without error",
+            shard_id, shard_ver
+        ))
+    }))
 }
 
 async fn send_req_to_store(
@@ -982,7 +1006,9 @@ async fn send_req_to_store(
     }
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        let body = hyper::body::to_bytes(resp.into_body())
+            .await
+            .unwrap_or_default();
         return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
@@ -1256,6 +1282,37 @@ async fn get_or_request_shared_snapshot(
     master_key: &MasterKey,
     fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
+    // Sentinel timestamps (`0` or `u64::MAX`, e.g. TiDB autocommit point-get)
+    // do not identify a single MVCC snapshot point and must not be shared across queries.
+    if !is_shareable_snapshot_ts(start_ts) {
+        return request_snapshot_from_leader(
+            pd_client,
+            http_client,
+            dfs,
+            ia_ctx,
+            vector_index_cache,
+            columnar_file_cache,
+            columnar_meta_cache,
+            snap_cache,
+            snap_cache_capable_stores,
+            meta_file_cache,
+            schema_files,
+            schema_file_cache_state,
+            txn_chunk_manager,
+            block_cache,
+            fts_cache,
+            fts_delta_cache,
+            fts_prepared_doc_cache,
+            shard_id,
+            shard_ver,
+            start_ts,
+            &tables,
+            master_key,
+            fts_query_info,
+        )
+        .await;
+    }
+
     let start_table_id = tables[0].table_id;
     let end_table_id = tables[tables.len() - 1].table_id;
     let prepare_all = fts_query_info.get_query_type() != tipb::FtsQueryType::FtsQueryTypeInvalid;
