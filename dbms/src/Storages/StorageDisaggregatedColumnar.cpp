@@ -274,7 +274,8 @@ void checkRustStrWithView(const RustStrWithView & value, const char * function_n
 void remapColumnRefsForLateMaterialization(
     tipb::Expr & expr,
     size_t scan_column_count,
-    const std::unordered_map<String, size_t> & early_column_indexes)
+    const std::unordered_map<String, size_t> & early_column_indexes,
+    std::vector<UInt8> * referenced_early_columns)
 {
     if (expr.tp() == tipb::ExprType::ColumnRef)
     {
@@ -297,13 +298,50 @@ void remapColumnRefsForLateMaterialization(
                 column_name,
                 scan_offset);
 
+        if (referenced_early_columns != nullptr)
+            (*referenced_early_columns)[it->second] = 1;
+
         WriteBufferFromOwnString buffer;
         encodeDAGInt64(static_cast<Int64>(it->second), buffer);
         expr.set_val(buffer.releaseStr());
     }
 
     for (int i = 0; i < expr.children_size(); ++i)
-        remapColumnRefsForLateMaterialization(*expr.mutable_children(i), scan_column_count, early_column_indexes);
+        remapColumnRefsForLateMaterialization(
+            *expr.mutable_children(i),
+            scan_column_count,
+            early_column_indexes,
+            referenced_early_columns);
+}
+
+google::protobuf::RepeatedPtrField<tipb::Expr> remapColumnarFilterConditionsImpl(
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & filter_conditions,
+    size_t scan_column_count,
+    const Block & early_block,
+    std::vector<UInt8> * referenced_early_columns)
+{
+    std::unordered_map<String, size_t> early_column_indexes;
+    early_column_indexes.reserve(early_block.columns());
+    for (size_t index = 0; index < early_block.columns(); ++index)
+    {
+        const auto [it, inserted] = early_column_indexes.emplace(early_block.getByPosition(index).name, index);
+        if (!inserted)
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "Late-materialization early projection contains duplicate column name {} at indexes {} and {}",
+                it->first,
+                it->second,
+                index);
+    }
+
+    auto conditions = filter_conditions;
+    for (int i = 0; i < conditions.size(); ++i)
+        remapColumnRefsForLateMaterialization(
+            *conditions.Mutable(i),
+            scan_column_count,
+            early_column_indexes,
+            referenced_early_columns);
+    return conditions;
 }
 
 struct BucketSplitResult
@@ -927,24 +965,7 @@ google::protobuf::RepeatedPtrField<tipb::Expr> remapColumnarFilterConditions(
     size_t scan_column_count,
     const Block & early_block)
 {
-    std::unordered_map<String, size_t> early_column_indexes;
-    early_column_indexes.reserve(early_block.columns());
-    for (size_t index = 0; index < early_block.columns(); ++index)
-    {
-        const auto [it, inserted] = early_column_indexes.emplace(early_block.getByPosition(index).name, index);
-        if (!inserted)
-            throw Exception(
-                ErrorCodes::LOGICAL_ERROR,
-                "Late-materialization early projection contains duplicate column name {} at indexes {} and {}",
-                it->first,
-                it->second,
-                index);
-    }
-
-    auto conditions = filter_conditions;
-    for (int i = 0; i < conditions.size(); ++i)
-        remapColumnRefsForLateMaterialization(*conditions.Mutable(i), scan_column_count, early_column_indexes);
-    return conditions;
+    return remapColumnarFilterConditionsImpl(filter_conditions, scan_column_count, early_block, nullptr);
 }
 
 google::protobuf::RepeatedPtrField<tipb::Expr> RNColumnarReadTask::getLateMaterializationFilterConditions(
@@ -961,7 +982,12 @@ std::unique_ptr<FilterTransformAction> RNColumnarReadTask::buildLateMaterializat
 {
     // Resolve metadata by the original scan-offset names, just like predicate remapping.
     // ColumnIDs are not projection identities (aliases can share an ID, and casts can reset it).
-    const auto conditions = getLateMaterializationFilterConditions(early_header);
+    std::vector<UInt8> may_need_cast(early_header.columns(), 0);
+    const auto conditions = remapColumnarFilterConditionsImpl(
+        shared_reader_context->exact_filter_conditions,
+        shared_reader_context->scan_columns.size(),
+        early_header,
+        &may_need_cast);
     TiDB::ColumnInfos early_scan_columns(early_header.columns());
     size_t matched_columns = 0;
     const auto & scan_columns = shared_reader_context->scan_columns;
@@ -970,7 +996,10 @@ std::unique_ptr<FilterTransformAction> RNColumnarReadTask::buildLateMaterializat
         const auto name = genNameForExchangeReceiver(static_cast<Int32>(i));
         if (!early_header.has(name))
             continue;
-        early_scan_columns[early_header.getPositionByName(name)] = scan_columns[i];
+        const auto pos = early_header.getPositionByName(name);
+        early_scan_columns[pos] = scan_columns[i];
+        if (scan_columns[i].hasGeneratedColumnFlag() || scan_columns[i].id == MutSup::extra_handle_id)
+            may_need_cast[pos] = 0;
         ++matched_columns;
     }
     RUNTIME_CHECK(matched_columns == early_header.columns(), matched_columns, early_header.columns());
@@ -979,19 +1008,21 @@ std::unique_ptr<FilterTransformAction> RNColumnarReadTask::buildLateMaterializat
     ExpressionActionsChain chain;
     auto & step = analyzer.initAndGetLastStep(chain);
     const auto & actions = step.actions;
-    // Match extraCast in both downstream pipelines, but only on the evaluation copy:
-    // UTC TIMESTAMP -> session time, nanosecond Int64 TIME -> MyDuration(fsp), and commit-ts casts.
-    auto [has_cast, casted_columns]
-        = analyzer.buildExtraCastsAfterTS(actions, std::vector<UInt8>(early_header.columns(), 1), early_scan_columns);
+    // Match extraCast in both downstream pipelines, but only for columns referenced by the
+    // early predicate and only on the evaluation copy: UTC TIMESTAMP -> session time,
+    // nanosecond Int64 TIME -> MyDuration(fsp), and commit-ts casts.
+    auto [has_cast, casted_columns] = analyzer.buildExtraCastsAfterTS(actions, may_need_cast, early_scan_columns);
     if (has_cast)
     {
         NamesWithAliases projection;
+        projection.reserve(early_header.columns());
         for (size_t i = 0; i < early_header.columns(); ++i)
             projection.emplace_back(casted_columns[i], early_header.getByPosition(i).name);
         actions->add(ExpressionAction::project(projection));
     }
 
     const auto filter_column = analyzer.buildFilterColumn(actions, conditions, true);
+    step.required_output.reserve(early_header.columns() + 1);
     for (const auto & column : early_header)
         step.required_output.push_back(column.name);
     step.required_output.push_back(filter_column);

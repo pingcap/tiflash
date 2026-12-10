@@ -376,10 +376,13 @@ column index to the early-header index. The original protobuf expressions are
 not mutated. `RNColumnarReadTask::buildLateMaterializationFilterAction` also
 matches early-header columns to scan metadata by these original scan-offset
 names, not ColumnID: aliases can share an ID, and casts can reset it. It reuses
-`buildExtraCastsAfterTS` to convert UTC `TIMESTAMP` values to session time and
-nanosecond `TIME` values to `MyDuration` with the declared precision. A
-projection retains the original early-column names. `DATETIME` is not shifted.
-The same helper preserves the hidden commit-ts column's computing-layer type.
+`buildExtraCastsAfterTS` only for early columns referenced by the predicate,
+converting UTC `TIMESTAMP` values to session time and nanosecond `TIME` values
+to `MyDuration` with the declared precision while avoiding redundant per-batch
+casts on unreferenced early columns (such as primary key or commit-ts columns).
+A projection retains the original early-column names. `DATETIME` is not shifted.
+The same helper preserves the hidden commit-ts column's computing-layer type
+when referenced by the predicate.
 
 Rough pack filtering continues to receive unchanged predicates plus session
 timezone metadata and the `projectTimestampRange` callback; this path and the
@@ -740,10 +743,12 @@ non-overlap gate. The following broader cases remain required:
 `gtest_columnar_late_materialization.cpp` exercises the task's exact-filter
 builder without opening a CSE reader: UTC, named and fixed-offset zones;
 nullable/non-nullable timestamps, microsecond boundaries and DST folds/gaps;
-`TIME(0/4/6)`, negative and greater-than-24-hour durations; combined Selection
-and TableScan filters; partition scans; reordered/omitted columns; aliased scan
-metadata; hidden commit-ts casts; all/none/partial selections; cached-action
-reuse; and preservation of raw output values and types.
+`TIME(0/4/6)`, negative and greater-than-24-hour durations; `IN`-list temporal
+predicates; combined Selection and TableScan filters; partition scans;
+reordered/omitted columns; aliased scan metadata; hidden commit-ts casts;
+skipping casts on unreferenced early temporal/commit-ts columns;
+all/none/partial selections; cached-action reuse; and preservation of raw
+output values and types.
 
 Further TiFlash unit and integration coverage is needed for:
 

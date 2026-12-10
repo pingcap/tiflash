@@ -51,12 +51,28 @@ tipb::Expr scalar(tipb::ScalarFuncSig sig, std::initializer_list<tipb::Expr> chi
     return expr;
 }
 
-tipb::ColumnInfo scanColumn(ColumnID id, TiDB::TP type, int fsp = 6)
+tipb::Expr durationLiteral(Int64 nanos, int fsp)
+{
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::MysqlDuration);
+    WriteBufferFromOwnString buffer;
+    encodeDAGInt64(nanos, buffer);
+    expr.set_val(buffer.releaseStr());
+    auto * field_type = expr.mutable_field_type();
+    field_type->set_tp(TiDB::TypeTime);
+    field_type->set_decimal(fsp);
+    field_type->set_flag(TiDB::ColumnFlagNotNull);
+    return expr;
+}
+
+tipb::ColumnInfo scanColumn(ColumnID id, TiDB::TP type, int fsp = 6, UInt32 flag = 0)
 {
     tipb::ColumnInfo column;
     column.set_column_id(id);
     column.set_tp(type);
     column.set_decimal(fsp);
+    if (flag != 0)
+        column.set_flag(flag);
     return column;
 }
 
@@ -248,7 +264,7 @@ TEST_F(ColumnarLateMaterializationTest, TimestampLiteralUsesSessionConversionWit
 try
 {
     context->getTimezoneInfo().resetByTimezoneOffset(28800);
-    auto executor = tableScan({scanColumn(10, TiDB::TypeTimestamp)});
+    auto executor = tableScan({scanColumn(10, TiDB::TypeTimestamp, 6, TiDB::ColumnFlagNotNull)});
     const MyDateTime utc(2026, 3, 1, 16, 0, 0, 123456);
     auto literal = constructDateTimeLiteralTiExpr(utc.toPackedUInt());
     // TiDB encodes TIMESTAMP literals in UTC, unlike DATETIME literals in session time.
@@ -309,22 +325,31 @@ try
         executor,
         scalar(
             tipb::LogicalAnd,
-            {scalar(tipb::EQInt, {scalar(tipb::Hour, {columnRef(1, TiDB::TypeTime)}), constructInt64LiteralTiExpr(25)}),
+            {scalar(
+                 tipb::LogicalAnd,
+                 {scalar(
+                      tipb::EQInt,
+                      {scalar(tipb::Hour, {columnRef(0, TiDB::TypeTime, 0)}), constructInt64LiteralTiExpr(25)}),
+                  scalar(
+                      tipb::EQInt,
+                      {scalar(tipb::MicroSecond, {columnRef(1, TiDB::TypeTime, 6)}),
+                       constructInt64LiteralTiExpr(123456)})}),
              scalar(
                  tipb::GETime,
                  {columnRef(2, TiDB::TypeTimestamp),
                   constructDateTimeLiteralTiExpr(MyDateTime(2026, 3, 2, 0, 0, 0, 0).toPackedUInt())})}));
     auto task = buildTask(executor);
     ASSERT_TRUE(task->isLateMaterializationFilterEligible());
-    const Int64 duration = 25LL * 3600 * 1000000000;
+    const Int64 duration_fsp0 = 25LL * 3600 * 1000000000;
+    const Int64 duration_fsp6 = duration_fsp0 + 123456LL * 1000;
     Block raw{
-        atScanOffset(createColumn<Int64>({duration, duration, duration}), 1),
+        atScanOffset(createColumn<Int64>({duration_fsp6, duration_fsp6, duration_fsp6}), 1),
         atScanOffset(
             createDateTimeColumn(
                 {MyDateTime(2026, 3, 1, 15, 59, 59, 999999), MyDateTime(2026, 3, 1, 16, 0, 0, 0), {}},
                 6),
             2),
-        atScanOffset(createColumn<Int64>({duration, duration, duration}), 0)};
+        atScanOffset(createColumn<Int64>({duration_fsp0, duration_fsp0, duration_fsp0}), 0)};
     auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
     EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(0)).type->getName(), "MyDuration(0)");
     EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(1)).type->getName(), "MyDuration(6)");
@@ -345,8 +370,71 @@ try
         atScanOffset(createColumn<Nullable<UInt64>>({11, 12, 13}), 0)};
     auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
     EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(0)).type->getName(), "Nullable(Int64)");
+    // Unreferenced early TIME columns must not be cast in the early filter action.
+    EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(1)).type->getName(), "Int64");
     checkSelection(*action, raw, {0, 1, 1});
     EXPECT_EQ(raw.getByName(genNameForExchangeReceiver(0)).type->getName(), "Nullable(UInt64)");
+}
+CATCH
+
+TEST_F(ColumnarLateMaterializationTest, UnreferencedEarlyTemporalColumnsSkipCast)
+try
+{
+    context->getTimezoneInfo().resetByTimezoneName("Asia/Singapore");
+    // Early blocks always include PK and commit-ts columns even when the filter only uses another column.
+    auto executor = tableScan(
+        {scanColumn(10, TiDB::TypeTimestamp, 6, TiDB::ColumnFlagPriKey),
+         scanColumn(11, TiDB::TypeTime, 4),
+         scanColumn(MutSup::extra_commit_ts_col_id, TiDB::TypeLongLong),
+         scanColumn(12, TiDB::TypeLongLong)});
+    pushFilter(executor, scalar(tipb::GTInt, {columnRef(3, TiDB::TypeLongLong), constructInt64LiteralTiExpr(10)}));
+    auto task = buildTask(executor);
+    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
+    const MyDateTime utc(2026, 3, 1, 16, 0, 0, 0);
+    Block raw{
+        atScanOffset(createDateTimeColumn({utc, utc, utc}, 6), 0),
+        atScanOffset(createColumn<Int64>({1000, 2000, 3000}), 1),
+        atScanOffset(createColumn<Nullable<UInt64>>({1, 2, 3}), 2),
+        atScanOffset(createColumn<Int64>({10, 11, 12}), 3)};
+    auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+    const auto actions_dump = action->getExperssion()->dumpActions();
+    EXPECT_EQ(actions_dump.find("ConvertTimeZoneFromUTC"), String::npos);
+    EXPECT_EQ(actions_dump.find("FunctionConvertDurationFromNanos"), String::npos);
+    EXPECT_EQ(actions_dump.find("CAST"), String::npos);
+    EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(1)).type->getName(), "Int64");
+    EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(2)).type->getName(), "Nullable(UInt64)");
+    checkSelection(*action, raw, {0, 1, 1});
+}
+CATCH
+
+TEST_F(ColumnarLateMaterializationTest, TemporalInListPredicates)
+try
+{
+    context->getTimezoneInfo().resetByTimezoneName("Asia/Singapore");
+    const MyDateTime utc_match(2026, 3, 1, 16, 0, 0, 0);
+    const MyDateTime utc_miss(2026, 3, 1, 17, 0, 0, 0);
+    auto ts_lit = constructDateTimeLiteralTiExpr(utc_match.toPackedUInt());
+    ts_lit.mutable_field_type()->set_tp(TiDB::TypeTimestamp);
+    auto dt_lit = constructDateTimeLiteralTiExpr(MyDateTime(2026, 3, 2, 2, 0, 0, 0).toPackedUInt());
+
+    constexpr Int64 dur_match = 25LL * 3600 * 1000000000 + 123400LL * 1000;
+    constexpr Int64 dur_miss = 26LL * 3600 * 1000000000;
+    auto dur_lit = durationLiteral(dur_match, 4);
+
+    auto executor = tableScan({scanColumn(10, TiDB::TypeTimestamp, 6), scanColumn(11, TiDB::TypeTime, 4)});
+    pushFilter(executor, scalar(tipb::InTime, {columnRef(0, TiDB::TypeTimestamp, 6), ts_lit, dt_lit}));
+    pushFilter(executor, scalar(tipb::InDuration, {columnRef(1, TiDB::TypeTime, 4), dur_lit}));
+    auto task = buildTask(executor);
+    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
+    Block raw{
+        atScanOffset(createDateTimeColumn({utc_match, utc_miss, MyDateTime(2026, 3, 1, 18, 0, 0, 0), {}}, 6), 0),
+        atScanOffset(createColumn<Nullable<Int64>>({dur_match, dur_match, dur_match, dur_match}), 1)};
+    auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+    checkSelection(*action, raw, {1, 0, 1, 0});
+    Block raw_miss_dur{
+        atScanOffset(createDateTimeColumn({utc_match, utc_match}, 6), 0),
+        atScanOffset(createColumn<Nullable<Int64>>({dur_miss, {}}), 1)};
+    checkSelection(*action, raw_miss_dur, {0, 0});
 }
 CATCH
 
