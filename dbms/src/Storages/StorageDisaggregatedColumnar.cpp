@@ -149,7 +149,7 @@ struct RNColumnarReaderSharedContext
 
         void registerStartTs(UInt64 start_ts)
         {
-            if (start_ts == 0)
+            if (start_ts == 0 || start_ts == std::numeric_limits<UInt64>::max())
                 return;
             auto guard = std::lock_guard(mutex);
             ++ref_counts[start_ts];
@@ -157,7 +157,7 @@ struct RNColumnarReaderSharedContext
 
         UnregisterResult unregisterStartTs(UInt64 start_ts)
         {
-            if (start_ts == 0)
+            if (start_ts == 0 || start_ts == std::numeric_limits<UInt64>::max())
                 return UnregisterResult::NotRegistered;
 
             auto guard = std::lock_guard(mutex);
