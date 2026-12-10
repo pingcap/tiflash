@@ -752,7 +752,128 @@ async fn request_snapshot_from_leader(
     master_key: &MasterKey,
     fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
-    let mut last_err = None;
+    let start = Instant::now_coarse();
+    let SnapshotResponse {
+        data: snap_data,
+        response: delegate_resp,
+        cache_hit: cache_valid,
+        cache_supported: server_supports_snap_cache,
+        uri,
+    } = fetch_snapshot_from_leader(
+        &pd_client,
+        &http_client,
+        &snap_cache,
+        &snap_cache_capable_stores,
+        shard_id,
+        shard_ver,
+        start_ts,
+        tables,
+    )
+    .await?;
+    let tag = format!("{}:{}", shard_id, shard_ver);
+    let snap_bytes = delegate_resp.get_snapshot();
+    let mut cs = kvenginepb::ChangeSet::default();
+    cs.merge_from_bytes(snap_bytes)
+        .map_err(|err| Error::Other(format!("{} invalid snapshot: {}", tag, err)))?;
+    info!(
+        "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
+        tag,
+        uri,
+        cache_valid,
+        snap_data.len(),
+        delegate_resp.get_mem_table_data().len(),
+        snap_bytes.len(),
+        start.saturating_elapsed_secs(),
+        cs.get_snapshot(),
+    );
+
+    let prepare_type = if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid
+    {
+        PrepareType::ColumnarOnly
+    } else {
+        PrepareType::All
+    };
+
+    let snap_ctx = SnapCtx {
+        dfs,
+        master_key: master_key.clone(),
+        block_cache,
+        vector_index_cache: Some(vector_index_cache),
+        columnar_file_cache: Some(columnar_file_cache),
+        fts_cache,
+        fts_delta_cache,
+        fts_prepared_doc_cache,
+        meta_file_cache,
+        schema_files: Some(schema_files),
+        txn_chunk_manager,
+        ia_ctx,
+        prepare_type,
+        prepare_on_caller: false,
+        read_columnar: true,
+        columnar_meta_cache,
+        encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        strict_file_memory_quota_wait_timeout: Duration::from_secs(30),
+        strict_file_memory_quota: Arc::new(MemoryQuota::new(usize::MAX)),
+    };
+    let memory_limiter = MemoryLimiter::new(u64::MAX, None);
+    let (snap, _) = SnapAccess::construct_snapshot(
+        &tag,
+        &snap_ctx,
+        delegate_resp.get_mem_table_data(),
+        snap_bytes,
+        memory_limiter,
+    )
+    .await?;
+    touch_snapshot_schema_file_cache_keyspace(&schema_file_cache_state, tables);
+    // Fill cache if not hit.
+    if !cache_valid && server_supports_snap_cache {
+        snap_cache.insert(
+            SnapCacheKey::new(
+                shard_id,
+                shard_ver,
+                tables[0].table_id,
+                tables[tables.len() - 1].table_id,
+            ),
+            SnapCacheEntry {
+                snap: snap_data,
+                meta_seq: cs.get_sequence(),
+                write_seq: delegate_resp.get_mem_table_sequence(),
+            },
+        );
+    }
+    Ok(snap)
+}
+
+#[derive(Debug)]
+struct SnapshotResponse {
+    data: Bytes,
+    response: DelegateResponse,
+    cache_hit: bool,
+    cache_supported: bool,
+    uri: String,
+}
+
+async fn fetch_snapshot_from_leader(
+    pd_client: &PdClientWithCache,
+    http_client: &RefreshingHttpClient,
+    snap_cache: &SnapCache,
+    snap_cache_capable_stores: &DashMap<u64, ()>,
+    shard_id: u64,
+    shard_ver: u64,
+    start_ts: u64,
+    tables: &[TableCtx],
+) -> Result<SnapshotResponse, Error> {
+    let mut last_err = Error::Other(format!(
+        "{}:{} snapshot request exhausted retries",
+        shard_id, shard_ver
+    ));
+    // TiKV uses the legacy snapshot protocol for the latest-read sentinel and
+    // deliberately omits the capability header. Do not share its capability
+    // observations with requests using a real timestamp.
+    let cache_protocol_enabled = start_ts != u64::MAX;
+    // A shared capability update from another request must not undo this
+    // request's fallback to an unconditional snapshot fetch.
+    let mut use_snapshot_cache = cache_protocol_enabled;
     let mut leader_changed = true;
     let tag = format!("{}:{}", shard_id, shard_ver);
     let mut store = None;
@@ -761,7 +882,6 @@ async fn request_snapshot_from_leader(
         BACKOFF_MAX,
         BACKOFF_RETRY_COUNT,
     );
-    let start = Instant::now_coarse();
     let start_table_id = tables[0].table_id;
     let end_table_id = tables[tables.len() - 1].table_id;
     let keyspace_prefix = tables[0].ranges[0].get_low()[..KEYSPACE_PREFIX_LEN].to_vec();
@@ -792,7 +912,7 @@ async fn request_snapshot_from_leader(
                         "{} get leader store failed, other error {:?}, will retry",
                         tag, e
                     );
-                    last_err = Some(e);
+                    last_err = e;
                     pd_client.evict_region_cache(shard_id);
                     COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER.inc();
                     tokio::time::sleep(next_delay).await;
@@ -804,7 +924,8 @@ async fn request_snapshot_from_leader(
         // Try to get snapshot from local cache first.
         let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id);
         let store_id = store.as_ref().unwrap().get_id();
-        let snap_cache_supported = snap_cache_capable_stores.contains_key(&store_id);
+        let snap_cache_supported =
+            use_snapshot_cache && snap_cache_capable_stores.contains_key(&store_id);
         let snap_entry = if snap_cache_supported {
             snap_cache.get(&snap_cache_key)
         } else {
@@ -826,9 +947,9 @@ async fn request_snapshot_from_leader(
         }) = snap_entry
         {
             uri_str = format!("{}&meta_seq={}&write_seq={}", uri_str, meta_seq, write_seq);
-            snap
+            Some(snap)
         } else {
-            Bytes::new()
+            None
         };
 
         let security_mgr = pd_client.get_security_mgr();
@@ -836,27 +957,40 @@ async fn request_snapshot_from_leader(
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
             Ok((resp, cache_valid, server_supports_snap_cache)) => {
-                if server_supports_snap_cache {
-                    snap_cache_capable_stores.insert(store_id, ());
-                } else if snap_cache_supported {
-                    snap_cache_capable_stores.remove(&store_id);
-                    if cache_valid {
-                        warn!(
-                            "{} store does not support snapshot cache but returned cache valid, ignore cache and retry, uri: {}",
-                            tag, uri_str
-                        );
-                        tokio::time::sleep(next_delay).await;
-                        continue;
+                if cache_protocol_enabled {
+                    if server_supports_snap_cache {
+                        snap_cache_capable_stores.insert(store_id, ());
+                    } else {
+                        snap_cache_capable_stores.remove(&store_id);
                     }
                 }
-                let snap_data = if cache_valid { cache_resp } else { resp };
+                let snap_data = if cache_valid {
+                    match cache_resp {
+                        Some(cached) if server_supports_snap_cache => cached,
+                        cached => {
+                            last_err = Error::Other(format!(
+                                "{} invalid snapshot cache validation, store_id: {}, cache_supported: {}, cached_snapshot: {}, uri: {}",
+                                tag, store_id, server_supports_snap_cache, cached.is_some(), uri_str
+                            ));
+                            warn!("{}", last_err);
+                            use_snapshot_cache = false;
+                            COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER.inc();
+                            tokio::time::sleep(next_delay).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    resp
+                };
                 let mut delegate_resp = DelegateResponse::default();
-                delegate_resp.merge_from_bytes(&snap_data).unwrap();
+                delegate_resp.merge_from_bytes(&snap_data).map_err(|err| {
+                    Error::Other(format!("{} invalid snapshot response: {}", tag, err))
+                })?;
                 if delegate_resp.get_region_error().has_not_leader() {
                     error!("{} request_snapshot_from_leader failed, not leader", tag);
                     pd_client.evict_region_cache(shard_id);
                     leader_changed = true;
-                    last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
+                    last_err = Error::RegionError(delegate_resp.take_region_error());
                     tokio::time::sleep(next_delay).await;
                     continue;
                 }
@@ -874,79 +1008,20 @@ async fn request_snapshot_from_leader(
                     let lock_info = delegate_resp.take_locked();
                     return Err(Error::KeyIsLocked(lock_info));
                 }
-                let elapsed = start.saturating_elapsed_secs();
-                let snap_bytes = delegate_resp.get_snapshot();
-                let mut cs = kvenginepb::ChangeSet::default();
-                cs.merge_from_bytes(&snap_bytes).unwrap();
-                info!(
-                    "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
-                    tag,
-                    uri_str,
-                    cache_valid,
-                    snap_data.len(),
-                    delegate_resp.get_mem_table_data().len(),
-                    snap_bytes.len(),
-                    elapsed,
-                    cs.get_snapshot(),
-                );
-
-                let prepare_type =
-                    if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
-                        PrepareType::ColumnarOnly
-                    } else {
-                        PrepareType::All
-                    };
-
-                let snap_ctx = SnapCtx {
-                    dfs: dfs.clone(),
-                    master_key: master_key.clone(),
-                    block_cache,
-                    vector_index_cache: Some(vector_index_cache),
-                    columnar_file_cache: Some(columnar_file_cache),
-                    fts_cache,
-                    fts_delta_cache,
-                    fts_prepared_doc_cache,
-                    meta_file_cache,
-                    schema_files: Some(schema_files.clone()),
-                    txn_chunk_manager,
-                    ia_ctx,
-                    prepare_type,
-                    prepare_on_caller: false,
-                    read_columnar: true,
-                    columnar_meta_cache: columnar_meta_cache.clone(),
-                    encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
-                    strict_file_memory_quota_wait_timeout: Duration::from_secs(30),
-                    strict_file_memory_quota: Arc::new(MemoryQuota::new(usize::MAX)),
-                };
-                let memory_limiter = MemoryLimiter::new(u64::MAX, None);
-                let (snap, _) = SnapAccess::construct_snapshot(
-                    &tag,
-                    &snap_ctx,
-                    delegate_resp.get_mem_table_data(),
-                    &snap_bytes,
-                    memory_limiter,
-                )
-                .await?;
-                touch_snapshot_schema_file_cache_keyspace(&schema_file_cache_state, tables);
-                // Fill cache if not hit.
-                if !cache_valid && server_supports_snap_cache {
-                    snap_cache.insert(
-                        SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
-                        SnapCacheEntry {
-                            snap: snap_data,
-                            meta_seq: cs.get_sequence(),
-                            write_seq: delegate_resp.get_mem_table_sequence(),
-                        },
-                    );
-                }
-                return Ok(snap);
+                return Ok(SnapshotResponse {
+                    data: snap_data,
+                    response: delegate_resp,
+                    cache_hit: cache_valid,
+                    cache_supported: cache_protocol_enabled && server_supports_snap_cache,
+                    uri: uri_str,
+                });
             }
             Err(err) => {
                 error!(
                     "{} request_snapshot_from_leader failed, other error: {:?}, will retry",
                     tag, err
                 );
-                last_err = Some(err);
+                last_err = err;
                 // region maybe merged and destroyed, set leader_changed and get region from pd.
                 leader_changed = true;
                 pd_client.evict_region_cache(shard_id);
@@ -956,7 +1031,7 @@ async fn request_snapshot_from_leader(
         }
     }
     error!("get snapshot failed"; "shard_id" => shard_id, "shard_ver" => shard_ver, "tag" => &tag, "err" => ?last_err);
-    Err(last_err.unwrap())
+    Err(last_err)
 }
 
 async fn send_req_to_store(
@@ -1507,8 +1582,339 @@ fn is_newer_schema_file(lhs: LatestSchemaFile, rhs: LatestSchemaFile) -> bool {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use hyper::{
+        service::{make_service_fn, service_fn},
+        Response, StatusCode,
+    };
     use kvengine::table::{file::InMemFile, schema_file::build_schema_file};
     use security::SecurityConfig;
+
+    struct SnapshotPdClient {
+        security_mgr: Arc<SecurityManager>,
+        store: Store,
+    }
+
+    impl security::GetSecurityManager for SnapshotPdClient {
+        fn get_security_mgr(&self) -> Arc<SecurityManager> {
+            self.security_mgr.clone()
+        }
+    }
+
+    impl PdClient for SnapshotPdClient {
+        fn get_region_leader_by_id(
+            &self,
+            _region_id: u64,
+        ) -> pd_client::PdFuture<Option<(kvproto::metapb::Region, Peer)>> {
+            let mut peer = Peer::default();
+            peer.set_store_id(self.store.get_id());
+            Box::pin(async move { Ok(Some((Default::default(), peer))) })
+        }
+
+        fn get_store_async(&self, store_id: u64) -> pd_client::PdFuture<Store> {
+            assert_eq!(store_id, self.store.get_id());
+            let store = self.store.clone();
+            Box::pin(async move { Ok(store) })
+        }
+    }
+
+    struct SnapshotTestServer {
+        pd_client: PdClientWithCache,
+        http_client: RefreshingHttpClient,
+        requests: Arc<Mutex<Vec<String>>>,
+        shutdown: tokio::sync::oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    }
+
+    impl SnapshotTestServer {
+        fn start(handler: impl Fn(usize) -> Response<Body> + Send + Sync + 'static) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service_requests = requests.clone();
+            let handler = Arc::new(handler);
+            let make_service = make_service_fn(move |_| {
+                let requests = service_requests.clone();
+                let handler = handler.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(service_fn(move |req: Request<Body>| {
+                        let mut requests = requests.lock().unwrap();
+                        requests.push(req.uri().to_string());
+                        let response = handler(requests.len() - 1);
+                        async move { Ok::<_, std::convert::Infallible>(response) }
+                    }))
+                }
+            });
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let server = hyper::Server::from_tcp(listener)
+                .unwrap()
+                .serve(make_service)
+                .with_graceful_shutdown(async move {
+                    let _ = receiver.await;
+                });
+            let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+            let http_client = RefreshingHttpClient::new(security_mgr.clone());
+            let mut store = Store::default();
+            store.set_id(2);
+            store.set_status_address(addr.to_string());
+            Self {
+                pd_client: PdClientWithCache::new(Arc::new(SnapshotPdClient {
+                    security_mgr,
+                    store,
+                })),
+                http_client,
+                requests,
+                shutdown,
+                server: tokio::spawn(server),
+            }
+        }
+
+        async fn fetch(
+            &self,
+            cache: &SnapCache,
+            capable_stores: &DashMap<u64, ()>,
+            start_ts: u64,
+        ) -> Result<SnapshotResponse, Error> {
+            let mut range = tipb::KeyRange::default();
+            range.set_low(b"x\0\0\x01".to_vec());
+            fetch_snapshot_from_leader(
+                &self.pd_client,
+                &self.http_client,
+                cache,
+                capable_stores,
+                1,
+                1,
+                start_ts,
+                &[TableCtx {
+                    table_id: 228,
+                    ranges: vec![range],
+                }],
+            )
+            .await
+        }
+
+        async fn stop(self) {
+            self.shutdown.send(()).unwrap();
+            self.server.await.unwrap().unwrap();
+        }
+    }
+
+    fn snapshot_response(status: StatusCode, cache_supported: bool) -> Response<Body> {
+        let mut response = Response::builder().status(status);
+        if cache_supported {
+            response = response.header(SNAPSHOT_CACHE_CAPABILITY_HEADER, "1");
+        }
+        let body = if status == StatusCode::OK {
+            let mut delegate_resp = DelegateResponse::default();
+            delegate_resp.set_mem_table_sequence(42);
+            Body::from(delegate_resp.write_to_bytes().unwrap())
+        } else {
+            Body::empty()
+        };
+        response.body(body).unwrap()
+    }
+
+    fn snapshot_test_cache() -> SnapCache {
+        let cache = SnapCache::new(16, 1024);
+        let mut response = DelegateResponse::default();
+        response.set_mem_table_sequence(11);
+        cache.insert(
+            SnapCacheKey::new(1, 1, 228, 228),
+            SnapCacheEntry {
+                snap: Bytes::from(response.write_to_bytes().unwrap()),
+                meta_seq: 10,
+                write_seq: 11,
+            },
+        );
+        cache
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_inconsistent_304_exhausts_retries_without_panic() {
+        for cache_supported in [false, true] {
+            let server = SnapshotTestServer::start(move |_| {
+                snapshot_response(StatusCode::NOT_MODIFIED, cache_supported)
+            });
+            // An advertised capability alone is not a cached snapshot.
+            let capable_stores = DashMap::new();
+            capable_stores.insert(2, ());
+            let cache = if cache_supported {
+                SnapCache::new(16, 1024)
+            } else {
+                snapshot_test_cache()
+            };
+            let err = server
+                .fetch(&cache, &capable_stores, 123)
+                .await
+                .unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("invalid snapshot cache validation"));
+            let requests = server.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), BACKOFF_RETRY_COUNT);
+            for uri in &requests[1..] {
+                assert!(!uri.contains("meta_seq="), "{uri}");
+                assert!(!uri.contains("write_seq="), "{uri}");
+            }
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_fallback_survives_concurrent_capability_updates() {
+        let capable_stores = Arc::new(DashMap::new());
+        capable_stores.insert(2, ());
+        let cache = snapshot_test_cache();
+        let inconsistent =
+            SnapshotTestServer::start(|_| snapshot_response(StatusCode::NOT_MODIFIED, false));
+        let concurrent = SnapshotTestServer::start(|_| snapshot_response(StatusCode::OK, true));
+
+        // Wait until the first response has disabled cache for this fetch,
+        // then let another fetch reinsert the same store's capability.
+        let fetch = inconsistent.fetch(&cache, &capable_stores, 123);
+        let update = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while capable_stores.contains_key(&2) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let response = concurrent
+                .fetch(&cache, &capable_stores, 123)
+                .await
+                .unwrap();
+            assert!(response.cache_supported);
+            assert!(capable_stores.contains_key(&2));
+        };
+        let (result, ()) = tokio::join!(fetch, update);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("invalid snapshot cache validation"));
+        let requests = inconsistent.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), BACKOFF_RETRY_COUNT);
+        assert!(requests[0].contains("meta_seq=10&write_seq=11"));
+        for uri in &requests[1..] {
+            assert!(!uri.contains("meta_seq="), "{uri}");
+            assert!(!uri.contains("write_seq="), "{uri}");
+        }
+        inconsistent.stop().await;
+        concurrent.stop().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_inconsistent_304_recovers_with_full_snapshot() {
+        let server = SnapshotTestServer::start(|attempt| {
+            if attempt == 0 {
+                snapshot_response(StatusCode::NOT_MODIFIED, false)
+            } else {
+                snapshot_response(StatusCode::OK, true)
+            }
+        });
+        let capable_stores = DashMap::new();
+        capable_stores.insert(2, ());
+        let response = server
+            .fetch(&snapshot_test_cache(), &capable_stores, 123)
+            .await
+            .unwrap();
+        assert!(!response.cache_hit);
+        assert_eq!(response.response.get_mem_table_sequence(), 42);
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("meta_seq=10&write_seq=11"));
+        assert!(!requests[1].contains("meta_seq="));
+        assert!(requests[1].contains("start_ts=123"));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_valid_304_reuses_requested_snapshot() {
+        let server =
+            SnapshotTestServer::start(|_| snapshot_response(StatusCode::NOT_MODIFIED, true));
+        let capable_stores = DashMap::new();
+        capable_stores.insert(2, ());
+        let response = server
+            .fetch(&snapshot_test_cache(), &capable_stores, 123)
+            .await
+            .unwrap();
+        assert!(response.cache_hit);
+        assert_eq!(response.response.get_mem_table_sequence(), 11);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_legacy_store_returns_full_snapshot() {
+        let server = SnapshotTestServer::start(|_| snapshot_response(StatusCode::OK, false));
+        let capable_stores = DashMap::new();
+        capable_stores.insert(2, ());
+        let response = server
+            .fetch(&snapshot_test_cache(), &capable_stores, 123)
+            .await
+            .unwrap();
+        assert!(!response.cache_hit);
+        assert!(!response.cache_supported);
+        assert_eq!(response.response.get_mem_table_sequence(), 42);
+        assert!(!capable_stores.contains_key(&2));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_latest_read_does_not_change_shared_capability() {
+        let legacy = SnapshotTestServer::start(|_| snapshot_response(StatusCode::OK, false));
+        let timestamped =
+            SnapshotTestServer::start(|_| snapshot_response(StatusCode::NOT_MODIFIED, true));
+        let capable_stores = DashMap::new();
+        capable_stores.insert(2, ());
+        let cache = snapshot_test_cache();
+        let (legacy_response, cached_response) = tokio::join!(
+            legacy.fetch(&cache, &capable_stores, u64::MAX),
+            timestamped.fetch(&cache, &capable_stores, 123),
+        );
+        let legacy_response = legacy_response.unwrap();
+        assert!(!legacy_response.cache_hit);
+        assert!(!legacy_response.cache_supported);
+        assert_eq!(legacy_response.response.get_mem_table_sequence(), 42);
+        let cached_response = cached_response.unwrap();
+        assert!(cached_response.cache_hit);
+        assert_eq!(cached_response.response.get_mem_table_sequence(), 11);
+        assert!(capable_stores.contains_key(&2));
+        let requests = legacy.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("start_ts=18446744073709551615"));
+        assert!(!requests[0].contains("meta_seq="));
+        assert!(!requests[0].contains("write_seq="));
+        legacy.stop().await;
+        timestamped.stop().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_fetch_preserves_http_error_after_retries() {
+        let server = SnapshotTestServer::start(|_| {
+            snapshot_response(StatusCode::INTERNAL_SERVER_ERROR, false)
+        });
+        let err = server
+            .fetch(&SnapCache::new(16, 1024), &DashMap::new(), 123)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500"));
+        assert_eq!(server.requests.lock().unwrap().len(), BACKOFF_RETRY_COUNT);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_fetch_rejects_malformed_response_without_panic() {
+        let server = SnapshotTestServer::start(|_| Response::new(Body::from(vec![0xff])));
+        let err = server
+            .fetch(&SnapCache::new(16, 1024), &DashMap::new(), 123)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid snapshot response"));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        server.stop().await;
+    }
 
     struct PendingStorePdClient {
         lookup_lifetime: Arc<()>,
