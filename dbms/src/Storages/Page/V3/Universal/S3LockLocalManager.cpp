@@ -14,6 +14,7 @@
 
 #include <Common/Exception.h>
 #include <Common/Stopwatch.h>
+#include <Common/SyncPoint/SyncPoint.h>
 #include <Common/TiFlashMetrics.h>
 #include <Flash/Disaggregated/S3LockClient.h>
 #include <Poco/Message.h>
@@ -169,6 +170,8 @@ std::unordered_set<String> S3LockLocalManager::createS3LockForWriteBatch(Univers
     // created "locks" will be cleaned up by S3GCManager because `pre_lock_keys` does not contain
     // the keys that are only partially created.
     std::vector<String> lock_keys_to_append;
+    std::shared_lock sequence_lock(mtx_sequence);
+    const UInt64 upload_seq = last_upload_sequence + 1;
     for (auto & [input_key, lock_key] : s3_datafiles_to_lock)
     {
         auto view = S3::S3FilenameView::fromKey(input_key);
@@ -186,11 +189,12 @@ std::unordered_set<String> S3LockLocalManager::createS3LockForWriteBatch(Univers
             continue;
         }
         // Only a data file, we need to create a lock file for it.
-        auto lock_result = createS3Lock(input_key, view, store_id);
+        auto lock_result = createS3Lock(input_key, view, store_id, upload_seq);
         lock_key = std::make_shared<String>(lock_result);
         lock_keys_to_append.push_back(lock_result);
     }
 
+    SYNC_FOR("before_S3LockLocalManager::publishPreLockKeys");
     {
         // The related S3 data files in write batch is not applied into PageDirectory,
         // but we need to ensure they exist in the next manifest file so that these
@@ -207,6 +211,7 @@ std::unordered_set<String> S3LockLocalManager::createS3LockForWriteBatch(Univers
         }
         GET_METRIC(tiflash_storage_s3_lock_mgr_status, type_prelock_keys).Set(pre_lock_keys.size());
     }
+    sequence_lock.unlock();
 
     for (auto & w : write_batch.getMutWrites())
     {
@@ -239,15 +244,11 @@ std::unordered_set<String> S3LockLocalManager::createS3LockForWriteBatch(Univers
 String S3LockLocalManager::createS3Lock(
     const String & datafile_key,
     const S3::S3FilenameView & s3_file,
-    UInt64 lock_store_id)
+    UInt64 lock_store_id,
+    UInt64 upload_seq)
 {
     RUNTIME_CHECK(s3_file.isDataFile());
 
-    // To ensuring the lock files with `upload_seq` have been uploaded before the
-    // manifest with same `upload_seq` upload, acquire a lock to block manifest
-    // upload.
-    std::shared_lock rlatch_seq(mtx_sequence); // multiple s3 lock can be upload with same `upload_seq` concurrently
-    const UInt64 upload_seq = last_upload_sequence + 1;
     String lockkey = s3_file.getLockKey(lock_store_id, upload_seq);
 
     if (s3_file.store_id == lock_store_id)
