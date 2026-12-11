@@ -324,15 +324,29 @@ Field ColumnInfo::defaultValueToField() const
     case TypeString:
     {
         auto v = value.convert<String>();
-        if (hasBinaryFlag())
+        // Match TiDB's cast of an origin default (commit 2698c93765):
+        // - Pad trailing 0x00 only for BINARY(n): TypeString and a binary string.
+        //   VARBINARY and the BLOB types also have the binary flag, but are not padded.
+        //   A short default such as 0x1234 for BINARY(4) is stored as two bytes and means
+        //   0x12340000. Flen < 0 means "no length limit".
+        //   https://github.com/pingcap/tidb/blob/2698c93765fe8cb8c3113ec07cc95c2d7e8055f0/pkg/types/datum.go#L1306-L1309
+        //   https://github.com/pingcap/tidb/blob/2698c93765fe8cb8c3113ec07cc95c2d7e8055f0/pkg/expression/builtin_cast.go#L2249-L2259
+        // - Non-binary CHAR (TypeString without the binary flag) drops trailing 0x20 only,
+        //   and is not space-padded out to flen.
+        //   https://github.com/pingcap/tidb/blob/2698c93765fe8cb8c3113ec07cc95c2d7e8055f0/pkg/table/column.go#L402-L404
+        //   https://github.com/pingcap/tidb/blob/2698c93765fe8cb8c3113ec07cc95c2d7e8055f0/pkg/table/column.go#L192-L203
+        // - An implicit NOT NULL zero is already flen 0x00 bytes for BINARY, and an empty
+        //   string for VARBINARY / BLOB / non-binary CHAR.
+        //   https://github.com/pingcap/tidb/blob/2698c93765fe8cb8c3113ec07cc95c2d7e8055f0/pkg/table/column.go#L746-L753
+        if (tp == TypeString && hasBinaryFlag())
         {
-            // For some binary column(like varchar(20)), we have to pad trailing zeros according to the specified type length.
-            // User may define default value `0x1234` for a `BINARY(4)` column, TiDB stores it in a string "\u12\u34" (sized 2).
-            // But it actually means `0x12340000`.
-            // And for some binary column(like longblob), we do not need to pad trailing zeros.
-            // And the `Flen` is set to -1, therefore we need to check `Flen >= 0` here.
             if (Int32 vlen = v.length(); flen >= 0 && vlen < flen)
                 v.append(flen - vlen, '\0');
+        }
+        else if (tp == TypeString)
+        {
+            while (!v.empty() && v.back() == ' ')
+                v.pop_back();
         }
         return v;
     }

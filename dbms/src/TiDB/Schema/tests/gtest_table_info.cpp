@@ -431,5 +431,82 @@ try
 }
 CATCH
 
+// Origin-default conversion for string columns must follow TiDB CastValue:
+// only BINARY(n) is zero-padded, and only non-binary CHAR drops trailing spaces.
+// See https://github.com/pingcap/tiflash/issues/11422.
+TEST(TiDBTableInfoTest, DefaultValueToFieldStringOriginDefault)
+try
+{
+    auto makeColumn = [](TiDB::TP tp, Int32 flen, bool binary, bool not_null, const String & origin) {
+        TiDB::ColumnInfo col;
+        col.tp = tp;
+        col.flen = flen;
+        col.state = TiDB::StatePublic;
+        if (binary)
+            col.setBinaryFlag();
+        if (not_null)
+            col.setNotNullFlag();
+        col.origin_default_value = origin;
+        return col;
+    };
+    auto fieldString = [](const TiDB::ColumnInfo & col) {
+        EXPECT_TRUE(col.hasOriginDefaultValue());
+        return col.defaultValueToField().get<String>();
+    };
+
+    // VARBINARY(8) DEFAULT 'ab' keeps the two payload bytes.
+    {
+        const auto col = makeColumn(TiDB::TypeVarchar, 8, /*binary*/ true, /*not_null*/ false, "ab");
+        ASSERT_EQ(fieldString(col), "ab");
+    }
+    // VARBINARY(16) NOT NULL with an implicit empty origin default stays empty.
+    {
+        const auto col = makeColumn(TiDB::TypeVarchar, 16, /*binary*/ true, /*not_null*/ true, "");
+        ASSERT_EQ(fieldString(col), "");
+    }
+    // BLOB is binary but is not padded out to flen.
+    {
+        const auto col = makeColumn(TiDB::TypeBlob, 65535, /*binary*/ true, /*not_null*/ true, "ab");
+        ASSERT_EQ(fieldString(col), "ab");
+    }
+    {
+        const auto col = makeColumn(TiDB::TypeTinyBlob, 255, /*binary*/ true, /*not_null*/ true, "");
+        ASSERT_EQ(fieldString(col), "");
+    }
+    // VARCHAR keeps trailing spaces. Only CHAR strips them.
+    {
+        const auto col = makeColumn(TiDB::TypeVarchar, 8, /*binary*/ false, /*not_null*/ false, "ab  ");
+        ASSERT_EQ(fieldString(col), "ab  ");
+    }
+    // CHAR(6) DEFAULT 'x  ' is returned without trailing spaces, and is not space-padded to flen.
+    {
+        const auto col = makeColumn(TiDB::TypeString, 6, /*binary*/ false, /*not_null*/ false, "x  ");
+        ASSERT_EQ(fieldString(col), "x");
+    }
+    {
+        const auto col = makeColumn(TiDB::TypeString, 6, /*binary*/ false, /*not_null*/ false, "  x  ");
+        ASSERT_EQ(fieldString(col), "  x");
+    }
+    {
+        const auto col = makeColumn(TiDB::TypeString, 6, /*binary*/ false, /*not_null*/ false, "   ");
+        ASSERT_EQ(fieldString(col), "");
+    }
+    // BINARY(4) still pads trailing 0x00, including when the origin default contains spaces.
+    {
+        const auto col = makeColumn(TiDB::TypeString, 4, /*binary*/ true, /*not_null*/ true, "ab");
+        ASSERT_EQ(fieldString(col), String("ab\0\0", 4));
+    }
+    {
+        const auto col = makeColumn(TiDB::TypeString, 4, /*binary*/ true, /*not_null*/ true, "x ");
+        ASSERT_EQ(fieldString(col), String("x \0\0", 4));
+    }
+    // An origin default that is already flen bytes is unchanged.
+    {
+        const auto col = makeColumn(TiDB::TypeString, 4, /*binary*/ true, /*not_null*/ true, String("abcd", 4));
+        ASSERT_EQ(fieldString(col), String("abcd", 4));
+    }
+}
+CATCH
+
 } // namespace tests
 } // namespace DB
