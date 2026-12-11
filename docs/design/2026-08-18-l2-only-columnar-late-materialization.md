@@ -750,21 +750,6 @@ skipping casts on unreferenced early temporal/commit-ts columns;
 all/none/partial selections; cached-action reuse; and preservation of raw
 output values and types.
 
-`tests/fullstack-test-next-gen-columnar/temporal_late_materialization.py`
-adds one reader integration scenario with interleaved timestamp, fractional
-negative duration, and NULL rows. Its 24 late payload columns exceed the default
-column-ratio threshold, and its 12,288 input rows span multiple read batches.
-It compares complete rows against explicit expected values and the TiKV and
-legacy readers. Completed MPP scan profiles from the query's own connection must
-report selective LM batches and nonzero late L2 pack loads/row gathers; equality
-alone cannot pass this regression. The columnar suite enables LM while retaining
-the default ratio and first-batch skip thresholds. A numeric `f = 1` TableScan
-predicate supports TiDB versions that leave temporal expressions in Selection.
-Every input row has `f = 1`, so the required 75% skip ratio must come from the
-combined temporal filters. The test flushes its table and requests CSE columnar
-major compaction through the existing status endpoints before waiting for the
-actual L2 read counters.
-
 Further TiFlash unit and integration coverage is needed for:
 
 1. Early projection extraction and original-header reconstruction.
