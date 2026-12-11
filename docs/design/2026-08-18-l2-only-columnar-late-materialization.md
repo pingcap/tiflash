@@ -173,9 +173,9 @@ When LM is enabled for one reader work, `RNColumnarInputStream` uses the
 optional two-phase extension instead. It reads and deserializes only the early
 header columns, evaluates a `FilterTransformAction`, passes its exact
 selection to CSE, obtains selected late columns, and then rebuilds the original
-header. The existing downstream filter remains in the pipeline and is applied
-again to the assembled block; LM uses the first evaluation only to avoid late
-column work, not to change filter ownership.
+header. The downstream extra-cast and filter stages remain in the pipeline.
+Successful LM blocks carry `DM::RSResult::All`, so the filter skips predicate
+re-evaluation; legacy-reader blocks still need downstream exact filtering.
 
 The relevant implementation is summarized below.
 
@@ -213,9 +213,8 @@ for an entire query. It requires all of the following:
 4. The exact condition set has a non-empty physical column dependency set, and
    the source header has at least one late column.
 5. The exact predicate does not reference the synthetic extra table-ID column
-   or a generated column. `TIME`, and `TIMESTAMP` outside UTC, are also
-   rejected because the local early-action representation has not been proven
-   equivalent for those cases.
+   or a generated column. `TIME` and non-UTC `TIMESTAMP` predicates use the
+   normal pipeline casts in the local early action.
 6. `late_column_count / max(1, early_column_count - 2)` is strictly greater
    than `columnar_l2_late_materialization_min_late_to_early_ratio`. The two
    subtracted early columns are handle and version.
@@ -374,22 +373,37 @@ filter_conditions.conditions AND table_scan.getPushedDownFilters()
 
 `ColumnRef` operands in the copied expressions are remapped from the TableScan
 column index to the early-header index. The original protobuf expressions are
-not mutated. For each pending batch, TiFlash performs the following steps:
+not mutated. `RNColumnarReadTask::buildLateMaterializationFilterAction` also
+matches early-header columns to scan metadata by these original scan-offset
+names, not ColumnID: aliases can share an ID, and casts can reset it. It reuses
+`buildExtraCastsAfterTS` only for early columns referenced by the predicate,
+converting UTC `TIMESTAMP` values to session time and nanosecond `TIME` values
+to `MyDuration` with the declared precision while avoiding redundant per-batch
+casts on unreferenced early columns (such as primary key or commit-ts columns).
+A projection retains the original early-column names. `DATETIME` is not shifted.
+The same helper preserves the hidden commit-ts column's computing-layer type
+when referenced by the predicate.
+
+Rough pack filtering continues to receive unchanged predicates plus session
+timezone metadata and the `projectTimestampRange` callback; this path and the
+shared timezone conversion functions are unchanged by temporal LM.
+
+For each pending batch, TiFlash performs the following steps:
 
 1. Deserialize the early physical columns into `early_block`.
-2. Copy it into `evaluation_block` and execute the cached filter action there.
+2. Copy it into `evaluation_block` and execute the cached casts and exact filter there.
 3. Send `All`, `None`, or the resulting `UInt8` filter to CSE with the batch ID.
 4. Apply that same selection to the unmodified early columns.
 5. Deserialize selected late columns and assemble the original full source
    header.
 
 The evaluation copy prevents predicate-only casts and temporary columns from
-changing the early columns used in final assembly. `action.fill` still adds the
-physical table ID, and the existing downstream filter is intentionally retained
-in both stream and pipeline paths. Therefore an LM-result block is filtered
-once for selection and again by the normal pipeline. The second application is
-the current compatibility guard; it must not be removed without an explicit
-semantic-equivalence and profiling change.
+changing the early columns used in final assembly. The assembled block retains
+UTC timestamps and nanosecond `Int64` durations, so downstream `extraCast`
+converts output values exactly once. `action.fill` adds the physical table ID.
+Successful LM blocks are marked `DM::RSResult::All`, and the retained downstream
+filter skips their predicates in both stream and pipeline paths. Thus the early
+action must match the normal pipeline's combined conditions and cast semantics.
 
 If a reader is ineligible before its first LM batch, `readImpl` uses the legacy
 full-block ABI. If the first exact-selection probe is too dense, TiFlash
@@ -726,7 +740,17 @@ non-overlap gate. The following broader cases remain required:
     FTS, vector projection, generated/extra-table-ID predicate, pack-clean,
     missing FFI, and internal concurrent mode.
 
-TiFlash unit and integration tests still need to cover:
+`gtest_columnar_late_materialization.cpp` exercises the task's exact-filter
+builder without opening a CSE reader: UTC, named and fixed-offset zones;
+nullable/non-nullable timestamps, microsecond boundaries and DST folds/gaps;
+`TIME(0/4/6)`, negative and greater-than-24-hour durations; `IN`-list temporal
+predicates; combined Selection and TableScan filters; partition scans;
+reordered/omitted columns; aliased scan metadata; hidden commit-ts casts;
+skipping casts on unreferenced early temporal/commit-ts columns;
+all/none/partial selections; cached-action reuse; and preservation of raw
+output values and types.
+
+Further TiFlash unit and integration coverage is needed for:
 
 1. Early projection extraction and original-header reconstruction.
 2. Exact selection for AND, OR, NOT, NULL, casts, timestamp/timezone,
@@ -786,8 +810,8 @@ regression for dense or eager-heavy batches.
 - Selective wide scans can skip complete L2 late-column packs.
 - Only selected late values cross FFI, including values from eager sources.
 - L0/L1/memtable I/O behavior remains unchanged.
-- LM evaluates an additional early-block selection before the normal downstream
-  filter, which adds CPU work but preserves existing final filter ownership.
+- LM evaluates casts and exact selection before late-column reads. The
+  downstream filter skips predicate evaluation for blocks marked `DM::RSResult::All`.
 - Rust retains a batch-owned eager late sidecar and L2 metadata until selection
   completes.
 
@@ -801,8 +825,10 @@ regression for dense or eager-heavy batches.
 3. **Memory growth:** eager source payloads and pending early data coexist until
    materialization; mixed-source batches can increase peak memory.
 4. **Expression drift:** remapped ColumnRefs or independently rebuilt actions
-   could change the selection. The normal downstream filter is retained as a
-   compatibility guard; equivalence tests are still required.
+   could change the selection. LM blocks skip downstream predicate evaluation,
+   so equivalence tests must cover combined conditions and temporal casts.
+   Real L2 reads comparing LM-on, LM-off and TiKV results, with LM activation
+   confirmed through counters, remain necessary for end-to-end validation.
 5. **State-machine bugs:** cancellation, retry, or exception paths could leave a
    pending batch or stale FFI buffer alive.
 6. **Pack-plan bugs:** treating pack IDs as cross-column identities would return
