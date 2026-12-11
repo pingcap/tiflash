@@ -59,3 +59,6 @@ count = 10
 
 [profiles]
 [profiles.default]
+# Exercise L2 LM in the columnar suite. Keep the production ratio/selectivity
+# thresholds; temporal_late_materialization.py explicitly proves activation.
+enable_columnar_l2_late_materialization = true

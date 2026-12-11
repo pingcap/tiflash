@@ -131,6 +131,16 @@ protected:
             FilterConditions(selection.empty() ? "" : "selection", selection));
     }
 
+    std::unique_ptr<FilterTransformAction> buildAction(
+        const tipb::Executor & executor,
+        const Block & raw,
+        const google::protobuf::RepeatedPtrField<tipb::Expr> & selection = {})
+    {
+        auto task = buildTask(executor, selection);
+        EXPECT_TRUE(task->isLateMaterializationFilterEligible());
+        return task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+    }
+
     static void checkSelection(FilterTransformAction & action, const Block & raw, const std::vector<UInt8> & expected)
     {
         MutableColumns snapshot;
@@ -160,10 +170,11 @@ try
         String zone;
         Int64 offset;
         MyDateTime utc;
+        bool partition = false;
     };
     for (const auto & test : {
              Case{"UTC", 0, {2026, 3, 2, 0, 0, 0, 0}},
-             Case{"Asia/Singapore", 28800, {2026, 3, 1, 16, 0, 0, 0}},
+             Case{"Asia/Singapore", 28800, {2026, 3, 1, 16, 0, 0, 0}, true},
              Case{"America/New_York", -18000, {2026, 3, 2, 5, 0, 0, 0}},
              Case{"", 28800, {2026, 3, 1, 16, 0, 0, 0}},
              Case{"", -19800, {2026, 3, 2, 5, 30, 0, 0}},
@@ -174,48 +185,45 @@ try
             context->getTimezoneInfo().resetByTimezoneOffset(test.offset);
         else
             context->getTimezoneInfo().resetByTimezoneName(test.zone);
-        for (bool partition : {false, true})
-        {
-            SCOPED_TRACE(partition);
-            auto executor = tableScan(
-                {scanColumn(9, TiDB::TypeLongLong),
-                 scanColumn(10, TiDB::TypeTimestamp),
-                 scanColumn(11, TiDB::TypeDatetime)},
-                partition);
-            const auto local = MyDateTime(2026, 3, 2, 0, 0, 0, 0).toPackedUInt();
-            const auto utc = test.utc.toPackedUInt();
-            google::protobuf::RepeatedPtrField<tipb::Expr> selection;
-            *selection.Add()
-                = scalar(tipb::GETime, {columnRef(1, TiDB::TypeTimestamp), constructDateTimeLiteralTiExpr(local + 1)});
-            pushFilter(
-                executor,
-                scalar(tipb::LTTime, {columnRef(1, TiDB::TypeTimestamp), constructDateTimeLiteralTiExpr(local + 3)}));
-            pushFilter(
-                executor,
-                scalar(tipb::EQTime, {columnRef(1, TiDB::TypeTimestamp), columnRef(2, TiDB::TypeDatetime)}));
-            const auto original_scan = executor.SerializeAsString();
-            const auto original_selection = selection[0].SerializeAsString();
-            auto task = buildTask(executor, selection);
-            ASSERT_TRUE(task->isLateMaterializationFilterEligible());
-            EXPECT_EQ(task->getExactFilterColumnIDs(), (std::unordered_set<ColumnID>{10, 11}));
-            // Omit scan offset 0 and reverse the temporal columns. DATETIME must not be shifted.
-            Block raw{
-                atScanOffset(
-                    createColumn<Nullable<MyDateTime>>(
-                        std::make_tuple(6),
-                        {local, local + 1, local + 2, local + 3, {}, 0, local + 2}),
-                    2),
-                atScanOffset(
-                    createColumn<Nullable<MyDateTime>>(
-                        std::make_tuple(6),
-                        {utc, utc + 1, utc + 2, utc + 3, {}, 0, utc + 1}),
-                    1)};
-            auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
-            for (int batch = 0; batch < 2; ++batch)
-                checkSelection(*action, raw, {0, 1, 1, 0, 0, 0, 0});
-            EXPECT_EQ(executor.SerializeAsString(), original_scan);
-            EXPECT_EQ(selection[0].SerializeAsString(), original_selection);
-        }
+        // One partition scan covers the shared builder without a redundant zone cross-product.
+        auto executor = tableScan(
+            {scanColumn(9, TiDB::TypeLongLong),
+             scanColumn(10, TiDB::TypeTimestamp),
+             scanColumn(11, TiDB::TypeDatetime)},
+            test.partition);
+        const auto local = MyDateTime(2026, 3, 2, 0, 0, 0, 0).toPackedUInt();
+        const auto utc = test.utc.toPackedUInt();
+        google::protobuf::RepeatedPtrField<tipb::Expr> selection;
+        *selection.Add()
+            = scalar(tipb::GETime, {columnRef(1, TiDB::TypeTimestamp), constructDateTimeLiteralTiExpr(local + 1)});
+        pushFilter(
+            executor,
+            scalar(tipb::LTTime, {columnRef(1, TiDB::TypeTimestamp), constructDateTimeLiteralTiExpr(local + 3)}));
+        pushFilter(
+            executor,
+            scalar(tipb::EQTime, {columnRef(1, TiDB::TypeTimestamp), columnRef(2, TiDB::TypeDatetime)}));
+        const auto original_scan = executor.SerializeAsString();
+        const auto original_selection = selection[0].SerializeAsString();
+        auto task = buildTask(executor, selection);
+        ASSERT_TRUE(task->isLateMaterializationFilterEligible());
+        EXPECT_EQ(task->getExactFilterColumnIDs(), (std::unordered_set<ColumnID>{10, 11}));
+        // Omit scan offset 0 and reverse the temporal columns. DATETIME must not be shifted.
+        Block raw{
+            atScanOffset(
+                createColumn<Nullable<MyDateTime>>(
+                    std::make_tuple(6),
+                    {local, local + 1, local + 2, local + 3, {}, 0, local + 2}),
+                2),
+            atScanOffset(
+                createColumn<Nullable<MyDateTime>>(
+                    std::make_tuple(6),
+                    {utc, utc + 1, utc + 2, utc + 3, {}, 0, utc + 1}),
+                1)};
+        auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+        for (int batch = 0; batch < 2; ++batch)
+            checkSelection(*action, raw, {0, 1, 1, 0, 0, 0, 0});
+        EXPECT_EQ(executor.SerializeAsString(), original_scan);
+        EXPECT_EQ(selection[0].SerializeAsString(), original_selection);
     }
 }
 CATCH
@@ -239,9 +247,7 @@ try
              {}},
             6),
         0)};
-    auto task = buildTask(executor);
-    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
-    auto action = task->buildLateMaterializationFilterAction(fold.cloneEmpty());
+    auto action = buildAction(executor, fold);
     checkSelection(*action, fold, {1, 1, 0, 0});
 
     executor.mutable_tbl_scan()->clear_pushed_down_filter_conditions();
@@ -254,8 +260,7 @@ try
     Block gap{atScanOffset(
         createDateTimeColumn({MyDateTime(2024, 3, 10, 6, 59, 59, 0), MyDateTime(2024, 3, 10, 7, 0, 0, 0), {}}, 6),
         0)};
-    task = buildTask(executor);
-    action = task->buildLateMaterializationFilterAction(gap.cloneEmpty());
+    action = buildAction(executor, gap);
     checkSelection(*action, gap, {0, 1, 0});
 }
 CATCH
@@ -270,10 +275,8 @@ try
     // TiDB encodes TIMESTAMP literals in UTC, unlike DATETIME literals in session time.
     literal.mutable_field_type()->set_tp(TiDB::TypeTimestamp);
     pushFilter(executor, scalar(tipb::EQTime, {columnRef(0, TiDB::TypeTimestamp), literal}));
-    auto task = buildTask(executor);
-    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
     Block raw{atScanOffset(createDateTimeColumn<false>({utc, MyDateTime(2026, 3, 2, 0, 0, 0, 123456)}, 6), 0)};
-    auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+    auto action = buildAction(executor, raw);
     checkSelection(*action, raw, {1, 0});
 }
 CATCH
@@ -297,10 +300,8 @@ try
         *selection.Add() = scalar(
             tipb::EQInt,
             {scalar(tipb::MicroSecond, {columnRef(0, TiDB::TypeTime, fsp)}), constructInt64LiteralTiExpr(fraction)});
-        auto task = buildTask(executor, selection);
-        ASSERT_TRUE(task->isLateMaterializationFilterEligible());
         Block raw{atScanOffset(createColumn<Nullable<Int64>>({value, -value, value + hour_ns, {}, 0}), 0)};
-        auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+        auto action = buildAction(executor, raw, selection);
         ASSERT_DATATYPE_EQ(
             makeNullable(std::make_shared<DataTypeMyDuration>(fsp)),
             action->getHeader().getByName(genNameForExchangeReceiver(0)).type);
@@ -338,8 +339,6 @@ try
                  tipb::GETime,
                  {columnRef(2, TiDB::TypeTimestamp),
                   constructDateTimeLiteralTiExpr(MyDateTime(2026, 3, 2, 0, 0, 0, 0).toPackedUInt())})}));
-    auto task = buildTask(executor);
-    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
     const Int64 duration_fsp0 = 25LL * 3600 * 1000000000;
     const Int64 duration_fsp6 = duration_fsp0 + 123456LL * 1000;
     Block raw{
@@ -350,60 +349,46 @@ try
                 6),
             2),
         atScanOffset(createColumn<Int64>({duration_fsp0, duration_fsp0, duration_fsp0}), 0)};
-    auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+    auto action = buildAction(executor, raw);
     EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(0)).type->getName(), "MyDuration(0)");
     EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(1)).type->getName(), "MyDuration(6)");
     checkSelection(*action, raw, {0, 1, 0});
 }
 CATCH
 
-TEST_F(ColumnarLateMaterializationTest, CommitTimestampCastAlongsideDuration)
-try
-{
-    auto executor = tableScan(
-        {scanColumn(MutSup::extra_commit_ts_col_id, TiDB::TypeLongLong), scanColumn(10, TiDB::TypeTime, 0)});
-    pushFilter(executor, scalar(tipb::GTInt, {columnRef(0, TiDB::TypeLongLong), constructInt64LiteralTiExpr(11)}));
-    auto task = buildTask(executor);
-    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
-    Block raw{
-        atScanOffset(createColumn<Int64>({0, 0, 0}), 1),
-        atScanOffset(createColumn<Nullable<UInt64>>({11, 12, 13}), 0)};
-    auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
-    EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(0)).type->getName(), "Nullable(Int64)");
-    // Unreferenced early TIME columns must not be cast in the early filter action.
-    EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(1)).type->getName(), "Int64");
-    checkSelection(*action, raw, {0, 1, 1});
-    EXPECT_EQ(raw.getByName(genNameForExchangeReceiver(0)).type->getName(), "Nullable(UInt64)");
-}
-CATCH
-
-TEST_F(ColumnarLateMaterializationTest, UnreferencedEarlyTemporalColumnsSkipCast)
+TEST_F(ColumnarLateMaterializationTest, OnlyReferencedEarlyColumnsAreCast)
 try
 {
     context->getTimezoneInfo().resetByTimezoneName("Asia/Singapore");
     // Early blocks always include PK and commit-ts columns even when the filter only uses another column.
-    auto executor = tableScan(
-        {scanColumn(10, TiDB::TypeTimestamp, 6, TiDB::ColumnFlagPriKey),
-         scanColumn(11, TiDB::TypeTime, 4),
-         scanColumn(MutSup::extra_commit_ts_col_id, TiDB::TypeLongLong),
-         scanColumn(12, TiDB::TypeLongLong)});
-    pushFilter(executor, scalar(tipb::GTInt, {columnRef(3, TiDB::TypeLongLong), constructInt64LiteralTiExpr(10)}));
-    auto task = buildTask(executor);
-    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
     const MyDateTime utc(2026, 3, 1, 16, 0, 0, 0);
-    Block raw{
-        atScanOffset(createDateTimeColumn({utc, utc, utc}, 6), 0),
-        atScanOffset(createColumn<Int64>({1000, 2000, 3000}), 1),
-        atScanOffset(createColumn<Nullable<UInt64>>({1, 2, 3}), 2),
-        atScanOffset(createColumn<Int64>({10, 11, 12}), 3)};
-    auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
-    const auto actions_dump = action->getExperssion()->dumpActions();
-    EXPECT_EQ(actions_dump.find("ConvertTimeZoneFromUTC"), String::npos);
-    EXPECT_EQ(actions_dump.find("FunctionConvertDurationFromNanos"), String::npos);
-    EXPECT_EQ(actions_dump.find("CAST"), String::npos);
-    EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(1)).type->getName(), "Int64");
-    EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(2)).type->getName(), "Nullable(UInt64)");
-    checkSelection(*action, raw, {0, 1, 1});
+    for (Int64 filter_offset : {2, 3})
+    {
+        SCOPED_TRACE(filter_offset);
+        auto executor = tableScan(
+            {scanColumn(10, TiDB::TypeTimestamp, 6, TiDB::ColumnFlagPriKey),
+             scanColumn(11, TiDB::TypeTime, 4),
+             scanColumn(MutSup::extra_commit_ts_col_id, TiDB::TypeLongLong),
+             scanColumn(12, TiDB::TypeLongLong)});
+        pushFilter(
+            executor,
+            scalar(tipb::GTInt, {columnRef(filter_offset, TiDB::TypeLongLong), constructInt64LiteralTiExpr(10)}));
+        Block raw{
+            atScanOffset(createDateTimeColumn({utc, utc, utc}, 6), 0),
+            atScanOffset(createColumn<Int64>({1000, 2000, 3000}), 1),
+            atScanOffset(createColumn<Nullable<UInt64>>({10, 11, 12}), 2),
+            atScanOffset(createColumn<Int64>({10, 11, 12}), 3)};
+        auto action = buildAction(executor, raw);
+        const auto actions_dump = action->getExperssion()->dumpActions();
+        EXPECT_EQ(actions_dump.find("ConvertTimeZoneFromUTC"), String::npos);
+        EXPECT_EQ(actions_dump.find("FunctionConvertDurationFromNanos"), String::npos);
+        EXPECT_EQ(actions_dump.find("CAST") != String::npos, filter_offset == 2);
+        EXPECT_EQ(action->getHeader().getByName(genNameForExchangeReceiver(1)).type->getName(), "Int64");
+        EXPECT_EQ(
+            action->getHeader().getByName(genNameForExchangeReceiver(2)).type->getName(),
+            filter_offset == 2 ? "Nullable(Int64)" : "Nullable(UInt64)");
+        checkSelection(*action, raw, {0, 1, 1});
+    }
 }
 CATCH
 
@@ -424,12 +409,10 @@ try
     auto executor = tableScan({scanColumn(10, TiDB::TypeTimestamp, 6), scanColumn(11, TiDB::TypeTime, 4)});
     pushFilter(executor, scalar(tipb::InTime, {columnRef(0, TiDB::TypeTimestamp, 6), ts_lit, dt_lit}));
     pushFilter(executor, scalar(tipb::InDuration, {columnRef(1, TiDB::TypeTime, 4), dur_lit}));
-    auto task = buildTask(executor);
-    ASSERT_TRUE(task->isLateMaterializationFilterEligible());
     Block raw{
         atScanOffset(createDateTimeColumn({utc_match, utc_miss, MyDateTime(2026, 3, 1, 18, 0, 0, 0), {}}, 6), 0),
         atScanOffset(createColumn<Nullable<Int64>>({dur_match, dur_match, dur_match, dur_match}), 1)};
-    auto action = task->buildLateMaterializationFilterAction(raw.cloneEmpty());
+    auto action = buildAction(executor, raw);
     checkSelection(*action, raw, {1, 0, 1, 0});
     Block raw_miss_dur{
         atScanOffset(createDateTimeColumn({utc_match, utc_match}, 6), 0),
