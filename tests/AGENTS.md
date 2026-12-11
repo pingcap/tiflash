@@ -102,3 +102,4 @@ Start or stop the cluster manually:
 ## Notes
 - Some tests assume local binaries or shared libraries built from this repository.
 - If ports or topology differ, override with environment variables documented in the test directory.
+- Fullstack `.test` files are driven by `tests/run-test.py`. Each `mysql>` line starts a new client, so a TiDB session variable does not survive onto the next line. Put the `SET` and the statement that needs it on the same line, for example `set session sql_mode=''; insert into ...`.
