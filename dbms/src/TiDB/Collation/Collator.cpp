@@ -51,10 +51,20 @@ constexpr uint8_t b2_mask = 0x1F;
 constexpr uint8_t b3_mask = 0x0F;
 constexpr uint8_t b4_mask = 0x07;
 constexpr uint8_t mb_mask = 0x3F;
-inline Rune decodeUtf8Char(const char * s, size_t & offset, size_t length)
+
+namespace
+{
+// Keep exception construction out of the hot decoding path.
+[[noreturn]] NO_INLINE void throwInvalidUtf8Character()
+{
+    throw DB::Exception("Encounter invalid character");
+}
+} // namespace
+
+ALWAYS_INLINE inline Rune decodeUtf8Char(const char * s, size_t & offset, size_t length)
 {
     if (unlikely(offset >= length))
-        throw DB::Exception("Encounter invalid character");
+        throwInvalidUtf8Character();
     uint8_t b0 = s[offset];
     if (b0 < 0x80)
     {
@@ -62,22 +72,26 @@ inline Rune decodeUtf8Char(const char * s, size_t & offset, size_t length)
         offset += 1;
         return c;
     }
-    const size_t char_size = b0 < 0xE0 ? 2 : b0 < 0xF0 ? 3 : 4;
-    if (unlikely(length - offset < char_size))
-        throw DB::Exception("Encounter invalid character");
+    const size_t remaining = length - offset;
     if (b0 < 0xE0)
     {
+        if (unlikely(remaining < 2))
+            throwInvalidUtf8Character();
         auto c = static_cast<Rune>(b0 & b2_mask) << 6 | static_cast<Rune>(s[1 + offset] & mb_mask);
         offset += 2;
         return c;
     }
     if (b0 < 0xF0)
     {
+        if (unlikely(remaining < 3))
+            throwInvalidUtf8Character();
         auto c = static_cast<Rune>(b0 & b3_mask) << 12 | static_cast<Rune>(s[1 + offset] & mb_mask) << 6
             | static_cast<Rune>(s[2 + offset] & mb_mask);
         offset += 3;
         return c;
     }
+    if (unlikely(remaining < 4))
+        throwInvalidUtf8Character();
     auto c = static_cast<Rune>(b0 & b4_mask) << 18 | static_cast<Rune>(s[1 + offset] & mb_mask) << 12
         | static_cast<Rune>(s[2 + offset] & mb_mask) << 6 | static_cast<Rune>(s[3 + offset] & mb_mask);
     offset += 4;
@@ -669,7 +683,7 @@ inline typename UCACICollator<T, padding>::CharType UCACICollator<T, padding>::d
 }
 
 template <typename T, bool padding>
-inline void UCACICollator<T, padding>::weight(
+ALWAYS_INLINE inline void UCACICollator<T, padding>::weight(
     uint64_t & first,
     uint64_t & second,
     size_t & offset,
