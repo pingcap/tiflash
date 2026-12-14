@@ -22,6 +22,7 @@
 #include <Flash/Coprocessor/RemoteRequest.h>
 #include <Flash/Coprocessor/TiDBTableScan.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
+#include <Storages/DeltaMerge/MultiStageLateMaterializationTopN.h>
 #include <Storages/DeltaMerge/Remote/DisaggSnapshot_fwd.h>
 #include <Storages/KVStore/Read/LearnerRead.h>
 #include <Storages/KVStore/Read/RegionException.h>
@@ -47,7 +48,8 @@ public:
         Context & context_,
         const TiDBTableScan & table_scan,
         const FilterConditions & filter_conditions_,
-        size_t max_streams_);
+        size_t max_streams_,
+        const DM::MultiStageLateMaterializationTopNDescriptionPtr & multi_stage_late_materialization_topn_ = nullptr);
 
     ~DAGStorageInterpreter();
 
@@ -127,6 +129,8 @@ private:
 
     void prepare();
 
+    bool shouldEnableMultiStageLateMaterialization() const;
+
     void executeImpl(DAGPipeline & pipeline);
 
     void executeImpl(PipelineExecutorContext & exec_context, PipelineExecGroupBuilder & group_builder);
@@ -144,6 +148,7 @@ private:
     const TiDBTableScan & table_scan;
     const FilterConditions & filter_conditions;
     const size_t max_streams;
+    const DM::MultiStageLateMaterializationTopNDescriptionPtr multi_stage_late_materialization_topn;
     LoggerPtr log;
 
     /// derived from other members, doesn't change during DAGStorageInterpreter's lifetime
@@ -166,6 +171,7 @@ private:
     Names required_columns;
     // For generated column, just need a placeholder, and TiDB will fill this column.
     std::vector<std::tuple<UInt64, String, DataTypePtr>> generated_column_infos;
+    bool enable_multi_stage_late_materialization = false;
 };
 
 } // namespace DB

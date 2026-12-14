@@ -23,6 +23,7 @@
 #include <Interpreters/ExpressionActions.h>
 #include <Storages/DeltaMerge/Filter/RSOperator.h>
 #include <Storages/DeltaMerge/Index/VectorIndex/Reader_fwd.h>
+#include <Storages/DeltaMerge/MultiStageLateMaterializationTopN.h>
 
 #if ENABLE_CLARA
 #include <Storages/DeltaMerge/Index/FullTextIndex/Reader_fwd.h>
@@ -55,7 +56,8 @@ public:
         const String filter_column_name_,
         const ExpressionActionsPtr & extra_cast_,
         const ColumnDefinesPtr & columns_after_cast_,
-        const ColumnRangePtr & column_range_)
+        const ColumnRangePtr & column_range_,
+        const MultiStageLateMaterializationTopNDescriptionPtr & topn_ = nullptr)
         : rs_operator(rs_operator_)
         , before_where(before_where_)
         , project_after_where(project_after_where_)
@@ -68,6 +70,7 @@ public:
         , fts_query_info(fts_query_info_)
 #endif
         , column_range(column_range_)
+        , topn(topn_)
     {}
 
     explicit PushDownExecutor(
@@ -144,6 +147,8 @@ public:
 #endif
     // The column_range contains the column values of the pushed down filters
     const ColumnRangePtr column_range;
+    // Optional storage-side TopN metadata used only by multi-stage late materialization.
+    const MultiStageLateMaterializationTopNDescriptionPtr topn;
 };
 
 } // namespace DB::DM
