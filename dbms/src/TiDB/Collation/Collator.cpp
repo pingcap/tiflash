@@ -582,7 +582,13 @@ private:
 
     static inline bool regexEq(CharType a, CharType b) { return T::regexEq(a, b); }
 
-    static inline void weight(uint64_t & first, uint64_t & second, size_t & offset, size_t length, const char * s)
+    // Keep UTF-8 decoding in the caller's character loop.
+    ALWAYS_INLINE static inline void weight(
+        uint64_t & first,
+        uint64_t & second,
+        size_t & offset,
+        size_t length,
+        const char * s)
     {
         if (first == 0)
         {
@@ -621,23 +627,8 @@ private:
 
 class Unicode0400
 {
-<<<<<<< HEAD
 public:
     static inline bool regexEq(Rune a, Rune b)
-=======
-    return decodeUtf8Char(s, offset, length);
-}
-
-template <typename T, bool padding>
-ALWAYS_INLINE inline void UCACICollator<T, padding>::weight(
-    uint64_t & first,
-    uint64_t & second,
-    size_t & offset,
-    size_t length,
-    const char * s)
-{
-    if (first == 0)
->>>>>>> 3e1d3449f8 (collation: restore UTF-8 decoding inlining with bounds checks (#11442))
     {
         if (a > 0xFFFF || b > 0xFFFF)
         {
