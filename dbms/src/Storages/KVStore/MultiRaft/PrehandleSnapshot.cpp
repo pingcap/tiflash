@@ -24,6 +24,7 @@
 #include <Storages/KVStore/FFI/ProxyFFI.h>
 #include <Storages/KVStore/FFI/SSTReader.h>
 #include <Storages/KVStore/KVStore.h>
+#include <Storages/KVStore/KVStorePayloadDeltaBatcher.h>
 #include <Storages/KVStore/MultiRaft/Disagg/FastAddPeerContext.h>
 #include <Storages/KVStore/MultiRaft/PreHandlingTrace.h>
 #include <Storages/KVStore/Region.h>
@@ -565,7 +566,11 @@ std::tuple<ReadFromStreamResult, PrehandleResult> executeParallelTransform(
     {
         auto add_result = async_tasks.addTask(split_id, [&, split_id]() {
             std::string origin_name = getThreadName();
-            SCOPE_EXIT({ setThreadName(origin_name.c_str()); });
+            SCOPE_EXIT({
+                // The global pool can reuse this worker without running its TLS destructor.
+                KVStorePayloadDeltaBatcher::getThreadLocalBatcher().flush();
+                setThreadName(origin_name.c_str());
+            });
             setThreadName("para-pre-snap");
             auto part_limit = DM::SSTScanSoftLimit(
                 split_id,
