@@ -45,6 +45,7 @@
 #include <common/logger_useful.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <any>
 #include <boost/algorithm/string/join.hpp>
 #include <magic_enum.hpp>
@@ -128,6 +129,34 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateTable(
     }
 }
 
+static bool matchesExchange(const TableInfo & info, TableID logical_id, TableID physical_id)
+{
+    if (info.id != logical_id || info.belonging_table_id != InvalidTableID)
+        return false;
+    if (physical_id == logical_id)
+        return !info.isLogicalPartitionTable();
+    const auto & defs = info.partition.definitions;
+    return info.isLogicalPartitionTable()
+        && std::ranges::find(defs, physical_id, &PartitionDefinition::id) != defs.end();
+}
+
+template <typename Getter, typename NameMapper>
+TableInfoPtr SchemaBuilder<Getter, NameMapper>::moveExchangedTable(
+    DatabaseID db,
+    TableID owner,
+    TableID id,
+    const ManageableStoragePtr & storage)
+{
+    auto [info, from_history] = getter.getTableInfoAndCheckMvcc(db, owner);
+    if (info && matchesExchange(*info, owner, id))
+    {
+        auto physical = id == owner ? info : info->producePartitionTableInfo(id, name_mapper);
+        applyRenamePhysicalTable(db, tryGetDatabaseDisplayNameFromLocal(db), *physical, storage);
+    }
+    // History can locate a file, but only a current snapshot can establish liveness.
+    return from_history ? nullptr : info;
+}
+
 template <typename Getter, typename NameMapper>
 void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const SchemaDiff & diff)
 {
@@ -179,71 +208,16 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
         partition_logical_table_id,
         partition_physical_table_id);
 
-    if (non_partition_database_id != partition_database_id)
+    for (auto id : {non_partition_table_id, partition_physical_table_id})
     {
-        // Rename old non-partition table belonging new database. Now it should be belong to
-        // the database of partition table.
-        auto & tmt_context = context.getTMTContext();
-        do
-        {
-            // skip if the instance is not created
-            auto storage = tmt_context.getStorages().get(keyspace_id, non_partition_table_id);
-            if (storage == nullptr)
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: non_partition_table instance is not created in TiFlash"
-                    ", rename is ignored, table_id={}",
-                    non_partition_table_id);
-                break;
-            }
-
-            auto new_table_info = getter.getTableInfo(partition_database_id, partition_logical_table_id);
-            if (unlikely(new_table_info == nullptr))
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: part_logical_table table is not exist in TiKV, rename is ignored,"
-                    " table_id={}",
-                    partition_logical_table_id);
-                break;
-            }
-
-            String new_db_display_name = tryGetDatabaseDisplayNameFromLocal(partition_database_id);
-            auto part_table_info = new_table_info->producePartitionTableInfo(non_partition_table_id, name_mapper);
-            applyRenamePhysicalTable(partition_database_id, new_db_display_name, *part_table_info, storage);
-        } while (false);
-
-        // Rename the exchanged partition table belonging new database. Now it should belong to
-        // the database of non-partition table
-        do
-        {
-            // skip if the instance is not created
-            auto storage = tmt_context.getStorages().get(keyspace_id, partition_physical_table_id);
-            if (storage == nullptr)
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: partition_physical_table instance is not created in TiFlash"
-                    ", rename is ignored, table_id={}",
-                    partition_physical_table_id);
-                break;
-            }
-
-            auto new_table_info = getter.getTableInfo(non_partition_database_id, partition_physical_table_id);
-            if (unlikely(new_table_info == nullptr))
-            {
-                LOG_INFO(
-                    log,
-                    "ExchangeTablePartition: partition_physical_table is not exist in TiKV, rename is ignored,"
-                    " table_id={}",
-                    partition_physical_table_id);
-                break;
-            }
-
-            String new_db_display_name = tryGetDatabaseDisplayNameFromLocal(non_partition_database_id);
-            applyRenamePhysicalTable(non_partition_database_id, new_db_display_name, *new_table_info, storage);
-        } while (false);
+        exchanged.insert(id);
+        // A following DROP or replica change may already write to the new database.
+        if (non_partition_database_id == partition_database_id)
+            continue;
+        const auto [found, db, owner] = table_id_map.findDatabaseIDAndLogicalTableID(id);
+        auto storage = context.getTMTContext().getStorages().get(keyspace_id, id);
+        if (found && storage && storage->getDatabaseName() != name_mapper.mapDatabaseName(db, keyspace_id))
+            moveExchangedTable(db, owner, id, storage);
     }
 
     LOG_INFO(
@@ -255,6 +229,44 @@ void SchemaBuilder<Getter, NameMapper>::applyExchangeTablePartition(const Schema
         partition_database_id,
         partition_logical_table_id,
         partition_physical_table_id);
+}
+
+template <typename Getter, typename NameMapper>
+void SchemaBuilder<Getter, NameMapper>::finishBatch()
+{
+    auto & storages = context.getTMTContext().getStorages();
+    for (auto id : exchanged)
+    {
+        const auto [found, db, owner] = table_id_map.findDatabaseIDAndLogicalTableID(id);
+        auto storage = storages.get(keyspace_id, id);
+        if (!found || !storage)
+            continue; // Keep lazy creation lazy.
+
+        // Most exchanges have no lifecycle work. A late registration can still be in the old database.
+        const bool move = storage->getDatabaseName() != name_mapper.mapDatabaseName(db, keyspace_id);
+        auto logical = id == owner ? nullptr : storages.get(keyspace_id, owner);
+        const bool owner_dropped = logical && logical->isTombstone();
+        if (!move && !owner_dropped && !storage->isTombstone())
+            continue;
+
+        auto info
+            = move ? moveExchangedTable(db, owner, id, storage) : getter.getTableInfo(db, owner, /*try_mvcc=*/false);
+        if (!info || info->state != StatePublic)
+        {
+            // An incoming ID may not yet be in the local partition list when its owner is dropped.
+            // A lookup miss by itself cannot establish a DROP.
+            if (owner_dropped && !storage->isTombstone())
+                applyDropPhysicalTable(storage->getDatabaseName(), id, "ExchangeTablePartition");
+            continue;
+        }
+        // Only a current definition confirms that a partition removed from an earlier owner's list is still live.
+        if (storage->isTombstone() && matchesExchange(*info, owner, id))
+        {
+            auto physical = id == owner ? info : info->producePartitionTableInfo(id, name_mapper);
+            tryRecoverPhysicalTable(db, physical, "ExchangeTablePartition");
+        }
+    }
+    exchanged.clear();
 }
 
 template <typename Getter, typename NameMapper>
@@ -328,7 +340,7 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
     case SchemaActionType::TruncateTablePartition:
     case SchemaActionType::ActionReorganizePartition:
     {
-        applyPartitionDiff(diff.schema_id, diff.table_id);
+        applyPartitionDiff(diff);
         break;
     }
     case SchemaActionType::ActionAlterTablePartitioning:
@@ -337,7 +349,7 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         if (diff.table_id == diff.old_table_id)
         {
             /// Only internal additions of new partitions
-            applyPartitionDiff(diff.schema_id, diff.table_id);
+            applyPartitionDiff(diff);
         }
         else
         {
@@ -522,8 +534,34 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
 }
 
 template <typename Getter, typename NameMapper>
-void SchemaBuilder<Getter, NameMapper>::applyPartitionDiff(DatabaseID database_id, TableID table_id)
+void SchemaBuilder<Getter, NameMapper>::tryDropPartition(TableID owner, TableID id, std::string_view reason)
 {
+    // EXCHANGE changes ownership before it changes the cached partition list.
+    const auto [found, _, logical_id] = table_id_map.findDatabaseIDAndLogicalTableID(id);
+    const auto current = found ? logical_id : table_id_map.findTableIDInPartitionMap(id);
+    if (current != InvalidTableID && current != owner)
+        return;
+    auto storage = context.getTMTContext().getStorages().get(keyspace_id, id);
+    if (storage && !storage->isTombstone())
+        applyDropPhysicalTable(storage->getDatabaseName(), id, reason);
+}
+
+template <typename Getter, typename NameMapper>
+void SchemaBuilder<Getter, NameMapper>::applyPartitionDiff(const SchemaDiff & diff)
+{
+    const auto database_id = diff.schema_id;
+    const auto table_id = diff.table_id;
+    // A just-exchanged partition can be absent from both lists, including on retry after persistence.
+    if (!exchanged.empty())
+    {
+        for (const auto & opt : diff.affected_opts)
+        {
+            if (exchanged.contains(opt.old_table_id)
+                && table_id_map.findTableIDInPartitionMap(opt.old_table_id) == table_id)
+                tryDropPartition(table_id, opt.old_table_id, magic_enum::enum_name(diff.type));
+        }
+    }
+
     auto table_info = getter.getTableInfo(database_id, table_id);
     if (unlikely(table_info == nullptr))
     {
@@ -619,7 +657,7 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
     {
         if (!new_part_id_set.contains(local_def.id))
         {
-            applyDropPhysicalTable(name_mapper.mapDatabaseName(database_id, keyspace_id), local_def.id, reason);
+            tryDropPartition(local_table_info.id, local_def.id, reason);
         }
     }
 
@@ -856,13 +894,8 @@ bool SchemaBuilder<Getter, NameMapper>::tryRecoverPhysicalTable(
         commands.emplace_back(std::move(command));
     }
     auto alter_lock = storage->lockForAlter(getThreadNameAndID());
-    storage->updateTombstone(
-        alter_lock,
-        commands,
-        name_mapper.mapDatabaseName(database_id, keyspace_id),
-        *table_info,
-        name_mapper,
-        context);
+    // A missed cross-database exchange can leave the metadata in the previous directory.
+    storage->updateTombstone(alter_lock, commands, storage->getDatabaseName(), *table_info, name_mapper, context);
     LOG_INFO(
         log,
         "Create table {} by recover end, database_id={} table_id={} action={}",
@@ -1407,6 +1440,9 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                     continue;
                 }
 
+                // An offline exchange may have changed the role of either physical ID.
+                if (table_id_map.findTableIDInPartitionMap(table_info->id) != InvalidTableID)
+                    table_id_map.erase(table_info->id);
                 table_id_map.emplaceTableID(table_info->id, db_info->id);
                 LOG_DEBUG(
                     log,
@@ -1430,7 +1466,29 @@ void SchemaBuilder<Getter, NameMapper>::syncAllSchema()
                             table_info->id,
                             part_def.id);
                         table_id_map.emplacePartitionTableID(part_def.id, table_info->id);
+                        if (table_id_map.tableIDInDatabaseIdMap(part_def.id))
+                            table_id_map.eraseFromTableIDToDatabaseID(part_def.id);
+
+                        // A missed FLASHBACK can leave an existing partition tombstoned after its parent recovers.
+                        // Only revive members of the current snapshot. Missing storage remains lazy.
+                        auto part = context.getTMTContext().getStorages().get(keyspace_id, part_def.id);
+                        if (part && part->isTombstone() && table_info->state == StatePublic)
+                            tryRecoverPhysicalTable(
+                                db_info->id,
+                                table_info->producePartitionTableInfo(part_def.id, name_mapper),
+                                "SyncAllSchema");
                     }
+                }
+                else
+                {
+                    // tryFixPartitionsBelongingDatabase only visits IDs that are still partitions.
+                    auto storage = context.getTMTContext().getStorages().get(keyspace_id, table_info->id);
+                    if (storage && storage->getDatabaseName() != name_mapper.mapDatabaseName(*db_info))
+                        applyRenamePhysicalTable(
+                            db_info->id,
+                            name_mapper.displayDatabaseName(*db_info),
+                            *table_info,
+                            storage);
                 }
             }
         };
