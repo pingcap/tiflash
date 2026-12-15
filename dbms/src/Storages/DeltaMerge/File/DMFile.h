@@ -22,10 +22,13 @@
 #include <Storages/DeltaMerge/File/DMFileUtil.h>
 #include <Storages/DeltaMerge/File/DMFileV3IncrementWriter_fwd.h>
 #include <Storages/DeltaMerge/File/DMFile_fwd.h>
+#include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
+#include <Storages/DeltaMerge/Index/RSResult.h>
 #include <Storages/FormatVersion.h>
 #include <Storages/S3/S3Filename.h>
 #include <Storages/S3/S3RandomAccessFile.h>
 #include <common/logger_useful.h>
+
 
 namespace DTTool::Migrate
 {
@@ -202,6 +205,17 @@ public:
             });
         return results;
     }
+
+    // Read verified payloads only for surviving packs. For a single plain-LIKE candidate,
+    // passing a flag enables the directory cost check and reports whether it bypassed the read.
+    std::shared_ptr<const NGramBloomPacks> loadNGramBloomFilter(
+        ColId col_id,
+        UInt8 expected_gram_size,
+        const FileProviderPtr & file_provider,
+        const ReadLimiterPtr & read_limiter,
+        const RSResults * candidates = nullptr,
+        UInt64 * bytes_read = nullptr,
+        bool * skipped_for_cost = nullptr) const;
 
     bool useMetaV2() const { return meta->format_version == DMFileFormat::V3; }
 
