@@ -100,6 +100,7 @@ MPPDataPacketVersion GetMPPDataPacketVersion(MppVersion mpp_version)
     case MppVersion::MppVersionV2:
         return MPPDataPacketVersion::MPPDataPacketV1;
     case MppVersion::MppVersionV3:
+    case MppVersion::MppVersionV4:
     default:
         return MPPDataPacketVersion::MPPDataPacketV2;
     }

@@ -27,6 +27,7 @@ enum MppVersion : int64_t
     MppVersionV1,
     MppVersionV2,
     MppVersionV3,
+    MppVersionV4, // Byte-limited casts for virtual generated TEXT columns.
     //
     MppVersionMAX,
 };
