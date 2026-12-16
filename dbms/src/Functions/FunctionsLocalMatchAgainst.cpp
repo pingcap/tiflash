@@ -61,7 +61,8 @@ constexpr size_t default_ngram_token_size = 2;
 // TiFlash must use the same Unicode classification when evaluating a query.
 // Version 2 returns zero for NULL searches and uses MySQL's multibyte NGRAM
 // document scanner. STANDARD and the NGRAM Boolean lexer use BMP word
-// characters; filtered phrases also verify the unfiltered document stream.
+// characters. NGRAM queries retain short words for collation-aware matching.
+// Filtered phrases also verify the unfiltered document stream.
 constexpr UInt32 local_match_against_protocol_version = 2;
 
 struct FullTextToken
@@ -599,7 +600,8 @@ void analyzeNgramTextInto(
     const TiDB::TiDBCollatorPtr & collator = nullptr,
     const BuiltinStopwordLookup * stopwords = nullptr,
     bool enable_stopword = true,
-    bool borrow_document = false)
+    bool borrow_document = false,
+    bool keep_short_runs = false)
 {
     result.clear();
     if (ngram_token_size == 0)
@@ -640,7 +642,18 @@ void analyzeNgramTextInto(
         const size_t base_position = next_position_base;
         if (char_count < ngram_token_size)
         {
-            // A short document run emits no grams and contributes no position.
+            // Queries retain short words for collation-aware comparison with
+            // document grams. Documents still emit only fixed-size grams.
+            if (keep_short_runs)
+            {
+                if (!enable_stopword || !containsNgramStopword(run, char_boundaries, 0, char_count, stopwords))
+                {
+                    result.append(run, base_position, char_count);
+                    if (!collator)
+                        lowercaseTokenInPlace(result[result.size() - 1].text);
+                }
+                ++next_position_base;
+            }
             continue;
         }
 
@@ -729,11 +742,13 @@ FullTextColumn analyzeNgramText(
     size_t ngram_token_size,
     const TiDB::TiDBCollatorPtr & collator = nullptr,
     const BuiltinStopwordLookup * stopwords = nullptr,
-    bool enable_stopword = true)
+    bool enable_stopword = true,
+    bool keep_short_runs = false)
 {
     FullTextColumn result;
     AnalyzerScratch scratch;
-    analyzeNgramTextInto(text, result, scratch, ngram_token_size, collator, stopwords, enable_stopword);
+    analyzeNgramTextInto(
+        text, result, scratch, ngram_token_size, collator, stopwords, enable_stopword, false, keep_short_runs);
     return result;
 }
 
@@ -1083,9 +1098,35 @@ CompiledBooleanQuery compileBooleanQuery(
         compiled.matches_nothing = true;
         return compiled;
     }
+    // Binary and General CI collations cannot equate a short word with a
+    // fixed-size gram. Unicode collations may have ignorable weights.
+    bool require_equal_ngram_length = false;
+    if (config.use_ngram && collator)
+    {
+        using Type = TiDB::ITiDBCollator::CollatorType;
+        switch (collator->getCollatorType())
+        {
+        case Type::UTF8MB4_BIN:
+        case Type::UTF8_BIN:
+        case Type::LATIN1_BIN:
+        case Type::ASCII_BIN:
+        case Type::BINARY:
+        case Type::UTF8MB4_0900_BIN:
+        case Type::UTF8_GENERAL_CI:
+        case Type::UTF8MB4_GENERAL_CI:
+            require_equal_ngram_length = true;
+            break;
+        default:
+            break;
+        }
+    }
+    const auto is_short_ngram = [&](std::string_view token) {
+        return UTF8::countCodePoints(reinterpret_cast<const UInt8 *>(token.data()), token.size())
+            < config.ngram_token_size;
+    };
     auto analyze_query = [&](std::string_view text) {
         return config.use_ngram
-            ? analyzeNgramText(text, config.ngram_token_size, collator, stopwords, config.enable_stopword)
+            ? analyzeNgramText(text, config.ngram_token_size, collator, stopwords, config.enable_stopword, true)
             : analyzeText(
                 text,
                 collator,
@@ -1185,28 +1226,6 @@ CompiledBooleanQuery compileBooleanQuery(
         {
             clause.phrase = true;
             const auto terms = analyze_query(node.text());
-            if (config.use_ngram)
-            {
-                const auto words = tokenizeText(node.text(), collator);
-                bool seen_indexed_word = false;
-                if (std::any_of(words.begin(), words.end(), [&](const auto & word) {
-                        if (word.code_points >= config.ngram_token_size)
-                        {
-                            seen_indexed_word = seen_indexed_word || !analyze_query(word.text).empty();
-                            return false;
-                        }
-                        if (!config.enable_stopword || seen_indexed_word)
-                            return true;
-                        std::vector<size_t> boundaries{0};
-                        for (size_t offset = 0; offset < word.text.size();)
-                        {
-                            offset += decodeCodePoint(word.text, offset).second;
-                            boundaries.push_back(offset);
-                        }
-                        return !containsNgramStopword(word.text, boundaries, 0, word.code_points, stopwords);
-                    }))
-                    break; // A short query unigram cannot occur in the document's fixed-size ngrams.
-            }
             first_query_position = collectClauseTerms(clause, terms);
             break;
         }
@@ -1214,23 +1233,38 @@ CompiledBooleanQuery compileBooleanQuery(
             throw Exception("Invalid Local MATCH Boolean node term type", ErrorCodes::ILLEGAL_COLUMN);
         }
 
+        const bool check_short_ngrams = require_equal_ngram_length && clause.phrase
+            && node.term_type() != tipb::LocalMatchAgainstBooleanTermType::LocalMatchAgainstBooleanTermPrefix;
+        if (check_short_ngrams && std::any_of(clause.terms.begin(), clause.terms.end(), is_short_ngram))
+        {
+            clause.terms.clear();
+            clause.offsets.clear();
+        }
+
         if (clause.phrase && !clause.terms.empty())
         {
             auto raw_terms = config.use_ngram
-                ? analyzeNgramText(node.text(), config.ngram_token_size, collator, nullptr, false)
+                ? analyzeNgramText(node.text(), config.ngram_token_size, collator, nullptr, false, true)
                 : analyzeText(node.text(), collator, nullptr, 0, std::numeric_limits<size_t>::max(), false);
             // InnoDB discards leading filtered tokens, but retains every
             // following word in the original phrase used for verification.
             raw_terms.filterInPlace([&](const auto & token) { return token.position >= first_query_position; });
             if (raw_terms.size() != clause.terms.size())
             {
-                // InnoDB verifies phrases against the original document, not
-                // just the index tokens: removing "the" must not turn it into
-                // an arbitrary positional gap. Ordinary terms/prefixes do not
-                // pay for this additional document stream.
-                clause.verification = std::make_unique<BooleanClause>();
-                clause.verification->phrase = true;
-                collectClauseTerms(*clause.verification, raw_terms);
+                if (check_short_ngrams && std::any_of(raw_terms.begin(), raw_terms.end(), [&](const auto & token) {
+                        return is_short_ngram(token.value());
+                    }))
+                {
+                    clause.terms.clear();
+                    clause.offsets.clear();
+                }
+                else
+                {
+                    // Verify filtered words against the original document.
+                    clause.verification = std::make_unique<BooleanClause>();
+                    clause.verification->phrase = true;
+                    collectClauseTerms(*clause.verification, raw_terms);
+                }
             }
         }
 
