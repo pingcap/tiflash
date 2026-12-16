@@ -748,7 +748,15 @@ FullTextColumn analyzeNgramText(
     FullTextColumn result;
     AnalyzerScratch scratch;
     analyzeNgramTextInto(
-        text, result, scratch, ngram_token_size, collator, stopwords, enable_stopword, false, keep_short_runs);
+        text,
+        result,
+        scratch,
+        ngram_token_size,
+        collator,
+        stopwords,
+        enable_stopword,
+        false,
+        keep_short_runs);
     return result;
 }
 
