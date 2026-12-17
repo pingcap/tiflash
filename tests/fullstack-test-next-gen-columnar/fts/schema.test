@@ -81,3 +81,26 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select hex(id) as key_
 +---------+
 
 mysql> drop table test.fts_ci_schema;
+
+# TiFlash #11457: Combine a backfilled default value with an OR branch on new rows.
+mysql> drop table if exists test.fts_ci_defaults;
+mysql> create table test.fts_ci_defaults (id int primary key, body text, a int, b int);
+mysql> insert into test.fts_ci_defaults values (1,'needle',0,0), (2,'other',0,0);
+mysql> alter table test.fts_ci_defaults set tiflash replica 1;
+
+func> wait_table test fts_ci_defaults
+mysql> alter table test.fts_ci_defaults add column c int not null default 7;
+mysql> alter table test.fts_ci_defaults add fulltext index ft(body with (standard), a with (exact), b with (exact), c with (exact));
+
+func> wait_table test fts_ci_defaults
+mysql> insert into test.fts_ci_defaults values (3,'needle',1,1,8), (4,'needle',0,0,8);
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_defaults where fts_match_word('needle', body) and (c=7 or (a=1 and b=1));
++----+
+| id |
++----+
+| 1  |
+| 3  |
++----+
+
+mysql> drop table test.fts_ci_defaults;

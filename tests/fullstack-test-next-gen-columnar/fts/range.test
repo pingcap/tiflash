@@ -81,3 +81,36 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hit
 +------+
 
 mysql> drop table test.fts_ci_rowid;
+
+# TiFlash #10852: Check both endpoints of the signed handle range.
+mysql> drop table if exists test.fts_ci_signed;
+mysql> create table test.fts_ci_signed (id bigint primary key clustered, a int, b int as (a+1) virtual, body text, fulltext index ft(body));
+mysql> insert into test.fts_ci_signed values (-9223372036854775808,4,default,'needle'), (0,8,default,'other'), (9223372036854775807,10,default,'needle');
+
+func> wait_table test fts_ci_signed
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_signed where fts_match_word('needle', body);
++----------------------+
+| id                   |
++----------------------+
+| -9223372036854775808 |
+| 9223372036854775807  |
++----------------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_signed where fts_match_word('needle', body) and id>0;
++---------------------+
+| id                  |
++---------------------+
+| 9223372036854775807 |
++---------------------+
+
+# TiFlash #10856: Read a virtual column alongside its base column on both matching rows.
+mysql> set session tidb_isolation_read_engines='tiflash'; select a, b from test.fts_ci_signed where fts_match_word('needle', body);
++----+----+
+| a  | b  |
++----+----+
+| 4  | 5  |
+| 10 | 11 |
++----+----+
+
+mysql> drop table test.fts_ci_signed;

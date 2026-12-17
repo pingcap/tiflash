@@ -69,3 +69,27 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 +----+
 
 mysql> drop table test.fts_ci_files;
+
+# TiFlash #11057: One physical index holds two analyzers for body followed by an EXACT field.
+mysql> drop table if exists test.fts_ci_dual;
+mysql> create table test.fts_ci_dual (id int primary key, body text, tenant int, fulltext index ft(body with (standard, ngram(min_gram=2,max_gram=2)), tenant with (exact)));
+mysql> insert into test.fts_ci_dual values (1,'storage',1), (2,'ora',1), (3,'storage',2);
+
+func> wait_table test fts_ci_dual
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_dual where fts_match_word('ora', body with parser standard) and tenant=1;
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_dual where fts_match_word('ora', body with parser ngram) and tenant=1;
++----+
+| id |
++----+
+| 1  |
+| 2  |
++----+
+
+mysql> drop table test.fts_ci_dual;
