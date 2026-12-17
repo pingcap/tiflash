@@ -1,0 +1,67 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Choose between word and infix search on the same multilingual text.
+mysql> drop table if exists test.fts_ci_languages;
+mysql> create table test.fts_ci_languages (id int primary key, body text,
+    fulltext index ft_words(body) with parser multilingual,
+    fulltext index ft_grams(body) with parser ngram(min_gram=2,max_gram=2));
+mysql> insert into test.fts_ci_languages values (1,'数据库 database'), (2,'日本語の検索'), (3,'한국어 검색'), (4,'MixedCase English'), (5,'case');
+
+func> wait_table test fts_ci_languages
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_languages where fts_match_word('数据库', body with parser multilingual);
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_languages where fts_match_word('日本語', body with parser multilingual);
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_languages where fts_match_word('검색', body with parser multilingual);
++----+
+| id |
++----+
+| 3  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_languages where fts_match_word('mixedcase', body with parser multilingual);
++----+
+| id |
++----+
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_languages where fts_match_word('case', body with parser multilingual);
++----+
+| id |
++----+
+| 5  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_languages where fts_match_word('case', body with parser ngram);
++----+
+| id |
++----+
+| 4  |
+| 5  |
++----+
+
+mysql> drop table test.fts_ci_languages;

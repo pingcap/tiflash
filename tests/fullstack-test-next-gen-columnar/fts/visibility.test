@@ -28,6 +28,23 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 3  |
 +----+
 
+# A normal read sees its own insert. Full-text search must reject the dirty transaction.
+mysql> begin;
+    insert into test.fts_ci_visibility values (4,'pendingword',NULL,40);
+    select id from test.fts_ci_visibility where title='pendingword';
+    select id from test.fts_ci_visibility where fts_match_word('pendingword', title, body);
+id
+4
+ERROR 1221 (HY000) at line 1: FTS_MATCH_WORD() cannot be used in a transaction with uncommitted changes
+
+# The failed client disconnects without committing.
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_visibility where fts_match_word('pendingword', title, body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
 # Roll back an update and an insert together. Neither new posting may survive.
 mysql> begin;
     update test.fts_ci_visibility set body='rollbackword' where id=2;

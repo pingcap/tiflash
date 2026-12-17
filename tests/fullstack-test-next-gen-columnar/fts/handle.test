@@ -59,4 +59,38 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select a, microsecond(
 | 1 | 123460 |
 +---+--------+
 
+# Change the payload of one composite key, delete the row and reuse its key.
+mysql> update test.fts_ci_composite set body='revised', d='2025-02-01' where a=1 and b='2025-01-01 12:00:00.12345';
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select d from test.fts_ci_composite where fts_match_word('revised', body);
++------------+
+| d          |
++------------+
+| 2025-02-01 |
++------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select microsecond(b) as us from test.fts_ci_composite where a=1 and fts_match_word('needle', body);
++--------+
+| us     |
++--------+
+| 123460 |
++--------+
+
+mysql> delete from test.fts_ci_composite where a=1 and b='2025-01-01 12:00:00.12345';
+mysql> insert into test.fts_ci_composite values (1,'2025-01-01 12:00:00.12345',NULL,'2025-03-01','restored');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_composite where fts_match_word('revised', body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select d from test.fts_ci_composite where fts_match_word('restored', body);
++------------+
+| d          |
++------------+
+| 2025-03-01 |
++------------+
+
 mysql> drop table test.fts_ci_composite;
