@@ -1,0 +1,83 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Rows written before ADD COLUMN must retain NULL during full-text index backfill.
+mysql> drop table if exists test.fts_ci_schema;
+mysql> create table test.fts_ci_schema (id int primary key, pad varchar(10));
+mysql> insert into test.fts_ci_schema values (1,'first'), (2,'second');
+mysql> alter table test.fts_ci_schema add column body text;
+mysql> insert into test.fts_ci_schema values (3,'third','beforeword');
+mysql> alter table test.fts_ci_schema set tiflash replica 1;
+
+func> wait_table test fts_ci_schema
+mysql> alter table test.fts_ci_schema add fulltext index ft(body);
+
+func> wait_table test fts_ci_schema
+mysql> insert into test.fts_ci_schema values (4,'fourth','afterword');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_schema where body is null;
++----+
+| id |
++----+
+| 1  |
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, pad from test.fts_ci_schema where fts_match_word('beforeword', body);
++----+-------+
+| id | pad   |
++----+-------+
+| 3  | third |
++----+-------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_schema where fts_match_word('afterword', body);
++----+
+| id |
++----+
+| 4  |
++----+
+
+mysql> update test.fts_ci_schema set body='beforeword' where id=1;
+mysql> alter table test.fts_ci_schema drop column pad;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_schema where fts_match_word('beforeword', body);
++----+
+| id |
++----+
+| 1  |
+| 3  |
++----+
+
+# Reuse the table and index names with a different handle type. Old postings must not leak.
+mysql> drop table test.fts_ci_schema;
+mysql> create table test.fts_ci_schema (id varbinary(8) primary key clustered, body text, fulltext index ft(body));
+mysql> insert into test.fts_ci_schema values (x'00ff01','newword'), (x'00ff02','unrelated');
+
+func> wait_table test fts_ci_schema
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_schema where fts_match_word('beforeword', body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select hex(id) as key_hex from test.fts_ci_schema where fts_match_word('newword', body);
++---------+
+| key_hex |
++---------+
+| 00FF01  |
++---------+
+
+mysql> drop table test.fts_ci_schema;

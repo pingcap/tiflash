@@ -49,4 +49,14 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select a, microsecond(
 | 1 | 123450 | NULL |
 +---+--------+------+
 
+# Intersect full-text hits with a clustered key prefix and a suffix range.
+mysql> insert into test.fts_ci_composite values (2,'2025-01-01 12:00:00.12346',NULL,NULL,'needle'), (1,'2025-01-01 12:00:00.12347',NULL,NULL,'other');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select a, microsecond(b) as us from test.fts_ci_composite where a=1 and b>'2025-01-01 12:00:00.12345' and fts_match_word('needle', body);
++---+--------+
+| a | us     |
++---+--------+
+| 1 | 123460 |
++---+--------+
+
 mysql> drop table test.fts_ci_composite;

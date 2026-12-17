@@ -1,0 +1,85 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Check the multiplicity of full-text hits through a join, grouping and set operations.
+mysql> drop table if exists test.fts_ci_docs, test.fts_ci_links;
+mysql> create table test.fts_ci_docs (id int primary key, body text, fulltext index ft(body));
+mysql> create table test.fts_ci_links (id int primary key, doc int, category int, body text, fulltext index ft(body));
+mysql> insert into test.fts_ci_docs values (1,'red'), (2,'red blue'), (3,'blue'), (4,'red');
+mysql> insert into test.fts_ci_links values (1,1,10,'red'), (2,1,20,'blue'), (3,2,10,'red'), (4,3,30,'blue');
+
+func> wait_table test fts_ci_docs fts_ci_links
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select distinct l.category from test.fts_ci_docs d join test.fts_ci_links l on l.doc=d.id where fts_match_word('red', d.body);
++----------+
+| category |
++----------+
+| 10       |
+| 20       |
++----------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select l.category, count(*) as hits from test.fts_ci_docs d join test.fts_ci_links l on l.doc=d.id where fts_match_word('red', d.body) group by l.category;
++----------+------+
+| category | hits |
++----------+------+
+| 10       | 2    |
+| 20       | 1    |
++----------+------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; with hits as (select id from test.fts_ci_docs where fts_match_word('red', body)) select doc from test.fts_ci_links where doc in (select id from hits) order by doc desc limit 1;
++-----+
+| doc |
++-----+
+| 2   |
++-----+
+
+# The two branches share only id 1. UNION ALL must preserve both copies.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) union all select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 1  |
+| 1  |
+| 2  |
+| 3  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) union select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 3  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) intersect select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) except select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 2  |
+| 4  |
++----+
+
+mysql> drop table test.fts_ci_docs, test.fts_ci_links;
