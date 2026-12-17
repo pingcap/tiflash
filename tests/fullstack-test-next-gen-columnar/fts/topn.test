@@ -1,0 +1,49 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CSE #2699: each EXACT predicate must exclude a different row before score TopN.
+mysql> drop table if exists test.fts_ci_topn;
+mysql> create table test.fts_ci_topn (id int primary key, tenant varchar(16), status varchar(16), region varchar(16), body text, category int, fulltext index ft(body with (standard), tenant with (exact), status with (exact), region with (exact)));
+mysql> insert into test.fts_ci_topn values (1,'a','active','east','needle needle needle',1), (2,'a','active','west','needle',2), (3,'b','active','east','needle',2), (4,'a','inactive','east','needle',2), (5,'a','active','east','other',2);
+
+func> wait_table test fts_ci_topn
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body with parser standard) and tenant='a' and status='active' and region='east' order by fts_match_word('needle', body with parser standard) desc limit 20;
++----+
+| id |
++----+
+| 1  |
++----+
+
+# The best hit fails the residual category filter. Applying LIMIT first would lose the remaining hit.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1;
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' and category=2 order by fts_match_word('needle', body) desc limit 1;
++----+
+| id |
++----+
+| 2  |
++----+
+
+# Repeated projections of the score must agree without fixing its floating-point value.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, fts_match_word('needle', body) as s1, fts_match_word('needle', body) as s2 from test.fts_ci_topn where fts_match_word('needle', body) order by s1 desc limit 1;
+{#REGEXP}^id\ts1\ts2$
+{#REGEXP}^1\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\t\1$
+
+mysql> drop table test.fts_ci_topn;
