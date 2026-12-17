@@ -15,7 +15,7 @@
 # CSE #2699: each EXACT predicate must exclude a different row before score TopN.
 mysql> drop table if exists test.fts_ci_topn;
 mysql> create table test.fts_ci_topn (id int primary key, tenant varchar(16), status varchar(16), region varchar(16), body text, category int, fulltext index ft(body with (standard), tenant with (exact), status with (exact), region with (exact)));
-mysql> insert into test.fts_ci_topn values (1,'a','active','east','needle needle needle',1), (2,'a','active','west','needle',2), (3,'b','active','east','needle',2), (4,'a','inactive','east','needle',2), (5,'a','active','east','other',2);
+mysql> insert into test.fts_ci_topn values (6,'a','active','east','needle needle needle',1), (2,'a','active','west','needle',2), (3,'b','active','east','needle',2), (4,'a','inactive','east','needle',2), (5,'a','active','east','other',2);
 
 func> wait_table test fts_ci_topn
 
@@ -23,7 +23,7 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 +----+
 | id |
 +----+
-| 1  |
+| 6  |
 +----+
 
 # The best hit fails the residual category filter. Applying LIMIT first would lose the remaining hit.
@@ -31,7 +31,7 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 +----+
 | id |
 +----+
-| 1  |
+| 6  |
 +----+
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' and category=2 order by fts_match_word('needle', body) desc limit 1;
@@ -44,6 +44,36 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 # Repeated projections of the score must agree without fixing its floating-point value.
 mysql> set session tidb_isolation_read_engines='tiflash'; select id, fts_match_word('needle', body) as s1, fts_match_word('needle', body) as s2 from test.fts_ci_topn where fts_match_word('needle', body) order by s1 desc limit 1;
 {#REGEXP}^id\ts1\ts2$
-{#REGEXP}^1\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\t\1$
+{#REGEXP}^6\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\t\1$
+
+# CSE #2719: reuse one prepared statement and verify that the EXACT filter is rebound.
+# Use ordered client output so that each result is checked against its own execution.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    prepare q from 'select id from test.fts_ci_topn where tenant=? and fts_match_word(''needle'', body) order by fts_match_word(''needle'', body) desc limit 1';
+    set @tenant='a'; execute q using @tenant;
+    set @tenant='b'; execute q using @tenant;
+    deallocate prepare q;
+id
+6
+id
+3
+
+# Change term frequency without changing the matching handles. Only the new version may contribute to ranking.
+mysql> update test.fts_ci_topn set body='needle needle needle needle needle needle' where id=2;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1;
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active';
++----+
+| id |
++----+
+| 2  |
+| 6  |
++----+
 
 mysql> drop table test.fts_ci_topn;

@@ -80,4 +80,26 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 3  |
 +----+
 
+# Select between two indexes on the same column. Only NGRAM matches the infix in Storage.
+mysql> alter table test.fts_ci_ngram add fulltext index ft_standard(body) with parser standard;
+
+func> wait_table test fts_ci_ngram
+
+mysql> insert into test.fts_ci_ngram values (4,'tora','English');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('tora', body with parser ngram);
++----+
+| id |
++----+
+| 2  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('tora', body with parser standard);
++----+
+| id |
++----+
+| 4  |
++----+
+
 mysql> drop table test.fts_ci_ngram;

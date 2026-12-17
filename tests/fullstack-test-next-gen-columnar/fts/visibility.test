@@ -28,7 +28,28 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 3  |
 +----+
 
-mysql> insert into test.fts_ci_visibility values (4,'apple','banana',40);
+# Roll back an update and an insert together. Neither new posting may survive.
+mysql> begin;
+    update test.fts_ci_visibility set body='rollbackword' where id=2;
+    insert into test.fts_ci_visibility values (4,'rollbackword',NULL,40);
+    rollback;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_visibility where fts_match_word('rollbackword', title, body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('banana', title, body);
++----+
+| id |
++----+
+| 2  |
+| 3  |
++----+
+
+mysql> begin; insert into test.fts_ci_visibility values (4,'apple','banana',40); commit;
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('apple', title, body) or fts_match_word('banana', title, body);
 +----+
