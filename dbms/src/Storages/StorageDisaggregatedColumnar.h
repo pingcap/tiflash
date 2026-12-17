@@ -149,6 +149,11 @@ public:
     std::optional<RNColumnarReaderWorkPtr> tryAcquireReaderWork();
 
 #ifdef DBMS_PUBLIC_GTEST
+    static RNColumnarReadTaskPtr createForFilterTest(
+        const Context & context,
+        const TiDBTableScan & table_scan,
+        const FilterConditions & filter_conditions);
+
     static RNColumnarReadTaskPtr createForCancellationTest(
         ColumnarCancellationPtr cancellation,
         PipelineExecutorContext * exec_context = nullptr,
@@ -178,6 +183,8 @@ public:
 
     google::protobuf::RepeatedPtrField<tipb::Expr> getLateMaterializationFilterConditions(
         const Block & early_block) const;
+
+    std::unique_ptr<FilterTransformAction> buildLateMaterializationFilterAction(const Block & early_header) const;
 
     std::unordered_set<ColumnID> getExactFilterColumnIDs() const;
 
