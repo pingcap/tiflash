@@ -16,9 +16,11 @@
 mysql> drop table if exists test.fts_ci_exact;
 mysql> create table test.fts_ci_exact (
     id int primary key, body text, i bigint, u bigint unsigned, flag boolean, b bit(1), f double, e enum('red','blue'),
-    ts timestamp null, dt datetime, fulltext index ft(body with (standard), i with (exact), u with (exact),
-    flag with (exact), b with (exact), f with (exact), e with (exact), ts with (exact), dt with (exact)));
-mysql> set time_zone='+00:00'; insert into test.fts_ci_exact values
+    ts timestamp null, dt datetime, yr year, d date, tm time,
+    fulltext index ft(body with (standard), i with (exact), u with (exact),
+    flag with (exact), b with (exact), f with (exact), e with (exact), ts with (exact), dt with (exact),
+    yr with (exact), d with (exact), tm with (exact)));
+mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, i, u, flag, b, f, e, ts, dt) values
     (1,'needle',-9223372036854775808,18446744073709551615,true,b'1',1.5,'red','2024-02-29 23:30:00','2024-02-29 23:30:00'),
     (2,'needle',0,0,false,b'0',0,'blue','2024-03-01 07:30:00','2024-03-01 07:30:00'),
     (3,'other',0,0,true,b'1',1.5,'red','2024-02-29 23:30:00','2024-02-29 23:30:00'),
@@ -89,6 +91,47 @@ mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+08:00'
 | id |
 +----+
 | 2  |
++----+
+
+# Los Angeles skips from 01:59 to 03:00 on March 10. DATE and TIME stay literal.
+mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, ts, yr, d, tm) values
+    (5,'spring','2024-03-10 09:30:00',2024,'2024-03-10','09:30:00'),
+    (6,'spring','2024-03-10 10:30:00',2023,'2024-03-11','10:30:00'),
+    (7,'other','2024-03-10 10:30:00',2024,'2024-03-10','09:30:00');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and ts='2024-03-10 01:30:00';
++----+
+| id |
++----+
+| 5  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and ts='2024-03-10 03:30:00';
++----+
+| id |
++----+
+| 6  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and yr=2024;
++----+
+| id |
++----+
+| 5  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and d='2024-03-10';
++----+
+| id |
++----+
+| 5  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and tm='10:30:00';
++----+
+| id |
++----+
+| 6  |
 +----+
 
 mysql> drop table test.fts_ci_exact;

@@ -82,4 +82,36 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 4  |
 +----+
 
+# Apply ordering and filtering to the combined result of two searches.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from (select id from test.fts_ci_docs where fts_match_word('red', body) union all select id from test.fts_ci_links where fts_match_word('red', body)) as hits order by id desc limit 2;
++----+
+| id |
++----+
+| 3  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from (select id from test.fts_ci_docs where fts_match_word('red', body) union select id from test.fts_ci_links where fts_match_word('red', body)) as hits where id>=3;
++----+
+| id |
++----+
+| 3  |
+| 4  |
++----+
+
+# Keep the full-text predicate in the view and apply the key filter outside it.
+mysql> drop view if exists test.fts_ci_red_docs;
+mysql> create view test.fts_ci_red_docs as select id from test.fts_ci_docs where fts_match_word('red', body);
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_red_docs where id>1;
++----+
+| id |
++----+
+| 2  |
+| 4  |
++----+
+
+mysql> drop view test.fts_ci_red_docs;
+
 mysql> drop table test.fts_ci_docs, test.fts_ci_links;

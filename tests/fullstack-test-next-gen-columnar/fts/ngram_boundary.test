@@ -117,4 +117,34 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 7  |
 +----+
 
+# Repeated trigrams must not duplicate a hit. Preserve leading spaces in character grams.
+mysql> insert into test.fts_ci_boundary (id, chars, mixed) values (9,'  edge  case  ','aaaaa'), (10,'edge','aabaa');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('aaaaa', mixed);
++----+
+| id |
++----+
+| 9  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word(' ed', chars);
++----+
+| id |
++----+
+| 9  |
++----+
+
+# Drop two indexes in one DDL and verify the remaining index still serves reads and writes.
+mysql> alter table test.fts_ci_boundary drop index ft_words, drop index ft_mixed;
+mysql> insert into test.fts_ci_boundary (id, chars) values (11,'new-edge');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('edge', chars);
++----+
+| id |
++----+
+| 9  |
+| 10 |
+| 11 |
++----+
+
 mysql> drop table test.fts_ci_boundary;

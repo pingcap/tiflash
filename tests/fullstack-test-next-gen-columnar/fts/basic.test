@@ -62,4 +62,16 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hit
 | 0    |
 +------+
 
+# A single multi-token query matches either word, even when the words are not adjacent.
+mysql> insert into test.fts_ci_basic (id,title) values (7,'Alice'), (8,'Smith'), (9,'Alice and Smith'), (10,'Smithson');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_basic where fts_match_word('Alice Smith', title);
++----+
+| id |
++----+
+| 7  |
+| 8  |
+| 9  |
++----+
+
 mysql> drop table test.fts_ci_basic;

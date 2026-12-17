@@ -76,4 +76,27 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 6  |
 +----+
 
+# After the update, tenant a has two active hits in score order (2, 6).
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1 offset 1;
++----+
+| id |
++----+
+| 6  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from (select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 0) as page;
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from (select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1 offset 2) as page;
++------+
+| hits |
++------+
+| 0    |
++------+
+
 mysql> drop table test.fts_ci_topn;
