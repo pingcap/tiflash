@@ -15,7 +15,9 @@
 #include <Common/config.h>
 #if ENABLE_NEXT_GEN_COLUMNAR
 
+#include <Common/MemoryTracker.h>
 #include <Common/SyncPoint/SyncPoint.h>
+#include <Common/TiFlashException.h>
 #include <DataStreams/LimitBlockInputStream.h>
 #include <DataStreams/UnionBlockInputStream.h>
 #include <DataTypes/DataTypeDecimal.h>
@@ -30,8 +32,14 @@
 #include <TestUtils/TiFlashTestBasic.h>
 #include <gtest/gtest.h>
 
+#include <ext/scope_guard.h>
 #include <future>
 #include <thread>
+
+namespace DB::ErrorCodes
+{
+extern const int COLUMNAR_SNAPSHOT_ERROR;
+}
 
 namespace DB::tests
 {
@@ -125,6 +133,69 @@ TEST(ColumnarCancellationTest, SuccessfulLimitCancelsConcurrentRead)
     EXPECT_FALSE(limit->read());
     release.set_value();
     EXPECT_NO_THROW(limit->readSuffix());
+}
+
+TEST(ColumnarRssAdmissionTest, PrefetchRechecksAdmissionAfterBackoff)
+{
+    ColumnarRssAdmission admission;
+    admission.configure(100, 10);
+    PipelineExecutorContext context;
+    size_t creations = 0;
+    auto cancellation = std::make_shared<ColumnarCancellation>();
+    auto create_reader = [&]() -> ColumnarReaderPtr {
+        if (++creations == 1)
+        {
+            admission.update(111, 0);
+            throw Exception(ErrorCodes::COLUMNAR_SNAPSHOT_ERROR, "retry reader creation");
+        }
+        return {};
+    };
+    auto pool = RNColumnarReadTask::createForCancellationTest(cancellation, &context, &admission, create_reader);
+    SCOPE_EXIT({
+        cancellation->cancel();
+        context.wait();
+    });
+    ASSERT_TRUE(pool->tryAcquireReaderWork().has_value());
+    context.waitFor(std::chrono::seconds(3));
+    auto work = pool->tryAcquireReaderWork().value();
+    ASSERT_EQ(work->state, RNColumnarReaderMaterializeState::NotStarted);
+    ASSERT_EQ(work->exception, nullptr);
+    ASSERT_EQ(creations, 1);
+    admission.update(100, 0);
+    EXPECT_NO_THROW(pool->getOrCreateReader(work));
+    EXPECT_EQ(creations, 2);
+    EXPECT_EQ(work->state, RNColumnarReaderMaterializeState::Consumed);
+}
+
+TEST(ColumnarRssAdmissionTest, PressureSkipsPrefetchAndRejectsOnDemand)
+{
+    ColumnarRssAdmission admission;
+    admission.configure(100, 10);
+    admission.update(111, 0);
+    PipelineExecutorContext context;
+    size_t creations = 0;
+    auto cancellation = std::make_shared<ColumnarCancellation>();
+    auto create_reader = [&]() -> ColumnarReaderPtr {
+        ++creations;
+        return {};
+    };
+    auto pool = RNColumnarReadTask::createForCancellationTest(cancellation, &context, &admission, create_reader);
+    SCOPE_EXIT({
+        cancellation->cancel();
+        context.wait();
+    });
+    auto first_work = pool->tryAcquireReaderWork().value();
+    auto second_work = pool->tryAcquireReaderWork().value();
+    context.waitFor(std::chrono::seconds(3));
+    EXPECT_EQ(second_work->state, RNColumnarReaderMaterializeState::NotStarted);
+    EXPECT_EQ(second_work->exception, nullptr);
+    EXPECT_THROW(pool->getOrCreateReader(first_work), TiFlashException);
+    EXPECT_EQ(creations, 0);
+
+    admission.update(100, 0);
+    EXPECT_NO_THROW(pool->getOrCreateReader(second_work));
+    EXPECT_EQ(creations, 1);
+    EXPECT_EQ(second_work->state, RNColumnarReaderMaterializeState::Consumed);
 }
 
 #ifdef FIU_ENABLE

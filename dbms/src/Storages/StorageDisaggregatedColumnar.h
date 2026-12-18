@@ -43,6 +43,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -52,6 +53,7 @@
 namespace DB
 {
 class DAGContext;
+class ColumnarRssAdmission;
 
 namespace DM
 {
@@ -150,7 +152,9 @@ public:
 #ifdef DBMS_PUBLIC_GTEST
     static RNColumnarReadTaskPtr createForCancellationTest(
         ColumnarCancellationPtr cancellation,
-        PipelineExecutorContext * exec_context = nullptr);
+        PipelineExecutorContext * exec_context = nullptr,
+        ColumnarRssAdmission * rss_admission = nullptr,
+        std::function<ColumnarReaderPtr()> create_reader = {});
 
     void replaceReaderWorkForTest(
         const RNColumnarReaderWorkPtr & reader_work,
@@ -190,6 +194,12 @@ public:
         std::shared_ptr<RNColumnarReaderSharedContext> shared_reader_context);
 
 private:
+    // An empty result means speculative work was deferred by RSS admission.
+    std::optional<ColumnarReaderPtr> tryCreateColumnarReaderWithBackoff(
+        const RNColumnarReaderWorkPtr & reader_work,
+        const ColumnarCancellationPtr & cancellation,
+        bool speculative);
+
     void prefetchPendingWork();
 
     void prefetchReaderWork(const RNColumnarReaderWorkPtr & reader_work);

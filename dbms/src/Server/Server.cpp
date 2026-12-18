@@ -23,6 +23,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/MemoryAllocTrace.h>
+#include <Common/MemoryTracker.h>
 #include <Common/RedactHelpers.h>
 #include <Common/SpillLimiter.h>
 #include <Common/StringUtils/StringUtils.h>
@@ -875,9 +876,11 @@ try
     auto & blockable_bg_pool = global_context->initializeBlockableBackgroundPool(settings.background_pool_size);
     // adjust the thread pool size according to settings and logical cores num
     adjustThreadPoolSize(settings, server_info.cpu_info.logical_cores);
-    initStorageMemoryTracker(
-        settings.max_memory_usage_for_all_queries.getActualBytes(server_info.memory_info.capacity),
-        settings.bytes_that_rss_larger_than_limit);
+    const auto query_memory_limit
+        = settings.max_memory_usage_for_all_queries.getActualBytes(server_info.memory_info.capacity);
+    initStorageMemoryTracker(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
+    if (is_disagg_compute_mode && disagg_opt.use_columnar)
+        columnar_rss_admission.configure(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
 
     if (is_disagg_compute_mode)
     {
