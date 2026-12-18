@@ -27,6 +27,7 @@
 #include <Common/TiFlashException.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/Quota.h>
+#include <Poco/Exception.h>
 #include <Poco/Logger.h>
 #include <Server/ServerInfo.h>
 #include <Server/StorageConfigParser.h>
@@ -596,6 +597,70 @@ dt_read_stable_only = true
     validate_bool_config(test_config, "true", true, false);
 
     global_ctx.setSettings(origin_settings);
+}
+CATCH
+
+TEST(ColumnarRssAdmissionConfigTest, FailedQuotaReloadKeepsNewUserProfileAndPreviousRssLimit)
+try
+{
+    for (bool use_columnar : {false, true})
+    {
+        SCOPED_TRACE(use_columnar);
+        columnar_rss_admission.configure(0, 0);
+        SCOPE_EXIT({ columnar_rss_admission.configure(0, 0); });
+        auto context = Context::createGlobal(
+            Context::ApplicationType::LOCAL,
+            DisaggOptions{.mode = DisaggregatedMode::Compute, .use_columnar = use_columnar});
+        ServerInfo server_info;
+        server_info.memory_info.capacity = 100'000'000;
+        context->setServerInfo(server_info);
+        context->setUsersConfig(loadConfigFromString(R"(
+[users.default]
+profile = "small"
+quota = "default"
+[profiles.default]
+max_memory_usage = 10000000
+max_memory_usage_for_all_queries = 40000000
+bytes_that_rss_larger_than_limit = 0
+[profiles.small]
+max_memory_usage = 2000000
+[quotas.default.interval]
+duration = 3600
+)"));
+        context->setDefaultProfiles();
+        auto query_limit = [&] {
+            auto query = *context;
+            query.setUser("default", "", Poco::Net::SocketAddress("127.0.0.1:443"), "");
+            return query.getSettingsRef().max_memory_usage.getActualBytes(server_info.memory_info.capacity);
+        };
+        EXPECT_EQ(query_limit(), 2'000'000);
+        columnar_rss_admission.update(45'000'000, 0);
+        EXPECT_EQ(columnar_rss_admission.isBlocked(), use_columnar);
+
+        const String new_profiles = R"(
+[users.default]
+profile = "medium"
+quota = "default"
+[profiles.default]
+max_memory_usage = 10000000
+max_memory_usage_for_all_queries = 50000000
+bytes_that_rss_larger_than_limit = 0
+[profiles.medium]
+max_memory_usage = 4000000
+[quotas.default.interval]
+)";
+        const auto invalid_quota = loadConfigFromString(new_profiles + "duration = \"invalid\"\n");
+        ASSERT_THROW(context->setUsersConfig(invalid_quota), Poco::SyntaxException);
+        EXPECT_EQ(query_limit(), 4'000'000);
+        columnar_rss_admission.update(45'000'000, 0);
+        EXPECT_EQ(columnar_rss_admission.isBlocked(), use_columnar);
+
+        context->setUsersConfig(loadConfigFromString(new_profiles + "duration = 3600\n"));
+        EXPECT_EQ(query_limit(), 4'000'000);
+        EXPECT_FALSE(columnar_rss_admission.isBlocked());
+        columnar_rss_admission.update(55'000'000, 0);
+        EXPECT_EQ(columnar_rss_admission.isBlocked(), use_columnar);
+    }
 }
 CATCH
 

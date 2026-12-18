@@ -665,11 +665,12 @@ void Context::setUsersConfig(const ConfigurationPtr & config)
     auto candidate = config;
     const auto limits
         = parseColumnarRssLimits(*shared, candidate.get(), shared->server_info ? &*shared->server_info : nullptr);
-    // parse "users.*"
-    shared->security_manager->loadFromConfig(*candidate);
-    // parse "quotas.*"
-    shared->quotas.loadFromConfig(*candidate);
+    // Newly loaded users need their profiles even if quota parsing fails.
     shared->users_config = std::move(candidate);
+    // parse "users.*"
+    shared->security_manager->loadFromConfig(*shared->users_config);
+    // parse "quotas.*"
+    shared->quotas.loadFromConfig(*shared->users_config);
     if (limits)
         columnar_rss_admission.configure(limits->first, limits->second);
 }
