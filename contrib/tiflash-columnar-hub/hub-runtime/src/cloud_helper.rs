@@ -43,7 +43,7 @@ use kvengine::{
             filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
         },
         file::FdCache,
-        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig},
+        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig, FtsPreparedDocCache},
         schema_file::SchemaFile,
         sstable::{BlockCache, BlockCacheType},
         vector_index::{VectorIndexCache, VectorIndexConfig},
@@ -267,8 +267,8 @@ impl PdClientWithCache {
     // Get the leader store by region id.
     pub async fn get_leader_store_by_region_id(&self, region_id: u64) -> Result<Store, Error> {
         // First check if we have the peer in cache
-        if let Some(peer) = self.region_cache.get(&region_id) {
-            let peer = peer.clone();
+        let peer = self.region_cache.get(&region_id).map(|peer| peer.clone());
+        if let Some(peer) = peer {
             let store_id = peer.get_store_id();
 
             // Check if we have the store in cache
@@ -277,7 +277,7 @@ impl PdClientWithCache {
             }
 
             // Get store and update cache
-            let store = self.pd_client.get_store(store_id)?;
+            let store = self.pd_client.get_store_async(store_id).await?;
             self.store_cache.insert(store_id, store.clone());
             return Ok(store);
         }
@@ -297,7 +297,7 @@ impl PdClientWithCache {
         self.region_cache.insert(region_id, peer.clone());
 
         let store_id = peer.get_store_id();
-        let store = self.pd_client.get_store(store_id)?;
+        let store = self.pd_client.get_store_async(store_id).await?;
         self.store_cache.insert(store_id, store.clone());
 
         Ok(store)
@@ -321,9 +321,9 @@ impl PdClientWithCache {
             }
         }
 
-        let Ok(Some(bucket_stat)) =
-            futures::executor::block_on(self.pd_client.get_buckets_async(region_id))
-        else {
+        let Ok(Ok(Some(bucket_stat))) = futures::executor::block_on(
+            kvengine::columnar_cancel::cancellable(self.pd_client.get_buckets_async(region_id)),
+        ) else {
             self.region_bucket_cache.remove(&region_id);
             return Vec::new();
         };
@@ -349,6 +349,7 @@ pub struct CloudHelper {
     columnar_meta_cache: ColumnarMetaCache,
     fts_cache: FtsCache,
     fts_delta_cache: FtsDeltaCache,
+    fts_prepared_doc_cache: FtsPreparedDocCache,
     block_cache: BlockCache,
     snapshot_cache: SnapCache,
     snapshot_cache_capable_stores: Arc<DashMap<u64, ()>>,
@@ -372,6 +373,7 @@ impl CloudHelper {
         columnar_file_cache_config: ColumnarFileCacheConfig,
         fts_cache_config: FtsCacheConfig,
         fts_delta_cache_config: FtsDeltaCacheConfig,
+        fts_prepared_doc_cache: FtsPreparedDocCache,
         block_cache_size: AbsoluteOrPercentSize,
         schema_file_cache_max_keyspaces: usize,
     ) -> Self {
@@ -422,6 +424,7 @@ impl CloudHelper {
             columnar_meta_cache,
             fts_cache,
             fts_delta_cache,
+            fts_prepared_doc_cache,
             block_cache,
             snapshot_cache,
             snapshot_cache_capable_stores,
@@ -551,7 +554,6 @@ impl CloudHelper {
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions)
             .with_timezone(&timezone)
             .with_timestamp_projector(projector);
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
         let snap_cache = self.snapshot_cache.clone();
@@ -562,39 +564,42 @@ impl CloudHelper {
         let columnar_meta_cache = self.columnar_meta_cache.clone();
         let fts_cache = self.fts_cache.clone();
         let fts_delta_cache = self.fts_delta_cache.clone();
+        let fts_prepared_doc_cache = self.fts_prepared_doc_cache.clone();
         let block_cache = self.block_cache.clone();
         let tables_clone = tables.clone();
         let fts_query_info_clone = fts_query_info.clone();
-        self.runtime.spawn(async move {
-            let snap = get_or_request_shared_snapshot(
-                shared_snap_access_cache,
-                pd_client,
-                http_client,
-                dfs,
-                ia_ctx,
-                vector_index_cache,
-                columnar_file_cache,
-                columnar_meta_cache,
-                snap_cache,
-                snap_cache_capable_stores,
-                meta_file_cache,
-                schema_files,
-                schema_file_cache_state,
-                txn_mgr,
-                block_cache,
-                fts_cache,
-                fts_delta_cache,
-                shard_id,
-                shard_ver,
-                start_ts,
-                tables_clone,
-                &master_key,
-                fts_query_info_clone,
-            )
-            .await;
-            tx.send(snap).unwrap();
-        });
-        match rx.recv() {
+        let snapshot = self
+            .runtime
+            .block_on(kvengine::columnar_cancel::cancellable(async move {
+                get_or_request_shared_snapshot(
+                    shared_snap_access_cache,
+                    pd_client,
+                    http_client,
+                    dfs,
+                    ia_ctx,
+                    vector_index_cache,
+                    columnar_file_cache,
+                    columnar_meta_cache,
+                    snap_cache,
+                    snap_cache_capable_stores,
+                    meta_file_cache,
+                    schema_files,
+                    schema_file_cache_state,
+                    txn_mgr,
+                    block_cache,
+                    fts_cache,
+                    fts_delta_cache,
+                    fts_prepared_doc_cache,
+                    shard_id,
+                    shard_ver,
+                    start_ts,
+                    tables_clone,
+                    &master_key,
+                    fts_query_info_clone,
+                )
+                .await
+            }));
+        match snapshot {
             Ok(Ok(snap)) => {
                 info!(
                     "begin to make columnar reader, elapsed: {:?}",
@@ -628,7 +633,7 @@ impl CloudHelper {
                 Err(e)
             }
             Err(e) => {
-                error!("failed to recv"; "err" => e.to_string());
+                error!("columnar snapshot request interrupted"; "err" => e.to_string());
                 Err(Error::Other(e.to_string()))
             }
         }
@@ -639,7 +644,7 @@ impl CloudHelper {
     }
 
     pub fn clear_shared_snap_access_by_start_ts(&self, start_ts: u64) {
-        if start_ts == 0 {
+        if !is_shareable_snapshot_ts(start_ts) {
             return;
         }
 
@@ -722,6 +727,10 @@ fn build_ia_mgr(
     mgr
 }
 
+fn is_shareable_snapshot_ts(start_ts: u64) -> bool {
+    start_ts != 0 && start_ts != u64::MAX
+}
+
 async fn request_snapshot_from_leader(
     pd_client: Arc<PdClientWithCache>,
     http_client: RefreshingHttpClient,
@@ -739,6 +748,7 @@ async fn request_snapshot_from_leader(
     block_cache: BlockCache,
     fts_cache: FtsCache,
     fts_delta_cache: FtsDeltaCache,
+    fts_prepared_doc_cache: FtsPreparedDocCache,
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
@@ -755,6 +765,12 @@ async fn request_snapshot_from_leader(
         BACKOFF_MAX,
         BACKOFF_RETRY_COUNT,
     );
+    // CSE uses `start_ts != u64::MAX` to select the new snapshot cache protocol
+    // (which checks locks before returning 304 and attaches the capability header).
+    // Legitimate TiDB autocommit point-get queries can send `start_ts == u64::MAX`,
+    // so bypass snapshot cache and avoid mutating store capability for them.
+    let allow_snap_cache = start_ts != u64::MAX;
+    let mut use_snap_cache = allow_snap_cache;
     let start = Instant::now_coarse();
     let start_table_id = tables[0].table_id;
     let end_table_id = tables[tables.len() - 1].table_id;
@@ -798,12 +814,14 @@ async fn request_snapshot_from_leader(
         // Try to get snapshot from local cache first.
         let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id);
         let store_id = store.as_ref().unwrap().get_id();
-        let snap_cache_supported = snap_cache_capable_stores.contains_key(&store_id);
+        let snap_cache_supported =
+            use_snap_cache && snap_cache_capable_stores.contains_key(&store_id);
         let snap_entry = if snap_cache_supported {
             snap_cache.get(&snap_cache_key)
         } else {
             None
         };
+        let sent_cache_validation = snap_entry.is_some();
         let mut uri_str = format!(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
             store.as_ref().unwrap().status_address,
@@ -830,18 +848,25 @@ async fn request_snapshot_from_leader(
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
             Ok((resp, cache_valid, server_supports_snap_cache)) => {
-                if server_supports_snap_cache {
-                    snap_cache_capable_stores.insert(store_id, ());
-                } else if snap_cache_supported {
-                    snap_cache_capable_stores.remove(&store_id);
-                    if cache_valid {
-                        warn!(
-                            "{} store does not support snapshot cache but returned cache valid, ignore cache and retry, uri: {}",
-                            tag, uri_str
-                        );
-                        tokio::time::sleep(next_delay).await;
-                        continue;
+                if allow_snap_cache {
+                    if server_supports_snap_cache {
+                        snap_cache_capable_stores.insert(store_id, ());
+                    } else if snap_cache_supported {
+                        snap_cache_capable_stores.remove(&store_id);
                     }
+                }
+                if cache_valid && (!server_supports_snap_cache || !sent_cache_validation) {
+                    warn!(
+                        "{} store does not support snapshot cache or returned unexpected cache valid, ignore cache and retry, uri: {}",
+                        tag, uri_str
+                    );
+                    use_snap_cache = false;
+                    last_err = Some(Error::Other(format!(
+                        "{} store {} returned cache valid without snapshot cache support, uri: {}",
+                        tag, store_id, uri_str
+                    )));
+                    tokio::time::sleep(next_delay).await;
+                    continue;
                 }
                 let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
@@ -899,6 +924,7 @@ async fn request_snapshot_from_leader(
                     columnar_file_cache: Some(columnar_file_cache),
                     fts_cache,
                     fts_delta_cache,
+                    fts_prepared_doc_cache,
                     meta_file_cache,
                     schema_files: Some(schema_files.clone()),
                     txn_chunk_manager,
@@ -922,7 +948,7 @@ async fn request_snapshot_from_leader(
                 .await?;
                 touch_snapshot_schema_file_cache_keyspace(&schema_file_cache_state, tables);
                 // Fill cache if not hit.
-                if !cache_valid && server_supports_snap_cache {
+                if allow_snap_cache && !cache_valid && server_supports_snap_cache {
                     snap_cache.insert(
                         SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
                         SnapCacheEntry {
@@ -949,7 +975,12 @@ async fn request_snapshot_from_leader(
         }
     }
     error!("get snapshot failed"; "shard_id" => shard_id, "shard_ver" => shard_ver, "tag" => &tag, "err" => ?last_err);
-    Err(last_err.unwrap())
+    Err(last_err.unwrap_or_else(|| {
+        Error::Other(format!(
+            "get snapshot failed for shard {}:{} without error",
+            shard_id, shard_ver
+        ))
+    }))
 }
 
 async fn send_req_to_store(
@@ -975,7 +1006,9 @@ async fn send_req_to_store(
     }
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        let body = hyper::body::to_bytes(resp.into_body())
+            .await
+            .unwrap_or_default();
         return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
@@ -1241,6 +1274,7 @@ async fn get_or_request_shared_snapshot(
     block_cache: BlockCache,
     fts_cache: FtsCache,
     fts_delta_cache: FtsDeltaCache,
+    fts_prepared_doc_cache: FtsPreparedDocCache,
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
@@ -1248,6 +1282,37 @@ async fn get_or_request_shared_snapshot(
     master_key: &MasterKey,
     fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
+    // Sentinel timestamps (`0` or `u64::MAX`, e.g. TiDB autocommit point-get)
+    // do not identify a single MVCC snapshot point and must not be shared across queries.
+    if !is_shareable_snapshot_ts(start_ts) {
+        return request_snapshot_from_leader(
+            pd_client,
+            http_client,
+            dfs,
+            ia_ctx,
+            vector_index_cache,
+            columnar_file_cache,
+            columnar_meta_cache,
+            snap_cache,
+            snap_cache_capable_stores,
+            meta_file_cache,
+            schema_files,
+            schema_file_cache_state,
+            txn_chunk_manager,
+            block_cache,
+            fts_cache,
+            fts_delta_cache,
+            fts_prepared_doc_cache,
+            shard_id,
+            shard_ver,
+            start_ts,
+            &tables,
+            master_key,
+            fts_query_info,
+        )
+        .await;
+    }
+
     let start_table_id = tables[0].table_id;
     let end_table_id = tables[tables.len() - 1].table_id;
     let prepare_all = fts_query_info.get_query_type() != tipb::FtsQueryType::FtsQueryTypeInvalid;
@@ -1303,6 +1368,7 @@ async fn get_or_request_shared_snapshot(
         block_cache,
         fts_cache,
         fts_delta_cache,
+        fts_prepared_doc_cache,
         shard_id,
         shard_ver,
         start_ts,
@@ -1501,6 +1567,68 @@ mod tests {
     use kvengine::table::{file::InMemFile, schema_file::build_schema_file};
     use security::SecurityConfig;
 
+    struct PendingStorePdClient {
+        lookup_lifetime: Arc<()>,
+    }
+
+    impl security::GetSecurityManager for PendingStorePdClient {
+        fn get_security_mgr(&self) -> Arc<SecurityManager> {
+            unreachable!()
+        }
+    }
+
+    impl PdClient for PendingStorePdClient {
+        fn get_region_leader_by_id(
+            &self,
+            _region_id: u64,
+        ) -> pd_client::PdFuture<Option<(kvproto::metapb::Region, Peer)>> {
+            let mut peer = Peer::default();
+            peer.set_store_id(2);
+            Box::pin(async move { Ok(Some((Default::default(), peer))) })
+        }
+
+        fn get_store_async(&self, store_id: u64) -> pd_client::PdFuture<Store> {
+            assert_eq!(store_id, 2);
+            let lifetime = self.lookup_lifetime.clone();
+            Box::pin(async move {
+                let _guard = lifetime;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pd_store_discovery_is_cancellable() {
+        use kvengine::columnar_cancel::{cancellable, Cancellation};
+
+        for cached_region in [false, true] {
+            let lifetime = Arc::new(());
+            let client = PdClientWithCache::new(Arc::new(PendingStorePdClient {
+                lookup_lifetime: lifetime.clone(),
+            }));
+            if cached_region {
+                let mut peer = Peer::default();
+                peer.set_store_id(2);
+                client.region_cache.insert(1, peer);
+            }
+            let token = Cancellation::default();
+            let _scope = token.enter();
+            let mut lookup = Box::pin(cancellable(client.get_leader_store_by_region_id(1)));
+            assert!(futures::poll!(&mut lookup).is_pending());
+            assert_eq!(Arc::strong_count(&lifetime), 3);
+            // Store IO must not hold the region cache lock across an await.
+            assert!(client.region_cache.try_get_mut(&1).is_present());
+
+            token.cancel();
+            assert!(matches!(
+                futures::poll!(&mut lookup),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert_eq!(Arc::strong_count(&lifetime), 2);
+            assert!(client.store_cache.is_empty());
+        }
+    }
+
     fn new_test_schema_file(file_id: u64, keyspace_id: u32, version: i64) -> SchemaFile {
         let schema_file_data = build_schema_file(keyspace_id, version, Vec::new(), 0);
         let file = Arc::new(InMemFile::new(file_id, Bytes::from(schema_file_data)));
@@ -1519,7 +1647,7 @@ mod tests {
             &MasterKey::new(&[1; 32]),
             Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
-        SnapAccess::new(&shard)
+        SnapAccess::new(&shard).expect("create snapshot access for test shard")
     }
 
     #[tokio::test]
