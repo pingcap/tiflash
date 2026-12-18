@@ -15,7 +15,12 @@
 # CSE #2699: each EXACT predicate must exclude a different row before score TopN.
 mysql> drop table if exists test.fts_ci_topn;
 mysql> create table test.fts_ci_topn (id int primary key, tenant varchar(16), status varchar(16), region varchar(16), body text, category int, fulltext index ft(body with (standard), tenant with (exact), status with (exact), region with (exact)));
-mysql> insert into test.fts_ci_topn values (6,'a','active','east','needle needle needle',1), (2,'a','active','west','needle',2), (3,'b','active','east','needle',2), (4,'a','inactive','east','needle',2), (5,'a','active','east','other',2);
+mysql> insert into test.fts_ci_topn values
+    (6,'a','active','east','needle needle filler filler',1),
+    (2,'a','active','west','needle filler filler filler',2),
+    (3,'b','active','east','needle filler filler filler',2),
+    (4,'a','inactive','east','needle filler filler filler',2),
+    (5,'a','active','east','other filler filler filler',2);
 
 func> wait_table test fts_ci_topn
 
@@ -41,6 +46,12 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 2  |
 +----+
 
+# Compare the non-indexed category with a function of the handle before LIMIT. The higher-scoring row has category 1.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' and category=mod(id,3) order by fts_match_word('needle', body) desc limit 1;
+id
+2
+
 # Repeated projections of the score must agree without fixing its floating-point value.
 mysql> set session tidb_isolation_read_engines='tiflash'; select id, fts_match_word('needle', body) as s1, fts_match_word('needle', body) as s2 from test.fts_ci_topn where fts_match_word('needle', body) order by s1 desc limit 1;
 {#REGEXP}^id\ts1\ts2$
@@ -58,8 +69,8 @@ id
 id
 3
 
-# Change term frequency without changing the matching handles. Only the new version may contribute to ranking.
-mysql> update test.fts_ci_topn set body='needle needle needle needle needle needle' where id=2;
+# Keep all documents four tokens long. Raising the frequency from one to four should move id 2 ahead of id 6.
+mysql> update test.fts_ci_topn set body='needle needle needle needle' where id=2;
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1;
 +----+
@@ -76,7 +87,7 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 6  |
 +----+
 
-# After the update, tenant a has two active hits in score order (2, 6).
+# Check the second hit separately using OFFSET after verifying the first hit above.
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1 offset 1;
 +----+

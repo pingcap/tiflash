@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# TiFlash #11435: Check mixed columnar and FTS reads across commits. SQL does not force a sentinel timestamp.
+# Smoke test for mixed columnar and FTS reads across commits and primary key reuse.
 mysql> drop table if exists test.fts_ci_snapshot;
 mysql> create table test.fts_ci_snapshot (id bigint primary key clustered, body text, payload int, fulltext index ft(body));
 mysql> insert into test.fts_ci_snapshot values (1,'needle',10), (2,'other',20), (3,'needle',30);

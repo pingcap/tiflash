@@ -111,3 +111,26 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id, id+0 as ord
 +---------+---------------+
 
 mysql> drop table test.fts_ci_enum;
+
+# Preserve original case, accents and trailing spaces in a composite clustered key.
+mysql> drop table if exists test.fts_ci_collation;
+mysql> create table test.fts_ci_collation (
+    tenant varchar(16) collate utf8mb4_general_ci, label varchar(32) collate utf8mb4_unicode_ci,
+    suffix varchar(8) collate utf8mb4_bin, body text, payload int,
+    primary key(tenant,label,suffix) clustered, fulltext index ft(body));
+mysql> insert into test.fts_ci_collation values
+    ('Team','Café ','A','needle',1), ('TEAM','CAFÉ','a','needle',2),
+    ('team','Café','B','other',3), ('Else','Café','A','needle',4);
+
+func> wait_table test fts_ci_collation
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select hex(tenant) as team_hex, hex(label) as label_hex, hex(suffix) as suffix_hex, payload from test.fts_ci_collation where fts_match_word('needle', body) and tenant='team' and label='cafe';
++----------+--------------+------------+---------+
+| team_hex | label_hex    | suffix_hex | payload |
++----------+--------------+------------+---------+
+| 5465616D | 436166C3A920 | 41         | 1       |
+| 5445414D | 434146C389   | 61         | 2       |
++----------+--------------+------------+---------+
+
+mysql> drop table test.fts_ci_collation;

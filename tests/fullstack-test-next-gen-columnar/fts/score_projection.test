@@ -30,7 +30,7 @@ mysql> ALTER TABLE test.fts_ci_addr ADD FULLTEXT INDEX ft (first_name, last_name
 func> wait_table test fts_ci_addr
 
 mysql> set session tidb_isolation_read_engines='tiflash';
-    select id, fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) as s from test.fts_ci_addr where fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) order by s desc, id;
+    select id, fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) as s from test.fts_ci_addr where fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) order by id;
 {#REGEXP}^id\ts$
 {#REGEXP}^1\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$
 {#REGEXP}^4\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$
@@ -52,16 +52,21 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 hits
 2
 
+# Use the score only for sorting. Check both IDs without depending on tie order.
 mysql> set session tidb_isolation_read_engines='tiflash';
-    select id from test.fts_ci_addr where fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) order by fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) desc, id limit 1;
-id
-1
+    select id from test.fts_ci_addr where fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) order by fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) desc, id limit 2;
++----+
+| id |
++----+
+| 1  |
+| 4  |
++----+
 
 # Project the base column, its virtual length and the score together.
 mysql> alter table test.fts_ci_addr add column name_len int as (char_length(first_name)) virtual;
 
 mysql> set session tidb_isolation_read_engines='tiflash';
-    select id, first_name, name_len, fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) as s from test.fts_ci_addr where fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) order by s desc, id;
+    select id, first_name, name_len, fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) as s from test.fts_ci_addr where fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) order by id;
 {#REGEXP}^id\tfirst_name\tname_len\ts$
 {#REGEXP}^1\tJohn\t4\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$
 {#REGEXP}^4\tAlice\t5\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$

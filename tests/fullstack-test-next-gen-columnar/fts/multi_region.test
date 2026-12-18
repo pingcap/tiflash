@@ -1,0 +1,62 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Split at three explicit boundaries. Each region has the same term frequencies.
+mysql> drop table if exists test.fts_ci_regions;
+mysql> create table test.fts_ci_regions (id bigint primary key clustered, body text, fulltext index ft(body));
+mysql> split table test.fts_ci_regions by (10001), (20001), (30001);
+{#REGEXP}^TOTAL_SPLIT_REGION\tSCATTER_FINISH_RATIO$
+{#REGEXP}^3\t[0-9.]+$
+mysql> insert into test.fts_ci_regions values
+    (1,'needle needle'), (2,'needle filler'), (3,'other filler'),
+    (10001,'needle needle'), (10002,'needle filler'), (10003,'other filler'),
+    (20001,'needle needle'), (20002,'needle filler'), (20003,'other filler'),
+    (30001,'needle needle'), (30002,'needle filler'), (30003,'other filler');
+
+func> wait_table test fts_ci_regions
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits, count(distinct id) as keys_found, sum(id) as total from test.fts_ci_regions where fts_match_word('needle', body);
++------+------------+--------+
+| hits | keys_found | total  |
++------+------------+--------+
+| 8    | 8          | 120012 |
++------+------------+--------+
+
+# Use the primary key to break ties between the best hits from different regions.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_regions where fts_match_word('needle', body) order by fts_match_word('needle', body) desc, id desc limit 3;
+id
+30001
+20001
+10001
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_regions where fts_match_word('needle', body) and id between 10002 and 30001 order by id;
+id
+10002
+20001
+20002
+30001
+
+mysql> update test.fts_ci_regions set body='other filler' where id=10001;
+mysql> delete from test.fts_ci_regions where id=10002;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_regions where fts_match_word('needle', body) order by id;
+id
+1
+2
+20001
+20002
+30001
+30002
+
+mysql> drop table test.fts_ci_regions;
