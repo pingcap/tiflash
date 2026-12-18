@@ -1,0 +1,45 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Nearby decimal keys differ only at the last fractional digit.
+mysql> drop table if exists test.fts_ci_decimal;
+mysql> create table test.fts_ci_decimal (pk decimal(20,4) primary key clustered, body text, fulltext index ft(body));
+mysql> insert into test.fts_ci_decimal values (-1234567890123456.0001,'needle'), (0,'other'), (1234567890123456.0001,'needle'), (1234567890123456.0002,'needle');
+
+func> wait_table test fts_ci_decimal
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select pk from test.fts_ci_decimal where fts_match_word('needle', body) order by pk;
+pk
+-1234567890123456.0001
+1234567890123456.0001
+1234567890123456.0002
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select pk from test.fts_ci_decimal where fts_match_word('needle', body) and pk>1234567890123456.0001;
+pk
+1234567890123456.0002
+
+mysql> drop table test.fts_ci_decimal;
+
+# A fixed-length key loses CHAR padding but retains its original case and accents.
+mysql> drop table if exists test.fts_ci_char;
+mysql> create table test.fts_ci_char (pk char(12) collate utf8mb4_unicode_ci primary key clustered, body text, fulltext index ft(body));
+mysql> insert into test.fts_ci_char values ('Café  ','needle'), ('Team','needle'), ('Other','other');
+
+func> wait_table test fts_ci_char
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select hex(pk) as original_bytes from test.fts_ci_char where fts_match_word('needle', body) and pk='CAFE';
+original_bytes
+436166C3A9
+
+mysql> drop table test.fts_ci_char;

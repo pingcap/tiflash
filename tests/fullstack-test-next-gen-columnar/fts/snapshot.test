@@ -64,4 +64,27 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 | fts  | 1  | 12      |
 +------+----+---------+
 
+# Pin a transaction timestamp before changing the text and the payload in one write.
+# Keep all reads in this client so the snapshot variable and session settings survive.
+mysql> begin;
+    set @before_write=cast(@@tidb_current_ts as char);
+    commit;
+    update test.fts_ci_snapshot set body='updated', payload=13 where id=1;
+    set session tidb_isolation_read_engines='tiflash';
+    set @@tidb_snapshot=@before_write;
+    select id, payload from test.fts_ci_snapshot where fts_match_word('needle', body) order by id;
+    select count(*) as new_hits from test.fts_ci_snapshot where fts_match_word('updated', body);
+    set @@tidb_snapshot='';
+    select id, payload from test.fts_ci_snapshot where fts_match_word('updated', body);
+    select id from test.fts_ci_snapshot where fts_match_word('needle', body);
+{#REGEXP}^id\tpayload$
+{#REGEXP}^1\t12$
+{#REGEXP}^3\t30$
+new_hits
+0
+{#REGEXP}^id\tpayload$
+{#REGEXP}^1\t13$
+id
+3
+
 mysql> drop table test.fts_ci_snapshot;
