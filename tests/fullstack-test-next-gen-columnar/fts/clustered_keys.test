@@ -43,3 +43,22 @@ original_bytes
 436166C3A9
 
 mysql> drop table test.fts_ci_char;
+
+# Backfill fixed-width keys with leading, embedded and padding zero bytes.
+mysql> drop table if exists test.fts_ci_binary;
+mysql> create table test.fts_ci_binary (id binary(6) primary key clustered, title text, body text);
+mysql> insert into test.fts_ci_binary values (x'0041','a','needle'), (x'410042','needle','b'), (x'ff','c','d');
+mysql> alter table test.fts_ci_binary set tiflash replica 1;
+
+func> wait_table test fts_ci_binary
+mysql> alter table test.fts_ci_binary add fulltext index ft(title, body);
+
+func> wait_table test fts_ci_binary
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select hex(id) as key_hex from test.fts_ci_binary where fts_match_word('needle', body, title) order by id;
+key_hex
+004100000000
+410042000000
+
+mysql> drop table test.fts_ci_binary;

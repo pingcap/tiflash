@@ -57,7 +57,7 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id, payload fro
 
 # Reject dropping the indexed field and verify that the index remains usable.
 mysql> alter table test.fts_ci_renamed drop column content;
-{#REGEXP}^ERROR [0-9]+ .*Columnar Index covered.*
+{#REGEXP}^ERROR 8200 .*drop column content .*Columnar Index covered.*
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_renamed where fts_match_word('needle', content) order by id;
 id
 1

@@ -33,12 +33,23 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hit
 | 8    | 8          | 120012 |
 +------+------------+--------+
 
-# Use the primary key to break ties between the best hits from different regions.
-mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_regions where fts_match_word('needle', body) order by fts_match_word('needle', body) desc, id desc limit 3;
-id
-30001
-20001
-10001
+# Equal term frequencies can yield different scores across regions. Compare the
+# limited result to the first three rows of a full ranking in the same snapshot.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    with limited as (
+        select id, fts_match_word('needle', body) as s from test.fts_ci_regions where fts_match_word('needle', body) order by s desc, id desc limit 3),
+    top_hits as (
+        select id, row_number() over (order by s desc, id desc) as pos from limited),
+    all_hits as (
+        select id, fts_match_word('needle', body) as s from test.fts_ci_regions where fts_match_word('needle', body)),
+    ranked as (
+        select id, row_number() over (order by s desc, id desc) as pos from all_hits)
+    select count(*) as hits, count(distinct t.id) as unique_hits, sum(t.id=r.id) as matched from top_hits t join ranked r on t.pos=r.pos;
++------+-------------+---------+
+| hits | unique_hits | matched |
++------+-------------+---------+
+| 3    | 3           | 3       |
++------+-------------+---------+
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_regions where fts_match_word('needle', body) and id between 10002 and 30001 order by id;
 id

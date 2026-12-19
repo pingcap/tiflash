@@ -52,6 +52,18 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 id
 2
 
+# Check only the FTS scan annotation. A residual predicate must keep the
+# higher-scoring but ineligible row from consuming the only slot.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id, fts_match_word('needle', body) as s1, fts_match_word('needle', body) as s2 from test.fts_ci_topn where fts_match_word('needle', body) order by s1 desc limit 1;
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:top1\b.*_FTS_SCORE.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' and category=mod(id,3) order by fts_match_word('needle', body) desc limit 1;
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:(?!top[0-9]).*_FTS_SCORE.*
+
 # Repeated projections of the score must agree without fixing its floating-point value.
 mysql> set session tidb_isolation_read_engines='tiflash'; select id, fts_match_word('needle', body) as s1, fts_match_word('needle', body) as s2 from test.fts_ci_topn where fts_match_word('needle', body) order by s1 desc limit 1;
 {#REGEXP}^id\ts1\ts2$
@@ -62,12 +74,19 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id, fts_match_w
 mysql> set session tidb_isolation_read_engines='tiflash';
     prepare q from 'select id from test.fts_ci_topn where tenant=? and fts_match_word(''needle'', body) order by fts_match_word(''needle'', body) desc limit 1';
     set @tenant='a'; execute q using @tenant;
+    set @tenant='missing'; execute q using @tenant;
+    select @tenant as checked_empty;
     set @tenant='b'; execute q using @tenant;
+    set @tenant='a'; execute q using @tenant;
     deallocate prepare q;
 id
 6
+checked_empty
+missing
 id
 3
+id
+6
 
 # Keep all documents four tokens long. Raising the frequency from one to four should move id 2 ahead of id 6.
 mysql> update test.fts_ci_topn set body='needle needle needle needle' where id=2;
@@ -96,7 +115,7 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 6  |
 +----+
 
-mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from (select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 0) as page;
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from (select id from test.fts_ci_topn where fts_match_word('needle', body) and category=99 order by fts_match_word('needle', body) desc limit 1) as page;
 +------+
 | hits |
 +------+

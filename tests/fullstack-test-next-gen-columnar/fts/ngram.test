@@ -24,29 +24,11 @@ mysql> alter table test.fts_ci_ngram add fulltext index ft(body) with parser ngr
 func> wait_table test fts_ci_ngram
 mysql> insert into test.fts_ci_ngram values (3,'分布式数据库','新增');
 
-mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('据库', body);
-+----+
-| id |
-+----+
-| 1  |
-| 3  |
-+----+
-
-mysql> set session tidb_isolation_read_engines='tiflash'; select id, title, body from test.fts_ci_ngram where fts_match_word('据库', body);
-+----+-------+--------------+
-| id | title | body         |
-+----+-------+--------------+
-| 1  | 中文  | 数据库系统   |
-| 3  | 新增  | 分布式数据库 |
-+----+-------+--------------+
-
-mysql> set session tidb_isolation_read_engines='tiflash'; select id, hex(body) as bytes from test.fts_ci_ngram where fts_match_word('据库', body);
-+----+--------------------------------------+
-| id | bytes                                |
-+----+--------------------------------------+
-| 1  | E695B0E68DAEE5BA93E7B3BBE7BB9F       |
-| 3  | E58886E5B883E5BC8FE695B0E68DAEE5BA93 |
-+----+--------------------------------------+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id, title, body, hex(body) as bytes from test.fts_ci_ngram where fts_match_word('据库', body) order by id;
+{#REGEXP}^id\ttitle\tbody\tbytes$
+{#REGEXP}^1\t中文\t数据库系统\tE695B0E68DAEE5BA93E7B3BBE7BB9F$
+{#REGEXP}^3\t新增\t分布式数据库\tE58886E5B883E5BC8FE695B0E68DAEE5BA93$
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('taba', body);
 +----+
