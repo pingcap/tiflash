@@ -1,0 +1,87 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Backfill existing rows, then compare indexed hits with the original UTF-8 payload after DML.
+mysql> drop table if exists test.fts_ci_ngram;
+mysql> create table test.fts_ci_ngram (id int primary key, body text, title varchar(32));
+mysql> insert into test.fts_ci_ngram values (1,'数据库系统','中文'), (2,'Database','English');
+mysql> alter table test.fts_ci_ngram set tiflash replica 1;
+
+func> wait_table test fts_ci_ngram
+mysql> alter table test.fts_ci_ngram add fulltext index ft(body) with parser ngram(min_gram=2,max_gram=2,granularity='char');
+
+func> wait_table test fts_ci_ngram
+mysql> insert into test.fts_ci_ngram values (3,'分布式数据库','新增');
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id, title, body, hex(body) as bytes from test.fts_ci_ngram where fts_match_word('据库', body) order by id;
+{#REGEXP}^id\ttitle\tbody\tbytes$
+{#REGEXP}^1\t中文\t数据库系统\tE695B0E68DAEE5BA93E7B3BBE7BB9F$
+{#REGEXP}^3\t新增\t分布式数据库\tE58886E5B883E5BC8FE695B0E68DAEE5BA93$
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('taba', body);
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> update test.fts_ci_ngram set body='Storage' where id=2;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_ngram where fts_match_word('taba', body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('tora', body);
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> delete from test.fts_ci_ngram where id=1;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('据库', body);
++----+
+| id |
++----+
+| 3  |
++----+
+
+# Select between two indexes on the same column. Only NGRAM matches the infix in Storage.
+mysql> alter table test.fts_ci_ngram add fulltext index ft_standard(body) with parser standard;
+
+func> wait_table test fts_ci_ngram
+
+mysql> insert into test.fts_ci_ngram values (4,'tora','English');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('tora', body with parser ngram);
++----+
+| id |
++----+
+| 2  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ngram where fts_match_word('tora', body with parser standard);
++----+
+| id |
++----+
+| 4  |
++----+
+
+mysql> drop table test.fts_ci_ngram;

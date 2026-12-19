@@ -1,0 +1,182 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# OR must return a handle only once, even when both terms match.
+mysql> drop table if exists test.fts_ci_visibility;
+mysql> create table test.fts_ci_visibility (id int primary key, title text, body text, payload int, fulltext index ft(title, body));
+mysql> insert into test.fts_ci_visibility values (1,'apple','pear',10), (2,'pear','banana',20), (3,'apple','banana',30);
+
+func> wait_table test fts_ci_visibility
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('apple', title, body) or fts_match_word('banana', title, body);
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 3  |
++----+
+
+# A normal read sees its own insert. Full-text search must reject the dirty transaction.
+mysql> begin;
+    insert into test.fts_ci_visibility values (4,'pendingword',NULL,40);
+    select id from test.fts_ci_visibility where title='pendingword';
+    select id from test.fts_ci_visibility where fts_match_word('pendingword', title, body);
+id
+4
+{#REGEXP}^ERROR 1221 .*FTS_MATCH_WORD.*uncommitted changes.*
+
+# The failed client disconnects without committing.
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_visibility where fts_match_word('pendingword', title, body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+# A dirty update must also reject FTS, even when searching for the old term.
+mysql> begin;
+    update test.fts_ci_visibility set body='dirtyword' where id=2;
+    select id from test.fts_ci_visibility where fts_match_word('banana', title, body);
+{#REGEXP}^ERROR 1221 .*FTS_MATCH_WORD.*uncommitted changes.*
+
+# Roll back an update and an insert together. Neither new posting may survive.
+mysql> begin;
+    update test.fts_ci_visibility set body='rollbackword' where id=2;
+    insert into test.fts_ci_visibility values (4,'rollbackword',NULL,40);
+    rollback;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_visibility where fts_match_word('rollbackword', title, body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('banana', title, body);
++----+
+| id |
++----+
+| 2  |
+| 3  |
++----+
+
+mysql> begin; insert into test.fts_ci_visibility values (4,'apple','banana',40); commit;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('apple', title, body) or fts_match_word('banana', title, body);
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 3  |
+| 4  |
++----+
+
+mysql> delete from test.fts_ci_visibility where id=3;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('apple', title, body) or fts_match_word('banana', title, body);
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 4  |
++----+
+
+# A partial update changes the title and payload while the body remains searchable.
+mysql> update test.fts_ci_visibility set title='orange', payload=41 where id=4;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('apple', title, body);
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, title, payload from test.fts_ci_visibility where fts_match_word('banana', title, body);
++----+--------+---------+
+| id | title  | payload |
++----+--------+---------+
+| 2  | pear   | 20      |
+| 4  | orange | 41      |
++----+--------+---------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('orange', title, body);
++----+
+| id |
++----+
+| 4  |
++----+
+
+# Reuse the deleted key with a long document, then remove its only searchable field.
+mysql> insert into test.fts_ci_visibility values (3,NULL,concat(repeat('filler ', 1024),'needle'),31);
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('apple', title, body) or fts_match_word('banana', title, body);
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, payload from test.fts_ci_visibility where fts_match_word('needle', title, body);
++----+---------+
+| id | payload |
++----+---------+
+| 3  | 31      |
++----+---------+
+
+mysql> update test.fts_ci_visibility set body=NULL where id=3;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_visibility where fts_match_word('needle', title, body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+# Replace both indexed columns in one write. Other rows sharing a term must survive.
+mysql> update test.fts_ci_visibility set title='plum', body='melon', payload=42 where id=4;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_visibility where fts_match_word('orange', title, body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('banana', title, body);
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, body, payload from test.fts_ci_visibility where fts_match_word('plum', title);
++----+-------+---------+
+| id | body  | payload |
++----+-------+---------+
+| 4  | melon | 42      |
++----+-------+---------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, title, payload from test.fts_ci_visibility where fts_match_word('melon', body);
++----+-------+---------+
+| id | title | payload |
++----+-------+---------+
+| 4  | plum  | 42      |
++----+-------+---------+
+
+mysql> drop table test.fts_ci_visibility;

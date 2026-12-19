@@ -1,0 +1,122 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Backfill clustered temporal keys and check the original values after row lookup.
+mysql> drop table if exists test.fts_ci_date;
+mysql> create table test.fts_ci_date (id date primary key clustered, body text);
+mysql> insert into test.fts_ci_date values ('2024-02-29','needle'), ('2024-03-01','needle');
+mysql> alter table test.fts_ci_date set tiflash replica 1;
+
+func> wait_table test fts_ci_date
+mysql> alter table test.fts_ci_date add fulltext index ft(body);
+
+func> wait_table test fts_ci_date
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id as pk from test.fts_ci_date where fts_match_word('needle', body);
++------------+
+| pk         |
++------------+
+| 2024-02-29 |
+| 2024-03-01 |
++------------+
+
+mysql> update test.fts_ci_date set body='replacement' where id='2024-02-29';
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id as pk from test.fts_ci_date where fts_match_word('needle', body);
++------------+
+| pk         |
++------------+
+| 2024-03-01 |
++------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id as pk from test.fts_ci_date where fts_match_word('replacement', body);
++------------+
+| pk         |
++------------+
+| 2024-02-29 |
++------------+
+
+mysql> drop table test.fts_ci_date;
+
+mysql> drop table if exists test.fts_ci_datetime;
+mysql> create table test.fts_ci_datetime (id datetime(6) primary key clustered, body text);
+mysql> insert into test.fts_ci_datetime values ('2024-02-29 23:59:59.123456','needle'), ('2024-02-29 23:59:59.123457','needle');
+mysql> alter table test.fts_ci_datetime set tiflash replica 1;
+
+func> wait_table test fts_ci_datetime
+mysql> alter table test.fts_ci_datetime add fulltext index ft(body);
+
+func> wait_table test fts_ci_datetime
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_datetime where fts_match_word('needle', body);
++----------------------------+
+| pk                         |
++----------------------------+
+| 2024-02-29T23:59:59.123456 |
+| 2024-02-29T23:59:59.123457 |
++----------------------------+
+
+mysql> update test.fts_ci_datetime set body='replacement' where id='2024-02-29 23:59:59.123456';
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_datetime where fts_match_word('needle', body);
++----------------------------+
+| pk                         |
++----------------------------+
+| 2024-02-29T23:59:59.123457 |
++----------------------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_datetime where fts_match_word('replacement', body);
++----------------------------+
+| pk                         |
++----------------------------+
+| 2024-02-29T23:59:59.123456 |
++----------------------------+
+
+mysql> drop table test.fts_ci_datetime;
+
+mysql> drop table if exists test.fts_ci_timestamp;
+mysql> create table test.fts_ci_timestamp (id timestamp(6) primary key clustered, body text);
+mysql> set time_zone='+00:00'; insert into test.fts_ci_timestamp values ('2024-02-29 23:59:59.999999','needle'), ('2024-03-01 00:00:00.000000','needle');
+mysql> alter table test.fts_ci_timestamp set tiflash replica 1;
+
+func> wait_table test fts_ci_timestamp
+mysql> alter table test.fts_ci_timestamp add fulltext index ft(body);
+
+func> wait_table test fts_ci_timestamp
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_timestamp where fts_match_word('needle', body);
++----------------------------+
+| pk                         |
++----------------------------+
+| 2024-02-29T23:59:59.999999 |
+| 2024-03-01T00:00:00.000000 |
++----------------------------+
+
+mysql> set time_zone='+00:00'; update test.fts_ci_timestamp set body='replacement' where id='2024-02-29 23:59:59.999999';
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_timestamp where fts_match_word('needle', body);
++----------------------------+
+| pk                         |
++----------------------------+
+| 2024-03-01T00:00:00.000000 |
++----------------------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_timestamp where fts_match_word('replacement', body);
++----------------------------+
+| pk                         |
++----------------------------+
+| 2024-02-29T23:59:59.999999 |
++----------------------------+
+
+mysql> drop table test.fts_ci_timestamp;

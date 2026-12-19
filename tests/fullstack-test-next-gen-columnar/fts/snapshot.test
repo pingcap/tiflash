@@ -1,0 +1,94 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Smoke test for mixed columnar and FTS reads across commits and primary key reuse.
+mysql> drop table if exists test.fts_ci_snapshot;
+mysql> create table test.fts_ci_snapshot (id bigint primary key clustered, body text, payload int, fulltext index ft(body));
+mysql> insert into test.fts_ci_snapshot values (1,'needle',10), (2,'other',20), (3,'needle',30);
+
+func> wait_table test fts_ci_snapshot
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select 'scan' as src, id, payload from test.fts_ci_snapshot where id between 1 and 2;
++------+----+---------+
+| src  | id | payload |
++------+----+---------+
+| scan | 1  | 10      |
+| scan | 2  | 20      |
++------+----+---------+
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select 'scan' as src, id, payload from test.fts_ci_snapshot where id between 1 and 2 union all select 'fts' as src, id, payload from test.fts_ci_snapshot where fts_match_word('needle', body) and id=1;
++------+----+---------+
+| src  | id | payload |
++------+----+---------+
+| scan | 1  | 10      |
+| scan | 2  | 20      |
+| fts  | 1  | 10      |
++------+----+---------+
+
+mysql> update test.fts_ci_snapshot set body='other', payload=11 where id=1;
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select 'fts' as src, id, payload from test.fts_ci_snapshot where fts_match_word('needle', body) and id=1 union all select 'scan' as src, id, payload from test.fts_ci_snapshot where id between 1 and 2;
++------+----+---------+
+| src  | id | payload |
++------+----+---------+
+| scan | 1  | 11      |
+| scan | 2  | 20      |
++------+----+---------+
+
+mysql> begin;
+    delete from test.fts_ci_snapshot where id=1;
+    insert into test.fts_ci_snapshot values (1,'needle',12);
+    commit;
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select 'scan' as src, id, payload from test.fts_ci_snapshot where id between 1 and 2 union all select 'fts' as src, id, payload from test.fts_ci_snapshot where fts_match_word('needle', body) and id=1;
++------+----+---------+
+| src  | id | payload |
++------+----+---------+
+| scan | 1  | 12      |
+| scan | 2  | 20      |
+| fts  | 1  | 12      |
++------+----+---------+
+
+# Pin a timestamp before an update, delete and insert in the same commit.
+# Keep all reads in this client so the snapshot variable and session settings survive.
+mysql> begin;
+    set @before_write=cast(@@tidb_current_ts as char);
+    commit;
+    begin;
+    update test.fts_ci_snapshot set body='updated', payload=13 where id=1;
+    delete from test.fts_ci_snapshot where id=3;
+    insert into test.fts_ci_snapshot values (4,'needle',40);
+    commit;
+    set session tidb_isolation_read_engines='tiflash';
+    set @@tidb_snapshot=@before_write;
+    select id, payload from test.fts_ci_snapshot where fts_match_word('needle', body) order by id;
+    select count(*) as new_hits from test.fts_ci_snapshot where fts_match_word('updated', body);
+    set @@tidb_snapshot='';
+    select id, payload from test.fts_ci_snapshot where fts_match_word('updated', body);
+    select id, payload from test.fts_ci_snapshot where fts_match_word('needle', body);
+{#REGEXP}^id\tpayload$
+{#REGEXP}^1\t12$
+{#REGEXP}^3\t30$
+new_hits
+0
+{#REGEXP}^id\tpayload$
+{#REGEXP}^1\t13$
+{#REGEXP}^id\tpayload$
+{#REGEXP}^4\t40$
+
+mysql> drop table test.fts_ci_snapshot;
