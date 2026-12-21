@@ -39,7 +39,7 @@ bool useTableScanColumnsForDeltaMerge(const TiDB::ColumnInfos & columns)
 {
     return std::any_of(columns.begin(), columns.end(), [](const auto & column) {
         return column.id == MutSup::extra_table_id_col_id || column.id == MutSup::extra_commit_ts_col_id
-            || column.tp == TiDB::TypeTime || column.tp == TiDB::TypeTimestamp;
+            || column.hasGeneratedColumnFlag() || column.tp == TiDB::TypeTime || column.tp == TiDB::TypeTimestamp;
     });
 }
 
@@ -116,20 +116,17 @@ PhysicalMockTableScan::PhysicalMockTableScan(
     const String & req_id,
     const Block & sample_block_,
     const BlockInputStreams & mock_streams_,
-    Int64 table_id_,
-    bool keep_order_,
-    const std::vector<Int32> & runtime_filter_ids,
-    const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters_,
-    const TiDB::ColumnInfos & table_scan_columns_,
+    const TiDBTableScan & table_scan,
     bool use_table_scan_columns_for_delta_merge_)
     : PhysicalLeaf(executor_id_, PlanType::MockTableScan, schema_, FineGrainedShuffle{}, req_id)
     , sample_block(sample_block_)
     , mock_streams(mock_streams_)
-    , table_id(table_id_)
-    , keep_order(keep_order_)
-    , runtime_filter_ids(runtime_filter_ids)
-    , pushed_down_filters(pushed_down_filters_)
-    , table_scan_columns(table_scan_columns_)
+    , table_id(table_scan.getLogicalTableID())
+    , keep_order(table_scan.keepOrder())
+    , is_fast_scan(table_scan.isFastScan())
+    , runtime_filter_ids(table_scan.getRuntimeFilterIDs())
+    , pushed_down_filters(table_scan.getPushedDownFilters())
+    , table_scan_columns(table_scan.getColumns())
     , use_table_scan_columns_for_delta_merge(use_table_scan_columns_for_delta_merge_)
 {}
 
@@ -149,11 +146,7 @@ PhysicalPlanNodePtr PhysicalMockTableScan::build(
         log->identifier(),
         Block(schema),
         mock_streams,
-        table_scan.getLogicalTableID(),
-        table_scan.keepOrder(),
-        table_scan.getRuntimeFilterIDs(),
-        table_scan.getPushedDownFilters(),
-        table_scan.getColumns(),
+        table_scan,
         useTableScanColumnsForDeltaMerge(table_scan.getColumns()));
     return physical_mock_table_scan;
 }
@@ -183,6 +176,7 @@ void PhysicalMockTableScan::buildPipelineExecGroupImpl(
             table_id,
             context.getMaxStreams(),
             keep_order,
+            is_fast_scan,
             &filter_conditions,
             runtime_filter_ids,
             rf_max_wait_time_ms,

@@ -96,6 +96,22 @@ void executeFinalSort(
 
 void executeCreatingSets(DAGPipeline & pipeline, const Context & context, size_t max_streams, const LoggerPtr & log);
 
+bool shouldEnableMultiStageLateMaterialization(
+    const Context & context,
+    bool keep_order,
+    bool is_fast_scan,
+    const FilterConditions & filter_conditions,
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters,
+    const TiDB::ColumnInfos & scan_column_infos,
+    const LoggerPtr & log);
+
+std::vector<UInt8> getMayNeedAddCastColumnAfterTableScan(
+    const TiDB::ColumnInfos & scan_column_infos,
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters,
+    const FilterConditions * filter_conditions,
+    const Context & context,
+    bool enable_multi_stage_late_materialization);
+
 void executePushedDownFilter(
     const FilterConditions & filter_conditions,
     DAGExpressionAnalyzer & analyzer,

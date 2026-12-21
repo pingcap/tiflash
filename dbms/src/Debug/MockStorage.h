@@ -136,6 +136,7 @@ public:
         Int64 table_id,
         size_t concurrency = 1,
         bool keep_order = false,
+        bool is_fast_scan = false,
         const FilterConditions * filter_conditions = nullptr,
         std::vector<int> runtime_filter_ids = std::vector<int>(),
         int rf_max_wait_time_ms = 0,

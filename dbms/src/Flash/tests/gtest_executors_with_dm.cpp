@@ -23,6 +23,7 @@
 #include <Storages/DeltaMerge/ScanContext.h>
 #include <Storages/KVStore/Types.h>
 #include <Storages/MutableSupport.h>
+#include <Storages/StorageDeltaMerge.h>
 #include <TestUtils/ExecutorTestUtils.h>
 #include <TestUtils/InputStreamTestUtils.h>
 #include <TestUtils/mockExecutor.h>
@@ -782,6 +783,51 @@ try
 }
 CATCH
 
+TEST_F(ExecutorsWithDMTestRunner, MultiStageLateMaterializationStableResidualFilter)
+try
+{
+    enablePipeline(true);
+    auto & settings = context.context->getSettingsRef();
+    settings.dt_enable_rough_set_filter = true;
+    const auto table_id = context.mockStorage()->getTableInfoForDeltaMerge("test_db.multi_stage_lm").id;
+    auto storage = std::get<0>(context.mockStorage()->prepareForRead(*context.context, table_id));
+    storage->flushCache(*context.context);
+    storage->mergeDelta(*context.context);
+
+    // First confirm that these packs can be classified as All using min/max.
+    settings.dt_enable_multi_stage_late_materialization = MSLMModeSelection;
+    auto all_request = buildDAGRequestWithPushedDownFilter(
+        context,
+        "multi_stage_lm",
+        lt(col("c0"), lit(Field(static_cast<Int64>(32)))),
+        lt(col("c1"), lit(Field(static_cast<Int64>(8)))));
+    DAGContext all(*all_request, dag_context_ptr->log->identifier(), /*concurrency=*/1);
+    executeStreams(&all);
+    assertMultiStageRowsOverride(all, 32);
+    ASSERT_GT(all.scan_context_map.at("table_scan_0")->rs_pack_filter_all.load(), 0);
+
+    // The same packs still satisfy c0 < 32, but min/max cannot decide the bitwise residual.
+    auto request = buildDAGRequestWithPushedDownFilter(
+        context,
+        "multi_stage_lm",
+        lt(col("c0"), lit(Field(static_cast<Int64>(32)))),
+        eq(makeASTFunction("bitand", col("c1"), lit(Field(static_cast<Int64>(3)))), lit(Field(static_cast<Int64>(0)))));
+
+    settings.dt_enable_multi_stage_late_materialization = MSLMModeDisabled;
+    DAGContext disabled(*request, dag_context_ptr->log->identifier(), /*concurrency=*/1);
+    auto expected = executeStreams(&disabled);
+    settings.dt_enable_multi_stage_late_materialization = MSLMModeSelection;
+    DAGContext enabled(*request, dag_context_ptr->log->identifier(), /*concurrency=*/1);
+    auto actual = executeStreams(&enabled);
+    assertColumnsEqual(expected, actual);
+    assertMultiStageRowsOverride(enabled, 8);
+    const auto & scan = enabled.scan_context_map.at("table_scan_0");
+    ASSERT_EQ(scan->mslm_candidate_read.dmfile_scanned_rows.load(), 32);
+    ASSERT_GT(scan->rs_pack_filter_some.load(), 0);
+    ASSERT_EQ(scan->rs_pack_filter_all.load(), 0);
+}
+CATCH
+
 TEST_F(ExecutorsWithDMTestRunner, MultiStageLateMaterializationWeakResidualFilter)
 try
 {
@@ -1484,6 +1530,39 @@ try
         << getColumnsContent(actual);
 
     assertMultiStageRowsOverride(enabled_dag_context, 16);
+}
+CATCH
+
+TEST_F(ExecutorsWithDMTestRunner, MultiStageLateMaterializationDisabledForFastScanOrGeneratedColumn)
+try
+{
+    enablePipeline(true);
+    auto request = buildDAGRequestWithPushedDownFilter(
+        context,
+        "multi_stage_lm",
+        lt(col("c0"), lit(Field(static_cast<Int64>(16)))),
+        lt(col("c1"), lit(Field(static_cast<Int64>(4)))));
+
+    auto check_fallback = [&] {
+        auto & settings = context.context->getSettingsRef();
+        settings.dt_enable_multi_stage_late_materialization = MSLMModeDisabled;
+        DAGContext disabled(*request, dag_context_ptr->log->identifier(), /*concurrency=*/1);
+        auto expected = executeStreams(&disabled);
+        settings.dt_enable_multi_stage_late_materialization = MSLMModeSelection;
+        DAGContext enabled(*request, dag_context_ptr->log->identifier(), /*concurrency=*/1);
+        assertColumnsEqual(expected, executeStreams(&enabled));
+        ASSERT_EQ(enabled.getExecutorRowsOverride("table_scan_0"), nullptr);
+        ASSERT_EQ(enabled.getExecutorRowsOverride("selection_1"), nullptr);
+    };
+
+    auto * table_scan = findMutableTableScan(request->mutable_root_executor());
+    table_scan->set_is_fast_scan(true);
+    check_fallback();
+
+    table_scan->set_is_fast_scan(false);
+    auto * column = table_scan->mutable_columns(table_scan->columns_size() - 1);
+    column->set_flag(column->flag() | TiDB::ColumnFlagGeneratedColumn);
+    check_fallback();
 }
 CATCH
 
