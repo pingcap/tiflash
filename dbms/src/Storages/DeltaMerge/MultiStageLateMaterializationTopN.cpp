@@ -30,6 +30,7 @@
 #include <Storages/DeltaMerge/MultiStageLateMaterializationTopN.h>
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace DB::DM
@@ -225,7 +226,7 @@ int compareSortKeyFields(const SortKeyField & lhs, const SortKeyField & rhs)
     return 0;
 }
 
-SortKeyTypeInfo getSortKeyTypeInfo(const DataTypePtr & type)
+std::optional<SortKeyTypeInfo> tryGetSortKeyTypeInfo(const DataTypePtr & type)
 {
     const auto type_not_null = removeNullable(type);
     if (checkDataType<DataTypeInt8>(type_not_null.get()))
@@ -265,9 +266,14 @@ SortKeyTypeInfo getSortKeyTypeInfo(const DataTypePtr & type)
     if (checkDataType<DataTypeMyDateTime>(type_not_null.get()))
         return makeSortKeyTypeInfo<UInt64, UInt64, SortKeyKind::DateTime, ColumnVector<UInt64>>();
 
-    throw Exception("Unsupported order by type for TopN-enhanced multi-stage late materialization: " + type->getName());
+    return std::nullopt;
 }
 } // namespace
+
+bool RunningLocalTopN::supportsOrderByType(const DataTypePtr & type)
+{
+    return tryGetSortKeyTypeInfo(type).has_value();
+}
 
 bool RunningLocalTopN::HeapComparator::operator()(const HeapEntry & lhs, const HeapEntry & rhs) const
 {
@@ -295,15 +301,16 @@ RunningLocalTopN::RunningLocalTopN(
             "Order by column is not found in stage1 columns, column_id={}",
             order_by_column.column_id);
 
-        auto type_info = getSortKeyTypeInfo(column_it->type);
+        const auto type_info = tryGetSortKeyTypeInfo(column_it->type);
+        RUNTIME_CHECK_MSG(type_info.has_value(), "Unsupported TopN order by type: {}", column_it->type->getName());
         sort_key_columns.push_back(SortKeyColumnDesc{
             .column_id = order_by_column.column_id,
             .column_pos = static_cast<size_t>(column_it - stage1_columns.begin()),
-            .kind = type_info.kind,
+            .kind = type_info->kind,
             .direction = order_by_column.direction,
-            .build_column_view = type_info.build_column_view,
-            .extract_field = type_info.extract_field,
-            .compare_column_with_owned = type_info.compare_column_with_owned,
+            .build_column_view = type_info->build_column_view,
+            .extract_field = type_info->extract_field,
+            .compare_column_with_owned = type_info->compare_column_with_owned,
         });
     }
 }
