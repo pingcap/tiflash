@@ -180,6 +180,31 @@ TEST(ColumnRangeCheckTest, OrWithUnknownNestedChildStaysUnknown)
     EXPECT_EQ(or_range->check(searchOrNull, 2), nullptr);
 }
 
+// create() runs tryOptimize, which rebuilds children as merged singles first
+// and non-singles afterwards (ColumnRange.cpp:184-189). Passing the nested And
+// before the missing-index Single still evaluates the unknown Single first.
+TEST(ColumnRangeCheckTest, OrCreatedWithNestedAndAndUnknownSingleStaysUnknown)
+{
+    auto and_child = AndColumnRange::create({
+        valueRange(20, 2, "Int64"),
+        valueRange(30, 3, "Int64"),
+    });
+    ASSERT_EQ(and_child->type, ColumnRangeType::And);
+
+    auto or_range = OrColumnRange::create({
+        and_child,
+        valueRange(10, 1, "Int64"),
+    });
+    ASSERT_EQ(or_range->type, ColumnRangeType::Or);
+    // tryOptimize places the merged SingleColumnRange before the nested And.
+    // The And's own child order comes from an unordered_map, so only the
+    // Single-before-And order is asserted here.
+    const auto debug = or_range->toDebugString();
+    EXPECT_EQ(debug.find("Or[10:"), 0);
+    EXPECT_LT(debug.find("10:"), debug.find("And["));
+    EXPECT_EQ(or_range->check(searchOrNull, 2), nullptr);
+}
+
 // A child that cannot be evaluated must not narrow an intersection, so it is
 // skipped and the remaining branches still apply.
 TEST(ColumnRangeCheckTest, AndSkipsUnknownChild)
