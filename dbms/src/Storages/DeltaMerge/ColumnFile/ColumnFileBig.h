@@ -133,7 +133,7 @@ private:
 
     Block header;
 
-    bool pk_ver_only;
+    const bool pk_ver_only;
 
     SkippableBlockInputStreamPtr file_stream;
 
@@ -174,27 +174,11 @@ public:
         : dm_context(dm_context_)
         , column_file(column_file_)
         , col_defs(col_defs_)
+        , pk_ver_only(
+              (col_defs->size() == 1 || (col_defs->size() == 2 && (*col_defs)[1].id == MutSup::version_col_id))
+              && (*col_defs)[0].id == MutSup::extra_handle_id)
         , read_tag(read_tag_)
-    {
-        if (col_defs_->size() == 1)
-        {
-            if ((*col_defs)[0].id == MutSup::extra_handle_id)
-            {
-                pk_ver_only = true;
-            }
-        }
-        else if (col_defs_->size() == 2)
-        {
-            if ((*col_defs)[0].id == MutSup::extra_handle_id && (*col_defs)[1].id == MutSup::version_col_id)
-            {
-                pk_ver_only = true;
-            }
-        }
-        else
-        {
-            pk_ver_only = false;
-        }
-    }
+    {}
 
     std::pair<size_t, size_t> readRows(
         MutableColumns & output_cols,

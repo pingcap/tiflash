@@ -24,12 +24,6 @@
 #include <Core/Defines.h>
 #include <DataStreams/IBlockOutputStream.h>
 #include <DataStreams/OneBlockInputStream.h>
-#include <DataTypes/DataTypeDate.h>
-#include <DataTypes/DataTypeDateTime.h>
-#include <DataTypes/DataTypeDecimal.h>
-#include <DataTypes/DataTypeMyDate.h>
-#include <DataTypes/DataTypeMyDateTime.h>
-#include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/isSupportedDataTypeCast.h>
 #include <Databases/IDatabase.h>
@@ -38,7 +32,6 @@
 #include <Flash/Coprocessor/DAGQueryInfo.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
-#include <Functions/FunctionHelpers.h>
 #include <Interpreters/Context.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTExpressionList.h>
@@ -56,6 +49,7 @@
 #include <Storages/DeltaMerge/FilterParser/FilterParser.h>
 #include <Storages/DeltaMerge/Index/LocalIndexInfo.h>
 #include <Storages/DeltaMerge/Index/VectorIndex/Stream/Ctx.h>
+#include <Storages/DeltaMerge/MultiStageLateMaterializationTopN.h>
 #include <Storages/DeltaMerge/Remote/DisaggSnapshot.h>
 #include <Storages/DeltaMerge/ScanContext.h>
 #include <Storages/KVStore/Region.h>
@@ -837,29 +831,6 @@ RuntimeFilterList parseRuntimeFilterList(
     return runtime_filter_list;
 }
 
-bool isSupportedMultiStageLateMaterializationTopNOrderByType(const DataTypePtr & type)
-{
-    const auto type_not_null = removeNullable(type);
-    return checkDataType<DataTypeUInt8>(type_not_null.get()) //
-        || checkDataType<DataTypeUInt16>(type_not_null.get()) //
-        || checkDataType<DataTypeUInt32>(type_not_null.get()) //
-        || checkDataType<DataTypeUInt64>(type_not_null.get()) //
-        || checkDataType<DataTypeInt8>(type_not_null.get()) //
-        || checkDataType<DataTypeInt16>(type_not_null.get()) //
-        || checkDataType<DataTypeInt32>(type_not_null.get()) //
-        || checkDataType<DataTypeInt64>(type_not_null.get()) //
-        || checkDataType<DataTypeFloat32>(type_not_null.get()) //
-        || checkDataType<DataTypeFloat64>(type_not_null.get()) //
-        || checkDataType<DataTypeDecimal32>(type_not_null.get()) //
-        || checkDataType<DataTypeDecimal64>(type_not_null.get()) //
-        || checkDataType<DataTypeDecimal128>(type_not_null.get()) //
-        || checkDataType<DataTypeDecimal256>(type_not_null.get()) //
-        || checkDataType<DataTypeDate>(type_not_null.get()) //
-        || checkDataType<DataTypeDateTime>(type_not_null.get()) //
-        || checkDataType<DataTypeMyDate>(type_not_null.get()) //
-        || checkDataType<DataTypeMyDateTime>(type_not_null.get());
-}
-
 bool isSupportedMultiStageLateMaterializationTopNSourceType(TiDB::TP type)
 {
     switch (type)
@@ -953,7 +924,7 @@ DM::MultiStageLateMaterializationTopNDescriptionPtr buildStorageMultiStageLateMa
         if (final_column_it == final_column_map.end())
             return disable(
                 fmt::format("order by column is not found in storage columns_to_read, column_id={}", column_id));
-        if (!isSupportedMultiStageLateMaterializationTopNOrderByType(final_column_it->second.type))
+        if (!DM::RunningLocalTopN::supportsOrderByType(final_column_it->second.type))
             return disable(fmt::format(
                 "unsupported order by storage type, column_id={}, type={}",
                 column_id,

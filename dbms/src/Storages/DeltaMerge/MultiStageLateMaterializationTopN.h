@@ -16,6 +16,7 @@
 
 #include <Columns/IColumn.h>
 #include <Common/Decimal.h>
+#include <Common/nocopyable.h>
 #include <Core/Block.h>
 #include <Storages/DeltaMerge/ColumnDefine_fwd.h>
 #include <Storages/KVStore/Types.h>
@@ -94,6 +95,11 @@ struct SortKeyColumnView
 class RunningLocalTopN
 {
 public:
+    // HeapComparator stores a pointer to its owning RunningLocalTopN.
+    DISALLOW_COPY_AND_MOVE(RunningLocalTopN);
+
+    static bool supportsOrderByType(const DataTypePtr & type);
+
     RunningLocalTopN(
         const MultiStageLateMaterializationTopNDescription & description,
         const ColumnDefines & stage1_columns);
