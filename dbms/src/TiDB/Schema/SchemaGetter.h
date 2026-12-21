@@ -29,7 +29,7 @@ namespace DB
 {
 // The enum results are completely the same as the DDL Action listed in the "parser/model/ddl.go" of TiDB codebase, which must be keeping in sync.
 // https://github.com/pingcap/tidb/blob/35094ab95c393e6d55b00a215d24e859880ec1f5/pkg/meta/model/job.go#L36-L120
-enum class SchemaActionType : Int8
+enum class SchemaActionType : UInt8
 {
     None = 0,
     CreateSchema = 1,
@@ -126,10 +126,11 @@ enum class SchemaActionType : Int8
     ActionCreateMaterializedViewShadow = 93,
     ActionDropMaterializedViewShadow = 94,
 
-    // If we support new type from TiDB.
-    // MaxRecognizedType also needs to be changed.
-    // It should always be equal to the maximum supported type + 1
+    // End of the contiguous range of recognized upstream actions.
     MaxRecognizedType = 95,
+
+    // Dedicated action used by pingcap/tidb#73969.
+    ModifyTiFlashNgramBloom = 201,
 };
 
 struct AffectedOption

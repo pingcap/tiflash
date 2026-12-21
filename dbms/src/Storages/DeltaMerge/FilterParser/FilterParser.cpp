@@ -13,12 +13,14 @@
 // limitations under the License.
 
 #include <Common/TiFlashException.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
 #include <Flash/Coprocessor/DAGUtils.h>
 #include <Storages/DeltaMerge/Filter/RSOperator.h>
 #include <Storages/DeltaMerge/Filter/SessionTimezone.h>
 #include <Storages/DeltaMerge/FilterParser/FilterParser.h>
+#include <TiDB/Collation/Collator.h>
 #include <TiDB/Schema/TiDB.h>
 #include <common/logger_useful.h>
 
@@ -82,7 +84,7 @@ inline bool isRoughSetFilterSupportType(const Int32 field_type)
     return false;
 }
 
-ColumnID getColumnIDForColumnExpr(const tipb::Expr & expr, const TiDB::ColumnInfos & scan_column_infos)
+const TiDB::ColumnInfo & getScanColumn(const tipb::Expr & expr, const TiDB::ColumnInfos & scan_column_infos)
 {
     assert(isColumnExpr(expr));
     auto column_index = decodeDAGInt64(expr.val());
@@ -94,7 +96,7 @@ ColumnID getColumnIDForColumnExpr(const tipb::Expr & expr, const TiDB::ColumnInf
             column_index,
             scan_column_infos.size());
     }
-    return scan_column_infos[column_index].id;
+    return scan_column_infos[column_index];
 }
 
 inline RSOperatorPtr parseTiCompareExpr( //
@@ -156,7 +158,7 @@ inline RSOperatorPtr parseTiCompareExpr( //
                     tipb::ScalarFuncSig_Name(expr.sig()),
                     field_type));
 
-            auto col_id = getColumnIDForColumnExpr(child, scan_column_infos);
+            auto col_id = getScanColumn(child, scan_column_infos).id;
             attr = id_to_attr.at(col_id);
         }
         else if (isLiteralExpr(child))
@@ -262,12 +264,89 @@ inline RSOperatorPtr parseTiCompareExpr( //
     }
 }
 
+// Check the collation of the LIKE expression itself. The evaluator uses a
+// different matcher when the new collation protocol (negative ID) is absent.
+bool supportsNGramLikeCollation(const tipb::Expr & expr)
+{
+    using Collator = TiDB::ITiDBCollator;
+    switch (expr.field_type().collate())
+    {
+    case -Collator::UTF8MB4_BIN:
+    case -Collator::UTF8_BIN:
+    case -Collator::BINARY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isTextType(Int32 tp)
+{
+    switch (tp)
+    {
+    case TiDB::TypeString:
+    case TiDB::TypeVarString:
+    case TiDB::TypeVarchar:
+    case TiDB::TypeTinyBlob:
+    case TiDB::TypeBlob:
+    case TiDB::TypeMediumBlob:
+    case TiDB::TypeLongBlob:
+        return true;
+    default:
+        return false;
+    }
+}
+
+RSOperatorPtr parseTiLikeExpr(
+    const tipb::Expr & expr,
+    const TiDB::ColumnInfos & scan_column_infos,
+    const FilterParser::ColumnIDToAttrMap & id_to_attr)
+{
+    if (expr.children_size() != 3 || !supportsNGramLikeCollation(expr))
+        return createUnsupported("LIKE requires three arguments and a supported binary collation");
+
+    const auto & input = expr.children(0);
+    // Lower returns binary input unchanged. LowerUTF8 applies the same
+    // per-character lowercase mapping as the Bloom filter.
+    const bool is_lower = isScalarFunctionExpr(input)
+        && (input.sig() == tipb::ScalarFuncSig::Lower || input.sig() == tipb::ScalarFuncSig::LowerUTF8);
+    if (is_lower && (input.children_size() != 1 || !isTextType(input.field_type().tp())))
+        return createUnsupported("Unexpected LOWER arguments or result type");
+    const auto & column = is_lower ? input.children(0) : input;
+    if (!isColumnExpr(column) || !isTextType(column.field_type().tp()) || column.val().size() != sizeof(Int64))
+        return createUnsupported("LIKE requires a text column or LOWER(text column)");
+
+    const auto & pattern = expr.children(1);
+    if ((pattern.tp() != tipb::ExprType::String && pattern.tp() != tipb::ExprType::Bytes)
+        || (pattern.has_field_type() && !isTextType(pattern.field_type().tp())))
+        return createUnsupported("LIKE requires a string literal pattern");
+
+    const auto & escape = expr.children(2);
+    if ((escape.tp() != tipb::ExprType::Int64 && escape.tp() != tipb::ExprType::Uint64)
+        || escape.val().size() != sizeof(Int64))
+        return createUnsupported("LIKE requires an integer literal escape");
+    const auto escape_value = escape.tp() == tipb::ExprType::Uint64 ? decodeDAGUInt64(escape.val())
+                                                                    : static_cast<UInt64>(decodeDAGInt64(escape.val()));
+    if (escape_value > 0x7f)
+        return createUnsupported("LIKE requires an ASCII escape");
+
+    const auto & source = getScanColumn(column, scan_column_infos);
+    if (source.hasGeneratedColumnFlag() || !isTextType(source.tp))
+        return createUnsupported("LIKE requires a stored text column");
+    const auto & attr = id_to_attr.at(source.id);
+    if (!attr.type || !removeNullable(attr.type)->isString())
+        return createUnsupported("LIKE requires a stored string column");
+    const bool has_lower_utf8_input = is_lower && input.sig() == tipb::ScalarFuncSig::LowerUTF8;
+    return createLike(attr, decodeLiteral(pattern), static_cast<char>(escape_value), has_lower_utf8_input);
+}
+
 RSOperatorPtr parseTiExpr(
     const tipb::Expr & expr,
     const TiDB::ColumnInfos & scan_column_infos,
     const FilterParser::ColumnIDToAttrMap & id_to_attr,
     const TimezoneInfo & timezone_info,
-    const LoggerPtr & log)
+    const LoggerPtr & log,
+    bool allow_ngram)
 {
     if (unlikely(!isFunctionExpr(expr)))
         return createUnsupported(
@@ -294,7 +373,8 @@ RSOperatorPtr parseTiExpr(
                     fmt::format("logical not with {} children is not supported", expr.children_size()));
 
             if (const auto & child = expr.children(0); likely(isFunctionExpr(child)))
-                return createNot(parseTiExpr(child, scan_column_infos, id_to_attr, timezone_info, log));
+                return createNot(
+                    parseTiExpr(child, scan_column_infos, id_to_attr, timezone_info, log, /*allow_ngram*/ false));
             else
                 return createUnsupported(fmt::format(
                     "child of logical not is not function, child_type={}",
@@ -309,7 +389,13 @@ RSOperatorPtr parseTiExpr(
             for (const auto & child : expr.children())
             {
                 if (likely(isFunctionExpr(child)))
-                    children.emplace_back(parseTiExpr(child, scan_column_infos, id_to_attr, timezone_info, log));
+                    children.emplace_back(parseTiExpr(
+                        child,
+                        scan_column_infos,
+                        id_to_attr,
+                        timezone_info,
+                        log,
+                        allow_ngram && filter_type == FilterParser::RSFilterType::And));
                 else
                     children.emplace_back(createUnsupported(fmt::format(
                         "child of logical operator is not function, child_type={}",
@@ -352,7 +438,7 @@ RSOperatorPtr parseTiExpr(
                 auto field_type = child.field_type().tp();
                 if (isRoughSetFilterSupportType(field_type))
                 {
-                    auto col_id = getColumnIDForColumnExpr(child, scan_column_infos);
+                    auto col_id = getScanColumn(child, scan_column_infos).id;
                     const auto & attr = id_to_attr.at(col_id);
                     return createIsNull(attr);
                 }
@@ -366,8 +452,9 @@ RSOperatorPtr parseTiExpr(
             }
             break;
         }
-        // Unsupported filter type:
         case FilterParser::RSFilterType::Like:
+            return allow_ngram ? parseTiLikeExpr(expr, scan_column_infos, id_to_attr) : createUnsupported(reason);
+        // Unsupported filter type:
         case FilterParser::RSFilterType::Unsupported:
             return createUnsupported(reason);
         }
@@ -382,18 +469,21 @@ RSOperatorPtr FilterParser::parseDAGQuery(
     const DAGQueryInfo & dag_info,
     const TiDB::ColumnInfos & scan_column_infos,
     const ColumnIDToAttrMap & id_to_attr,
-    const LoggerPtr & log)
+    const LoggerPtr & log,
+    bool enable_ngram)
 {
     /// By default, multiple conditions with operator "and"
     RSOperators children;
     children.reserve(dag_info.filters.size() + dag_info.pushed_down_filters.size());
     for (const auto & filter : dag_info.filters)
     {
-        children.emplace_back(cop::parseTiExpr(filter, scan_column_infos, id_to_attr, dag_info.timezone_info, log));
+        children.emplace_back(
+            cop::parseTiExpr(filter, scan_column_infos, id_to_attr, dag_info.timezone_info, log, enable_ngram));
     }
     for (const auto & filter : dag_info.pushed_down_filters)
     {
-        children.emplace_back(cop::parseTiExpr(filter, scan_column_infos, id_to_attr, dag_info.timezone_info, log));
+        children.emplace_back(
+            cop::parseTiExpr(filter, scan_column_infos, id_to_attr, dag_info.timezone_info, log, enable_ngram));
     }
 
     if (children.empty())
@@ -446,7 +536,7 @@ std::optional<Attr> FilterParser::createAttr(
     {
         return std::nullopt;
     }
-    auto col_id = cop::getColumnIDForColumnExpr(expr, scan_column_infos);
+    auto col_id = cop::getScanColumn(expr, scan_column_infos).id;
     // TiDB may request a hidden commit_ts column in TableScan with a special ColumnID.
     // In TiFlash it is stored in `_INTERNAL_VERSION` (VersionColumnID), so create an alias mapping.
     if (unlikely(col_id == MutSup::extra_commit_ts_col_id))
@@ -804,7 +894,7 @@ std::unordered_map<tipb::ScalarFuncSig, FilterParser::RSFilterType> FilterParser
     //{tipb::ScalarFuncSig::IsIPv6, "cast"},
     //{tipb::ScalarFuncSig::UUID, "cast"},
 
-    // {tipb::ScalarFuncSig::LikeSig, "like3Args"},
+    {tipb::ScalarFuncSig::LikeSig, FilterParser::RSFilterType::Like},
     //{tipb::ScalarFuncSig::RegexpBinarySig, "cast"},
     //{tipb::ScalarFuncSig::RegexpSig, "cast"},
 

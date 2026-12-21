@@ -23,6 +23,7 @@
 #include <common/types.h>
 #include <fiu.h>
 
+#include <algorithm>
 #include <mutex>
 
 namespace DB
@@ -106,6 +107,7 @@ bool TiDBSchemaSyncer<mock_getter, mock_mapper>::syncSchemasByGetter(Context & c
             cur_version,
             latest_version);
 
+        ngram_sync_tso = std::max(ngram_sync_tso.load(), getter.read_tso);
         if (cur_version <= 0)
         {
             // first load all db and tables
@@ -269,7 +271,8 @@ std::tuple<bool, String> TiDBSchemaSyncer<mock_getter, mock_mapper>::trySyncTabl
     // If the table schema apply is failed, then we need to update the table-id-mapping
     // and retry.
     SchemaBuilder<Getter, NameMapper> builder(getter, context, databases, table_id_map);
-    if (!builder.applyTable(database_id, logical_table_id, physical_table_id, force))
+    bool created = false;
+    if (!builder.applyTable(database_id, logical_table_id, physical_table_id, force, &created))
     {
         String message = fmt::format(
             "Can not apply table schema because the table_id_map is not up-to-date, {}."
@@ -280,7 +283,29 @@ std::tuple<bool, String> TiDBSchemaSyncer<mock_getter, mock_mapper>::trySyncTabl
             logical_table_id);
         return {true, message};
     }
-    // apply is done successfully
+
+    // After registration, later replays will see this storage. An earlier replay may have
+    // missed it even while cur_version is unchanged. Recheck just this ID at a fresh snapshot.
+    if (created && getter.read_tso < ngram_sync_tso.load())
+    {
+        const auto [mapped, db, owner] = table_id_map.findDatabaseIDAndLogicalTableID(physical_table_id);
+        if (!mapped)
+            return {false, ""};
+
+        auto current = createSchemaGetter(keyspace_id);
+        const auto info = current.getTableInfo(db, owner, /*try_mvcc=*/false);
+        if (!info)
+            return {false, ""};
+        if (owner != physical_table_id)
+        {
+            const auto & defs = info->partition.definitions;
+            if (!info->isLogicalPartitionTable()
+                || std::ranges::find(defs, physical_table_id, &TiDB::PartitionDefinition::id) == defs.end())
+                return {false, ""};
+        }
+        SchemaBuilder<Getter, NameMapper> latest(current, context, databases, table_id_map);
+        latest.refreshPhysicalNGramBloomColumns(physical_table_id, *info);
+    }
     return {false, ""};
 }
 
