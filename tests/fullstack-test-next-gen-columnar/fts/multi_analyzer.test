@@ -54,6 +54,41 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 2  |
 +----+
 
+# Verify that each filter reaches the scored FTS scan. The NGRAM prefilter
+# can also leave a residual LIKE above the scan.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id, fts_match_word('parser', title) as s from test.fts_ci_files where fts_match_word('parser', title) and path like '/src/%';
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:.*filter\([^()]*\.path\).*_FTS_SCORE.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id, fts_match_word('parser', title) as s from test.fts_ci_files where fts_match_word('parser', title) and path not like '/src2/%';
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:.*filter\(NOT\(.*\.path\).*_FTS_SCORE.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id, fts_match_word('parser', title) as s from test.fts_ci_files where fts_match_word('parser', title) and body like '%mpil%';
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:.*filter\([^()]*\.body\).*_FTS_SCORE.*
+
+# Each filter keeps id 1 plus one indexed hit in the mixed phase.
+# Compare all three result sets to the unfiltered title scores in the same snapshot.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    with baseline as (
+        select id, fts_match_word('parser', title) as s from test.fts_ci_files where fts_match_word('parser', title)),
+    filtered as (
+        (select 'path' as kind, id, fts_match_word('parser', title) as s from test.fts_ci_files where fts_match_word('parser', title) and path like '/src/%')
+        union all (select 'not_path', id, fts_match_word('parser', title) as s from test.fts_ci_files where fts_match_word('parser', title) and path not like '/src2/%')
+        union all (select 'ngram', id, fts_match_word('parser', title) as s from test.fts_ci_files where fts_match_word('parser', title) and body like '%mpil%'))
+    select f.kind, f.id, b.s > 0 and abs(f.s - b.s) < 1e-6 as same_score from filtered f left join baseline b on f.id = b.id order by f.kind, f.id;
+kind	id	same_score
+ngram	1	1
+ngram	2	1
+not_path	1	1
+not_path	3	1
+path	1	1
+path	3	1
+
 func> fts_state check {phase} fts_ci_files "id=1" title "body with parser ngram"
 endfor>
 func> fts_state resume
@@ -103,6 +138,21 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 1  |
 | 2  |
 +----+
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id, fts_match_word('ora', body with parser ngram) as s from test.fts_ci_dual where fts_match_word('ora', body with parser ngram) and tenant=1;
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:.*filter\([^()]*\.tenant\).*_FTS_SCORE.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    with baseline as (
+        select id, fts_match_word('ora', body with parser ngram) as s from test.fts_ci_dual where fts_match_word('ora', body with parser ngram)),
+    filtered as (
+        select id, fts_match_word('ora', body with parser ngram) as s from test.fts_ci_dual where fts_match_word('ora', body with parser ngram) and tenant=1)
+    select f.id, b.s > 0 and abs(f.s - b.s) < 1e-6 as same_score from filtered f left join baseline b on f.id = b.id order by f.id;
+id	same_score
+1	1
+2	1
 
 func> fts_state check {phase} fts_ci_dual "id=2" "body with parser standard" "body with parser ngram"
 endfor>
