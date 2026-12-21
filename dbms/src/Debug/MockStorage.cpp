@@ -21,7 +21,6 @@
 #include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Coprocessor/DAGExpressionAnalyzer.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
-#include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Coprocessor/TiDBTableScan.h>
 #include <Interpreters/Context.h>
@@ -37,7 +36,6 @@
 #include <TiDB/Decode/TypeMapping.h>
 
 #include <algorithm>
-#include <unordered_set>
 
 namespace DB
 {
@@ -82,33 +80,6 @@ NamesAndTypes getNameAndTypesForDeltaMergeRead(
     return names_and_types;
 }
 
-std::vector<UInt8> getMayNeedAddCastColumnAfterTableScan(
-    const TiDB::ColumnInfos & scan_column_infos,
-    const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters,
-    const FilterConditions * filter_conditions,
-    const Context & context,
-    bool enable_multi_stage_late_materialization)
-{
-    std::unordered_set<ColumnID> filter_col_id_set;
-    if (!enable_multi_stage_late_materialization)
-    {
-        for (const auto & expr : pushed_down_filters)
-            getColumnIDsFromExpr(expr, scan_column_infos, filter_col_id_set);
-        if (unlikely(context.getSettingsRef().force_push_down_all_filters_to_scan) && filter_conditions != nullptr)
-        {
-            for (const auto & expr : filter_conditions->conditions)
-                getColumnIDsFromExpr(expr, scan_column_infos, filter_col_id_set);
-        }
-    }
-
-    std::vector<UInt8> may_need_add_cast_column;
-    may_need_add_cast_column.reserve(scan_column_infos.size());
-    for (const auto & col : scan_column_infos)
-        may_need_add_cast_column.push_back(
-            !col.hasGeneratedColumnFlag() && !filter_col_id_set.contains(col.id) && col.id != -1);
-    return may_need_add_cast_column;
-}
-
 ExpressionActionsPtr buildExtraCastsAfterTableScan(
     DAGExpressionAnalyzer & analyzer,
     const std::vector<UInt8> & may_need_add_cast_column,
@@ -150,68 +121,6 @@ ExpressionActionsPtr buildExtraCastsAfterTableScan(
     chain.finalize();
     chain.clear();
     return extra_cast;
-}
-
-bool shouldEnableMultiStageLateMaterializationForMockDeltaMerge(
-    const Context & context,
-    bool keep_order,
-    const FilterConditions * filter_conditions,
-    const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters,
-    const TiDB::ColumnInfos & scan_column_infos)
-{
-    const auto & settings = context.getSettingsRef();
-    if (settings.dt_enable_multi_stage_late_materialization == 0)
-        return false;
-    if (filter_conditions == nullptr || !filter_conditions->hasValue())
-        return false;
-    if (filter_conditions->conditions.empty())
-        return false;
-    if (pushed_down_filters.empty())
-        return false;
-    if (settings.force_push_down_all_filters_to_scan)
-        return false;
-    if (!settings.dt_enable_bitmap_filter)
-        return false;
-    if (keep_order)
-        return false;
-
-    std::unordered_set<ColumnID> stage0_filter_col_id_set;
-    for (const auto & expr : pushed_down_filters)
-        getColumnIDsFromExpr(expr, scan_column_infos, stage0_filter_col_id_set);
-
-    bool stage0_filter_covers_all_scan_columns = true;
-    for (const auto & col : scan_column_infos)
-    {
-        if (col.id == MutSup::extra_table_id_col_id)
-            continue;
-        if (!stage0_filter_col_id_set.contains(col.id))
-        {
-            stage0_filter_covers_all_scan_columns = false;
-            break;
-        }
-    }
-    if (stage0_filter_covers_all_scan_columns)
-        return false;
-
-    std::unordered_set<ColumnID> stage1_filter_col_id_set;
-    for (const auto & expr : filter_conditions->conditions)
-        getColumnIDsFromExpr(expr, scan_column_infos, stage1_filter_col_id_set);
-    if (stage1_filter_col_id_set.contains(MutSup::extra_table_id_col_id))
-        return false;
-
-    const auto stage1_filter_col_cnt = stage1_filter_col_id_set.size();
-    if (stage1_filter_col_cnt == 0 || stage1_filter_col_cnt > 10)
-        return false;
-
-    size_t final_rest_col_cnt = 0;
-    for (const auto & col : scan_column_infos)
-    {
-        if (col.id == MutSup::extra_table_id_col_id)
-            continue;
-        if (!stage1_filter_col_id_set.contains(col.id))
-            ++final_rest_col_cnt;
-    }
-    return final_rest_col_cnt >= 10 && final_rest_col_cnt >= 2 * stage1_filter_col_cnt;
 }
 } // namespace
 
@@ -482,6 +391,7 @@ void MockStorage::buildExecFromDeltaMerge(
     Int64 table_id,
     size_t concurrency,
     bool keep_order,
+    bool is_fast_scan,
     const FilterConditions * filter_conditions,
     std::vector<int> runtime_filter_ids,
     int rf_max_wait_time_ms,
@@ -501,12 +411,15 @@ void MockStorage::buildExecFromDeltaMerge(
         column_names = getColumnNamesForDeltaMergeRead(table_schema_for_delta_merge[table_id], scan_column_infos);
     if (filter_conditions && filter_conditions->hasValue())
     {
-        const auto enable_multi_stage_late_materialization = shouldEnableMultiStageLateMaterializationForMockDeltaMerge(
+        auto log = Logger::get("test for late materialization");
+        const auto enable_multi_stage_late_materialization = shouldEnableMultiStageLateMaterialization(
             context,
             keep_order,
-            filter_conditions,
+            is_fast_scan,
+            *filter_conditions,
             effective_pushed_down_filters,
-            scan_column_infos);
+            scan_column_infos,
+            log);
         DM::MultiStageLateMaterializationRuntimeStatsPtr multi_stage_late_materialization_runtime_stats;
         if (enable_multi_stage_late_materialization)
         {
@@ -567,7 +480,6 @@ void MockStorage::buildExecFromDeltaMerge(
 
         // Not using `auto [before_where, filter_column_name, project_after_where]` just to make the compiler happy.
         auto build_ret = analyzer.buildPushDownFilter(filter_conditions->conditions, true);
-        auto log = Logger::get("test for late materialization");
         auto input_header = group_builder.getCurrentHeader();
         group_builder.transform([&](auto & builder) {
             builder.appendTransformOp(std::make_unique<FilterTransformOp>(

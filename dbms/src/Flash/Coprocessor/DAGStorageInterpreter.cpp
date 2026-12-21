@@ -421,7 +421,14 @@ void DAGStorageInterpreter::execute(PipelineExecutorContext & exec_context, Pipe
 {
     // `prepare` builds `may_need_add_cast_column` for TableScan post casts. Compute the multi-stage flag before
     // that so pushed-down filter columns are not skipped when multi-stage late materialization outputs raw columns.
-    enable_multi_stage_late_materialization = shouldEnableMultiStageLateMaterialization();
+    enable_multi_stage_late_materialization = shouldEnableMultiStageLateMaterialization(
+        context,
+        table_scan.keepOrder(),
+        table_scan.isFastScan(),
+        filter_conditions,
+        table_scan.getPushedDownFilters(),
+        table_scan.getColumns(),
+        log);
     prepare(); // learner read
 
     return executeImpl(exec_context, group_builder);
@@ -1069,6 +1076,8 @@ std::unordered_map<TableID, SelectQueryInfo> DAGStorageInterpreter::generateSele
             std::shared_ptr<std::atomic<UInt64>>(
                 multi_stage_late_materialization_runtime_stats,
                 &multi_stage_late_materialization_runtime_stats->stage0_output_rows));
+        // Selection reports the rows emitted after local TopN pruning. ScanContext also tracks
+        // residual_filter_selected_rows separately for the predicate-only count.
         dagContext().setExecutorRowsOverride(
             filter_conditions.executor_id,
             std::shared_ptr<std::atomic<UInt64>>(
@@ -1798,120 +1807,13 @@ std::pair<Names, std::vector<UInt8>> DAGStorageInterpreter::getColumnsForTableSc
         required_columns_tmp.emplace_back(std::move(name));
     }
 
-    // Get the columns that may need to add extra cast.
-    std::unordered_set<ColumnID> filter_col_id_set;
-    // In multi-stage late materialization, storage outputs raw columns from stage1/final-rest streams.
-    // Stage0/residual extra casts are only used for predicate evaluation, so final output casts still belong here.
-    if (!enable_multi_stage_late_materialization)
-    {
-        for (const auto & expr : table_scan.getPushedDownFilters())
-            getColumnIDsFromExpr(expr, table_scan.getColumns(), filter_col_id_set);
-        if (unlikely(context.getSettingsRef().force_push_down_all_filters_to_scan))
-        {
-            for (const auto & expr : filter_conditions.conditions)
-                getColumnIDsFromExpr(expr, table_scan.getColumns(), filter_col_id_set);
-        }
-    }
-    std::vector<UInt8> may_need_add_cast_column_tmp;
-    may_need_add_cast_column_tmp.reserve(table_scan.getColumnSize());
-    // In the normal late materialization path, filter columns already carry casted values from the storage filter stream.
-    // In the multi-stage path, filter_col_id_set stays empty so final output casts can still be applied after TableScan.
-    for (const auto & col : table_scan.getColumns())
-        may_need_add_cast_column_tmp.push_back(
-            !col.hasGeneratedColumnFlag() && !filter_col_id_set.contains(col.id) && col.id != -1);
-
+    auto may_need_add_cast_column_tmp = getMayNeedAddCastColumnAfterTableScan(
+        table_scan.getColumns(),
+        table_scan.getPushedDownFilters(),
+        &filter_conditions,
+        context,
+        enable_multi_stage_late_materialization);
     return {required_columns_tmp, may_need_add_cast_column_tmp};
-}
-
-bool DAGStorageInterpreter::shouldEnableMultiStageLateMaterialization() const
-{
-    if (context.getSettingsRef().dt_enable_multi_stage_late_materialization == 0)
-        return false;
-
-    auto disable = [&](const String & reason) {
-        LOG_DEBUG(log, "Disable multi-stage late materialization, reason={}", reason);
-        return false;
-    };
-
-    if (!filter_conditions.hasValue())
-        return disable("no residual filter conditions");
-    if (filter_conditions.conditions.empty())
-        return disable("empty residual filter conditions");
-    if (table_scan.getPushedDownFilters().empty())
-        return disable("no stage0 pushed down filters");
-    if (context.getSettingsRef().force_push_down_all_filters_to_scan)
-        return disable("force_push_down_all_filters_to_scan is enabled");
-    if (!context.getSettingsRef().dt_enable_bitmap_filter)
-        return disable("dt_enable_bitmap_filter is disabled");
-    if (table_scan.keepOrder())
-        return disable("keep_order is true");
-    if (table_scan.isFastScan())
-        return disable("fast scan is enabled");
-    if (!generated_column_infos.empty())
-        return disable("generated columns are present");
-
-    std::unordered_set<ColumnID> stage0_filter_col_id_set;
-    for (const auto & expr : table_scan.getPushedDownFilters())
-        getColumnIDsFromExpr(expr, table_scan.getColumns(), stage0_filter_col_id_set);
-
-    bool stage0_filter_covers_all_scan_columns = true;
-    for (const auto & col : table_scan.getColumns())
-    {
-        if (col.id == MutSup::extra_table_id_col_id)
-            continue;
-        if (!stage0_filter_col_id_set.contains(col.id))
-        {
-            stage0_filter_covers_all_scan_columns = false;
-            break;
-        }
-    }
-    if (stage0_filter_covers_all_scan_columns)
-    {
-        return disable(fmt::format(
-            "stage0 pushed filters cover all table scan columns, stage0_filter_col_cnt={}, table_scan_col_cnt={}",
-            stage0_filter_col_id_set.size(),
-            table_scan.getColumnSize()));
-    }
-
-    std::unordered_set<ColumnID> stage1_filter_col_id_set;
-    for (const auto & expr : filter_conditions.conditions)
-        getColumnIDsFromExpr(expr, table_scan.getColumns(), stage1_filter_col_id_set);
-    if (stage1_filter_col_id_set.contains(MutSup::extra_table_id_col_id))
-        return disable("residual filters reference extra table id column");
-
-    const auto stage1_filter_col_cnt = stage1_filter_col_id_set.size();
-    if (stage1_filter_col_cnt == 0)
-        return disable("residual filters do not reference real columns");
-    if (stage1_filter_col_cnt > 10)
-        return disable(fmt::format("too many stage1 filter columns: {}", stage1_filter_col_cnt));
-
-    size_t final_rest_col_cnt = 0;
-    for (const auto & col : table_scan.getColumns())
-    {
-        if (col.hasGeneratedColumnFlag())
-            return disable("generated columns are present in table scan");
-        if (col.id == MutSup::extra_table_id_col_id)
-            continue;
-        if (!stage1_filter_col_id_set.contains(col.id))
-            ++final_rest_col_cnt;
-    }
-
-    if (final_rest_col_cnt < 10)
-        return disable(fmt::format("too few final rest columns: {}", final_rest_col_cnt));
-    if (final_rest_col_cnt < 2 * stage1_filter_col_cnt)
-    {
-        return disable(fmt::format(
-            "final rest columns are not wide enough, final_rest_col_cnt={}, stage1_filter_col_cnt={}",
-            final_rest_col_cnt,
-            stage1_filter_col_cnt));
-    }
-
-    LOG_DEBUG(
-        log,
-        "Enable multi-stage late materialization, stage1_filter_col_cnt={} final_rest_col_cnt={}",
-        stage1_filter_col_cnt,
-        final_rest_col_cnt);
-    return true;
 }
 
 // Build remote requests from `region_retry_from_local_region` and `table_regions_info.remote_regions`

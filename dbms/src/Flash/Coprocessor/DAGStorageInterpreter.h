@@ -129,8 +129,6 @@ private:
 
     void prepare();
 
-    bool shouldEnableMultiStageLateMaterialization() const;
-
     void executeImpl(DAGPipeline & pipeline);
 
     void executeImpl(PipelineExecutorContext & exec_context, PipelineExecGroupBuilder & group_builder);

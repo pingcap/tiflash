@@ -44,11 +44,7 @@ public:
         const String & req_id,
         const Block & sample_block_,
         const BlockInputStreams & mock_streams_,
-        Int64 table_id_,
-        bool keep_order_,
-        const std::vector<Int32> & runtime_filter_ids_,
-        const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters_,
-        const TiDB::ColumnInfos & table_scan_columns_,
+        const TiDBTableScan & table_scan,
         bool use_table_scan_columns_for_delta_merge_);
 
     void finalizeImpl(const Names & parent_require) override;
@@ -92,6 +88,7 @@ private:
     const Int64 table_id;
 
     const bool keep_order;
+    const bool is_fast_scan;
 
     std::vector<Int32> runtime_filter_ids;
 
