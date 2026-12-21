@@ -15,9 +15,13 @@
 # Nearby decimal keys differ only at the last fractional digit.
 mysql> drop table if exists test.fts_ci_decimal;
 mysql> create table test.fts_ci_decimal (pk decimal(20,4) primary key clustered, body text, fulltext index ft(body));
-mysql> insert into test.fts_ci_decimal values (-1234567890123456.0001,'needle'), (0,'other'), (1234567890123456.0001,'needle'), (1234567890123456.0002,'needle');
 
 func> wait_table test fts_ci_decimal
+func> fts_state pause fts_ci_decimal
+mysql> insert into test.fts_ci_decimal values (-1234567890123456.0001,'needle'), (0,'other'), (1234567890123456.0001,'needle'), (1234567890123456.0002,'needle');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_decimal "pk=1234567890123456.0002" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select pk from test.fts_ci_decimal where fts_match_word('needle', body) order by pk;
 pk
@@ -29,18 +33,30 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select pk from test.ft
 pk
 1234567890123456.0002
 
+func> fts_state check {phase} fts_ci_decimal "pk=1234567890123456.0002" body
+endfor>
+func> fts_state resume
+
 mysql> drop table test.fts_ci_decimal;
 
 # A fixed-length key loses CHAR padding but retains its original case and accents.
 mysql> drop table if exists test.fts_ci_char;
 mysql> create table test.fts_ci_char (pk char(12) collate utf8mb4_unicode_ci primary key clustered, body text, fulltext index ft(body));
-mysql> insert into test.fts_ci_char values ('Café  ','needle'), ('Team','needle'), ('Other','other');
 
 func> wait_table test fts_ci_char
+func> fts_state pause fts_ci_char
+mysql> insert into test.fts_ci_char values ('Café  ','needle'), ('Team','needle'), ('Other','other');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_char "pk='CAFE'" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select hex(pk) as original_bytes from test.fts_ci_char where fts_match_word('needle', body) and pk='CAFE';
 original_bytes
 436166C3A9
+
+func> fts_state check {phase} fts_ci_char "pk='CAFE'" body
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_char;
 
@@ -55,10 +71,17 @@ mysql> alter table test.fts_ci_binary add fulltext index ft(title, body);
 
 func> wait_table test fts_ci_binary
 
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_binary "hex(id)='004100000000'" body
+
 mysql> set session tidb_isolation_read_engines='tiflash';
     select hex(id) as key_hex from test.fts_ci_binary where fts_match_word('needle', body, title) order by id;
 key_hex
 004100000000
 410042000000
+
+func> fts_state check {phase} fts_ci_binary "hex(id)='004100000000'" body
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_binary;

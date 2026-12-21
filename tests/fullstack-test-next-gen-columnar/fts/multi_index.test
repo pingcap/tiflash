@@ -15,9 +15,13 @@
 # Independent title and body indexes must stay isolated during updates and index rebuilds.
 mysql> drop table if exists test.fts_ci_multi_index;
 mysql> create table test.fts_ci_multi_index (id int primary key, title text, body text, fulltext index ft_title(title), fulltext index ft_body(body));
-mysql> insert into test.fts_ci_multi_index values (1,'apple','pear'), (2,'pear','apple'), (3,'apple','apple');
 
 func> wait_table test fts_ci_multi_index
+func> fts_state pause fts_ci_multi_index
+mysql> insert into test.fts_ci_multi_index values (1,'apple','pear'), (2,'pear','apple'), (3,'apple','apple');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_multi_index "id=3" title body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_multi_index force index(ft_title) where fts_match_word('apple', title);
 +----+
@@ -39,6 +43,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 mysql> set session tidb_isolation_read_engines='tiflash';
     select /*+ IGNORE_INDEX(fts_ci_multi_index, ft_body) */ id from test.fts_ci_multi_index where fts_match_word('apple', body);
 {#REGEXP}^ERROR 1221 .*matching .*full-text index.*
+
+func> fts_state check {phase} fts_ci_multi_index "id=3" title body
+endfor>
+func> fts_state resume
 
 mysql> update test.fts_ci_multi_index set title='pear' where id=1;
 

@@ -17,13 +17,17 @@ mysql> drop table if exists test.fts_ci_projection;
 mysql> create table test.fts_ci_projection (
     id int primary key, body text, doc json, raw_data blob, tags set('red','green','blue'), flags bit(9),
     embedding vector(3), fulltext index ft(body));
+
+func> wait_table test fts_ci_projection
+func> fts_state pause fts_ci_projection
 mysql> insert into test.fts_ci_projection values
     (1,'needle',json_object('city','杭州'),x'00FF4100','blue,red',b'100000001','[1,2,3]'),
     (2,'other',json_object('city','北京'),x'42','green',b'1','[4,5,6]'),
     (3,'needle',null,null,null,null,null),
     (4,'needle',json_object('city',''),x'','',b'0','[0,0,0]');
 
-func> wait_table test fts_ci_projection
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_projection "id=3" body
 
 mysql> set session tidb_isolation_read_engines='tiflash';
     select id, hex(json_unquote(json_extract(doc,'$.city'))) as city, hex(raw_data) as bytes_hex,
@@ -32,5 +36,9 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 {#REGEXP}^1\tE69DADE5B79E\t00FF4100\t5\t257\t\[1,2,3\]$
 {#REGEXP}^3\tNULL\tNULL\tNULL\tNULL\tNULL$
 {#REGEXP}^4\t\t\t0\t0\t\[0,0,0\]$
+
+func> fts_state check {phase} fts_ci_projection "id=3" body
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_projection;

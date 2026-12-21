@@ -15,9 +15,10 @@
 # Smoke test for mixed columnar and FTS reads across commits and primary key reuse.
 mysql> drop table if exists test.fts_ci_snapshot;
 mysql> create table test.fts_ci_snapshot (id bigint primary key clustered, body text, payload int, fulltext index ft(body));
-mysql> insert into test.fts_ci_snapshot values (1,'needle',10), (2,'other',20), (3,'needle',30);
 
 func> wait_table test fts_ci_snapshot
+func> fts_state pause fts_ci_snapshot
+mysql> insert into test.fts_ci_snapshot values (1,'needle',10), (2,'other',20), (3,'needle',30);
 
 mysql> set session tidb_isolation_read_engines='tiflash';
     select 'scan' as src, id, payload from test.fts_ci_snapshot where id between 1 and 2;
@@ -54,6 +55,9 @@ mysql> begin;
     insert into test.fts_ci_snapshot values (1,'needle',12);
     commit;
 
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_snapshot "id=1" body
+
 mysql> set session tidb_isolation_read_engines='tiflash';
     select 'scan' as src, id, payload from test.fts_ci_snapshot where id between 1 and 2 union all select 'fts' as src, id, payload from test.fts_ci_snapshot where fts_match_word('needle', body) and id=1;
 +------+----+---------+
@@ -63,6 +67,16 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 | scan | 2  | 20      |
 | fts  | 1  | 12      |
 +------+----+---------+
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id, payload from test.fts_ci_snapshot where fts_match_word('needle', body) order by id;
+{#REGEXP}^id\tpayload$
+{#REGEXP}^1\t12$
+{#REGEXP}^3\t30$
+
+func> fts_state check {phase} fts_ci_snapshot "id=1" body
+endfor>
+func> fts_state resume
 
 # Pin a timestamp before an update, delete and insert in the same commit.
 # Keep all reads in this client so the snapshot variable and session settings survive.

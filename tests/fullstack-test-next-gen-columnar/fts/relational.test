@@ -13,13 +13,21 @@
 # limitations under the License.
 
 # Check the multiplicity of full-text hits through a join, grouping and set operations.
+mysql> drop view if exists test.fts_ci_red_docs;
 mysql> drop table if exists test.fts_ci_docs, test.fts_ci_links;
 mysql> create table test.fts_ci_docs (id int primary key, body text, fulltext index ft(body));
 mysql> create table test.fts_ci_links (id int primary key, doc int, category int, body text, fulltext index ft(body));
+mysql> create view test.fts_ci_red_docs as select id from test.fts_ci_docs where fts_match_word('red', body);
+
+# Finish DDL before the first write so Region splits cannot flush either table during a pass.
+func> wait_table test fts_ci_docs fts_ci_links
+func> fts_state pause fts_ci_docs fts_ci_links
 mysql> insert into test.fts_ci_docs values (1,'red'), (2,'red blue'), (3,'blue'), (4,'red');
 mysql> insert into test.fts_ci_links values (1,1,10,'red'), (2,1,20,'blue'), (3,2,10,'red'), (4,3,30,'blue');
 
-func> wait_table test fts_ci_docs fts_ci_links
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_docs "id=2" body
+func> fts_state prepare {phase} fts_ci_links "id in (2,3)" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select distinct l.category from test.fts_ci_docs d join test.fts_ci_links l on l.doc=d.id where fts_match_word('red', d.body);
 +----------+
@@ -146,9 +154,6 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from (select
 +----+
 
 # Keep the full-text predicate in the view and apply the key filter outside it.
-mysql> drop view if exists test.fts_ci_red_docs;
-mysql> create view test.fts_ci_red_docs as select id from test.fts_ci_docs where fts_match_word('red', body);
-
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_red_docs where id>1;
 +----+
 | id |
@@ -156,8 +161,6 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 2  |
 | 4  |
 +----+
-
-mysql> drop view test.fts_ci_red_docs;
 
 # Two scans of the same table must retain independent search terms.
 mysql> set session tidb_isolation_read_engines='tiflash';
@@ -169,4 +172,10 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 | 2      | 3       |
 +--------+---------+
 
+func> fts_state check {phase} fts_ci_docs "id=2" body
+func> fts_state check {phase} fts_ci_links "id in (2,3)" body
+endfor>
+func> fts_state resume
+
+mysql> drop view test.fts_ci_red_docs;
 mysql> drop table test.fts_ci_docs, test.fts_ci_links;

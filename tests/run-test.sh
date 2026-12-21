@@ -20,6 +20,22 @@ function wait_table()
 }
 export -f wait_table
 
+function fts_state()
+{
+	${PY} fullstack-test-next-gen-columnar/fts/index_state.py "$@"
+}
+export -f fts_state
+
+# The FTS build switch is shared by all Regions on the test store. Restore
+# its original value even when the runner fails a match or hits its timeout.
+function run_fts_file()
+(
+	local previous
+	previous=$(fts_state enable "$4") || exit 1
+	trap 'fts_state restore "$previous" "$4" || exit 1' EXIT
+	${PY} run-test.py "$@"
+)
+
 function get_elapse_s()
 {
 	# time format:$(date +"%s.%N"), such as 1662367015.453429263
@@ -66,7 +82,9 @@ function run_file()
 
 	echo "$path: Running"
 	start_time=$(date +"%s.%N")
-	if [ "$ext" == "test" ]; then
+	if [[ "/$path" == */fullstack-test-next-gen-columnar/fts/*.test ]]; then
+		run_fts_file "$dbc" "$path" "$fuzz" "$mysql_client" "$verbose" || ret=$?
+	elif [ "$ext" == "test" ]; then
 		${PY} run-test.py "$dbc" "$path" "$fuzz" "$mysql_client" "$verbose" || ret=$?
 	else
 		if [ "$ext" == "visual" ]; then

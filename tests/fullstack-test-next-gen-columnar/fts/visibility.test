@@ -15,9 +15,13 @@
 # OR must return a handle only once, even when both terms match.
 mysql> drop table if exists test.fts_ci_visibility;
 mysql> create table test.fts_ci_visibility (id int primary key, title text, body text, payload int, fulltext index ft(title, body));
-mysql> insert into test.fts_ci_visibility values (1,'apple','pear',10), (2,'pear','banana',20), (3,'apple','banana',30);
 
 func> wait_table test fts_ci_visibility
+func> fts_state pause fts_ci_visibility
+mysql> insert into test.fts_ci_visibility values (1,'apple','pear',10), (2,'pear','banana',20), (3,'apple','banana',30);
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_visibility "id=3" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_visibility where fts_match_word('apple', title, body) or fts_match_word('banana', title, body);
 +----+
@@ -71,6 +75,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 2  |
 | 3  |
 +----+
+
+func> fts_state check {phase} fts_ci_visibility "id=3" body
+endfor>
+func> fts_state resume
 
 mysql> begin; insert into test.fts_ci_visibility values (4,'apple','banana',40); commit;
 

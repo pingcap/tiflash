@@ -18,13 +18,17 @@ mysql> create table test.fts_ci_files (
     id int primary key, title text, body text, path varchar(128) collate utf8mb4_bin, ext varchar(8) collate utf8mb4_bin,
     fulltext index ft(title with (standard), body with (ngram(min_gram=3,max_gram=3)),
     path with (path_hierarchy(delimiter='/')), ext with (exact)));
+
+func> wait_table test fts_ci_files
+func> fts_state pause fts_ci_files
 mysql> insert into test.fts_ci_files values
     (1,'parser','compiler','/src/parser/a.go','go'),
     (2,'parser','compiler','/src2/b.rs','rs'),
     (3,'parser','notes','/src/c.txt','txt'),
     (4,'other','compiler','/src/d.go','go');
 
-func> wait_table test fts_ci_files
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_files "id=1" title "body with parser ngram"
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_files where fts_match_word('parser', title) and path like '/src/%';
 +----+
@@ -50,6 +54,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 2  |
 +----+
 
+func> fts_state check {phase} fts_ci_files "id=1" title "body with parser ngram"
+endfor>
+func> fts_state resume
+
 # Move a matching file across the directory boundary without changing its text.
 mysql> update test.fts_ci_files set path='/src2/a.go' where id=1;
 
@@ -73,9 +81,13 @@ mysql> drop table test.fts_ci_files;
 # TiFlash #11057: One physical index holds two analyzers for body followed by an EXACT field.
 mysql> drop table if exists test.fts_ci_dual;
 mysql> create table test.fts_ci_dual (id int primary key, body text, tenant int, fulltext index ft(body with (standard, ngram(min_gram=2,max_gram=2)), tenant with (exact)));
-mysql> insert into test.fts_ci_dual values (1,'storage',1), (2,'ora',1), (3,'storage',2);
 
 func> wait_table test fts_ci_dual
+func> fts_state pause fts_ci_dual
+mysql> insert into test.fts_ci_dual values (1,'storage',1), (2,'ora',1), (3,'storage',2);
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_dual "id=2" "body with parser standard" "body with parser ngram"
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_dual where fts_match_word('ora', body with parser standard) and tenant=1;
 +----+
@@ -91,5 +103,9 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 1  |
 | 2  |
 +----+
+
+func> fts_state check {phase} fts_ci_dual "id=2" "body with parser standard" "body with parser ngram"
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_dual;

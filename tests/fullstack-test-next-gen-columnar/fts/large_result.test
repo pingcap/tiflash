@@ -15,13 +15,17 @@
 # More than 65,536 matches in one table. Generate 70,000 consecutive keys with a cross join.
 mysql> drop table if exists test.fts_ci_large;
 mysql> create table test.fts_ci_large (id bigint primary key clustered, body text, payload text, fulltext index ft(body));
+
+func> wait_table test fts_ci_large
+func> fts_state pause fts_ci_large
 mysql> insert into test.fts_ci_large
     (id, body, payload) with recursive seq(n) as (select 1 union all select n+1 from seq where n<1000) select k,
     'needle', case when k in (8192,65536) then null when k in (8193,65537) then repeat('数据',512) else concat('row',k) end from
     (select (a.n-1)*1000+b.n as k from seq a cross join seq b where a.n<=70) as ids;
 mysql> insert into test.fts_ci_large values (70001,'other','excluded');
 
-func> wait_table test fts_ci_large
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_large "id=65537" body
 
 # Check handle multiplicity and the association between each handle and its non-indexed payload.
 mysql> set session tidb_isolation_read_engines='tiflash';
@@ -51,5 +55,9 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 +-------+----------+---------+
 | 65537 | 4464     | 70000   |
 +-------+----------+---------+
+
+func> fts_state check {phase} fts_ci_large "id=65537" body
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_large;

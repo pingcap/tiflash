@@ -23,6 +23,9 @@ mysql> alter table test.fts_ci_date add fulltext index ft(body);
 
 func> wait_table test fts_ci_date
 
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_date "id='2024-02-29'" body
+
 mysql> set session tidb_isolation_read_engines='tiflash'; select id as pk from test.fts_ci_date where fts_match_word('needle', body);
 +------------+
 | pk         |
@@ -30,6 +33,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id as pk from t
 | 2024-02-29 |
 | 2024-03-01 |
 +------------+
+
+func> fts_state check {phase} fts_ci_date "id='2024-02-29'" body
+endfor>
+func> fts_state resume
 
 mysql> update test.fts_ci_date set body='replacement' where id='2024-02-29';
 
@@ -59,6 +66,9 @@ mysql> alter table test.fts_ci_datetime add fulltext index ft(body);
 
 func> wait_table test fts_ci_datetime
 
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_datetime "microsecond(id)=123456" body
+
 mysql> set session tidb_isolation_read_engines='tiflash'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_datetime where fts_match_word('needle', body);
 +----------------------------+
 | pk                         |
@@ -66,6 +76,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select replace(cast(id
 | 2024-02-29T23:59:59.123456 |
 | 2024-02-29T23:59:59.123457 |
 +----------------------------+
+
+func> fts_state check {phase} fts_ci_datetime "microsecond(id)=123456" body
+endfor>
+func> fts_state resume
 
 mysql> update test.fts_ci_datetime set body='replacement' where id='2024-02-29 23:59:59.123456';
 
@@ -95,6 +109,9 @@ mysql> alter table test.fts_ci_timestamp add fulltext index ft(body);
 
 func> wait_table test fts_ci_timestamp
 
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_timestamp "microsecond(id)=999999" body
+
 mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00'; select replace(cast(id as char),' ','T') as pk from test.fts_ci_timestamp where fts_match_word('needle', body);
 +----------------------------+
 | pk                         |
@@ -102,6 +119,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00'
 | 2024-02-29T23:59:59.999999 |
 | 2024-03-01T00:00:00.000000 |
 +----------------------------+
+
+func> fts_state check {phase} fts_ci_timestamp "microsecond(id)=999999" body
+endfor>
+func> fts_state resume
 
 mysql> set time_zone='+00:00'; update test.fts_ci_timestamp set body='replacement' where id='2024-02-29 23:59:59.999999';
 

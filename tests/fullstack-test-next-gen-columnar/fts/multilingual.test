@@ -17,9 +17,13 @@ mysql> drop table if exists test.fts_ci_languages;
 mysql> create table test.fts_ci_languages (id int primary key, body text,
     fulltext index ft_words(body) with parser multilingual,
     fulltext index ft_grams(body) with parser ngram(min_gram=2,max_gram=2));
-mysql> insert into test.fts_ci_languages values (1,'数据库 database'), (2,'日本語の検索'), (3,'한국어 검색'), (4,'MixedCase English'), (5,'case');
 
 func> wait_table test fts_ci_languages
+func> fts_state pause fts_ci_languages
+mysql> insert into test.fts_ci_languages values (1,'数据库 database'), (2,'日本語の検索'), (3,'한국어 검색'), (4,'MixedCase English'), (5,'case');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_languages "id=5" "body with parser multilingual" "body with parser ngram"
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_languages where fts_match_word('数据库', body with parser multilingual);
 +----+
@@ -63,5 +67,9 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 4  |
 | 5  |
 +----+
+
+func> fts_state check {phase} fts_ci_languages "id=5" "body with parser multilingual" "body with parser ngram"
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_languages;

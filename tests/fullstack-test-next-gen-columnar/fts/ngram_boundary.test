@@ -19,9 +19,13 @@ mysql> create table test.fts_ci_boundary (
     fulltext index ft_chars(chars) with parser ngram(min_gram=2,max_gram=2,granularity='char'),
     fulltext index ft_words(words) with parser ngram(min_gram=2,max_gram=5,granularity='word'),
     fulltext index ft_mixed(mixed) with parser ngram(min_gram=3,max_gram=3,lower_case=false));
-mysql> insert into test.fts_ci_boundary values (1,'abc-def','abc-def','DataBase'), (2,'hello world','hello world','database'), (3,'🙂数据🙂','🙂数据🙂',NULL), (4,'abcdef','abcdef',NULL);
 
 func> wait_table test fts_ci_boundary
+func> fts_state pause fts_ci_boundary
+mysql> insert into test.fts_ci_boundary values (1,'abc-def','abc-def','DataBase'), (2,'hello world','hello world','database'), (3,'🙂数据🙂','🙂数据🙂',NULL), (4,'abcdef','abcdef',NULL);
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_boundary "id=1" chars words mixed
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('c-d', chars);
 +----+
@@ -97,6 +101,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 +----+
 | 2  |
 +----+
+
+func> fts_state check {phase} fts_ci_boundary "id=1" chars words mixed
+endfor>
+func> fts_state resume
 
 # Require every bigram of abcd. Partial matches must not enter the ranking.
 mysql> insert into test.fts_ci_boundary (id, chars) values

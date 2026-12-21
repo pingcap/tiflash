@@ -23,6 +23,9 @@ mysql> alter table test.fts_ci_uint add fulltext index ft(title, body);
 
 func> wait_table test fts_ci_uint
 
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_uint "id=9223372036854775808" body
+
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_uint where fts_match_word('security', title, body);
 +----------------------+
 | id                   |
@@ -39,6 +42,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id, title from 
 | 9223372036854775808  | database |
 | 18446744073709551615 | security |
 +----------------------+----------+
+
+func> fts_state check {phase} fts_ci_uint "id=9223372036854775808" body
+endfor>
+func> fts_state resume
 
 mysql> update test.fts_ci_uint set body='replacement' where id=9223372036854775808;
 
@@ -64,7 +71,11 @@ mysql> drop table if exists test.fts_ci_rowid;
 mysql> create table test.fts_ci_rowid (body text, marker int unique, fulltext index ft(body));
 
 func> wait_table test fts_ci_rowid
+func> fts_state pause fts_ci_rowid
 mysql> set tidb_opt_write_row_id=1; insert into test.fts_ci_rowid (_tidb_rowid,body,marker) values (10,'needle',1), (20,'other',2), (30,'needle',3), (40,'needle',4);
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_rowid "marker=3" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select _tidb_rowid, marker from test.fts_ci_rowid where fts_match_word('needle', body) and _tidb_rowid between 20 and 30;
 +-------------+--------+
@@ -91,14 +102,22 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 hits
 0
 
+func> fts_state check {phase} fts_ci_rowid "marker=3" body
+endfor>
+func> fts_state resume
+
 mysql> drop table test.fts_ci_rowid;
 
 # TiFlash #10852: Check both endpoints of the signed handle range.
 mysql> drop table if exists test.fts_ci_signed;
 mysql> create table test.fts_ci_signed (id bigint primary key clustered, a int, b int as (a+1) virtual, body text, fulltext index ft(body));
-mysql> insert into test.fts_ci_signed values (-9223372036854775808,4,default,'needle'), (0,8,default,'other'), (9223372036854775807,10,default,'needle');
 
 func> wait_table test fts_ci_signed
+func> fts_state pause fts_ci_signed
+mysql> insert into test.fts_ci_signed values (-9223372036854775808,4,default,'needle'), (0,8,default,'other'), (9223372036854775807,10,default,'needle');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_signed "id=9223372036854775807" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_signed where fts_match_word('needle', body);
 +----------------------+
@@ -123,5 +142,9 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select a, b from test.
 | 4  | 5  |
 | 10 | 11 |
 +----+----+
+
+func> fts_state check {phase} fts_ci_signed "id=9223372036854775807" body
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_signed;
