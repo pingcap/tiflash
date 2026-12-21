@@ -1,0 +1,211 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# EXACT filters must preserve numeric boundaries and distinguish zero from NULL.
+mysql> drop table if exists test.fts_ci_exact;
+mysql> create table test.fts_ci_exact (
+    id int primary key, body text, i bigint, u bigint unsigned, flag boolean, b bit(1), f double, e enum('red','blue'),
+    ts timestamp null, dt datetime, yr year, d date, tm time,
+    fulltext index ft(body with (standard), i with (exact), u with (exact),
+    flag with (exact), b with (exact), f with (exact), e with (exact), ts with (exact), dt with (exact),
+    yr with (exact), d with (exact), tm with (exact)));
+mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, i, u, flag, b, f, e, ts, dt) values
+    (1,'needle',-9223372036854775808,18446744073709551615,true,b'1',1.5,'red','2024-02-29 23:30:00','2024-02-29 23:30:00'),
+    (2,'needle',0,0,false,b'0',0,'blue','2024-03-01 07:30:00','2024-03-01 07:30:00'),
+    (3,'other',0,0,true,b'1',1.5,'red','2024-02-29 23:30:00','2024-02-29 23:30:00'),
+    (4,'needle',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+
+func> wait_table test fts_ci_exact
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_exact where fts_match_word('needle', body) and i=-9223372036854775808;
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_exact where fts_match_word('needle', body) and u=18446744073709551615;
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_exact where fts_match_word('needle', body) and i=0 and u=0 and flag=false;
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_exact where fts_match_word('needle', body) and flag=true and b=b'1';
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_exact where fts_match_word('needle', body) and f=1.5 and e='red';
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_exact where fts_match_word('needle', body) and u is null;
++----+
+| id |
++----+
+| 4  |
++----+
+
+# The same wall time crosses midnight for TIMESTAMP but stays literal for DATETIME.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00'; select id from test.fts_ci_exact where fts_match_word('needle', body) and ts='2024-03-01 07:30:00';
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+08:00'; select id from test.fts_ci_exact where fts_match_word('needle', body) and ts='2024-03-01 07:30:00';
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+08:00'; select id from test.fts_ci_exact where fts_match_word('needle', body) and dt='2024-03-01 07:30:00';
++----+
+| id |
++----+
+| 2  |
++----+
+
+# Los Angeles skips from 01:59 to 03:00 on March 10. DATE and TIME stay literal.
+mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, ts, yr, d, tm) values
+    (5,'spring','2024-03-10 09:30:00',2024,'2024-03-10','09:30:00'),
+    (6,'spring','2024-03-10 10:30:00',2023,'2024-03-11','10:30:00'),
+    (7,'other','2024-03-10 10:30:00',2024,'2024-03-10','09:30:00');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and ts='2024-03-10 01:30:00';
++----+
+| id |
++----+
+| 5  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and ts='2024-03-10 03:30:00';
++----+
+| id |
++----+
+| 6  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and yr=2024;
++----+
+| id |
++----+
+| 5  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and d='2024-03-10';
++----+
+| id |
++----+
+| 5  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and tm='10:30:00';
++----+
+| id |
++----+
+| 6  |
++----+
+
+# Two distinct UTC instants map to the same local hour when daylight saving ends.
+mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, ts) values
+    (8,'autumn','2024-11-03 08:30:00'), (9,'autumn','2024-11-03 09:30:00'),
+    (10,'other','2024-11-03 09:30:00'), (11,'autumn','2024-11-03 10:30:00');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles';
+    select id, hour(ts) as local_hour, minute(ts) as local_minute from test.fts_ci_exact where fts_match_word('autumn', body) and ts>='2024-11-03 00:30:00' and ts<'2024-11-03 02:00:00';
++----+------------+--------------+
+| id | local_hour | local_minute |
++----+------------+--------------+
+| 8  | 1          | 30           |
+| 9  | 1          | 30           |
++----+------------+--------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00';
+    select id from test.fts_ci_exact where fts_match_word('autumn', body) and ts='2024-11-03 09:30:00';
+id
+9
+
+mysql> drop table test.fts_ci_exact;
+
+# TiFlash #11456: Exercise out-of-range constants with FTS and EXACT filters.
+mysql> drop table if exists test.fts_ci_tinyint;
+mysql> create table test.fts_ci_tinyint (id int primary key, body text, a tinyint, u tinyint unsigned, fulltext index ft(body with (standard), a with (exact), u with (exact)));
+mysql> insert into test.fts_ci_tinyint values (1,'needle',-128,0), (2,'needle',0,1), (3,'needle',127,255), (4,'needle',null,null), (5,'other',127,2);
+
+func> wait_table test fts_ci_tinyint
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tinyint where fts_match_word('needle', body) and a<128;
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 3  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tinyint where fts_match_word('needle', body) and u not in (1,256);
++----+
+| id |
++----+
+| 1  |
+| 3  |
++----+
+
+mysql> drop table test.fts_ci_tinyint;
+
+# Combine exact string and single-precision filters. Empty and NULL tags must remain distinct.
+mysql> drop table if exists test.fts_ci_tags;
+mysql> create table test.fts_ci_tags (
+    id int primary key, body text, tag varchar(16) collate utf8mb4_bin, weight float,
+    fulltext index ft(body with (standard), tag with (exact), weight with (exact)));
+mysql> insert into test.fts_ci_tags values
+    (1,'needle','A',1.25), (2,'needle','a',-0.5), (3,'needle','',1.25),
+    (4,'needle',null,1.25), (5,'other','A',1.25), (6,'needle','B',1.25);
+
+func> wait_table test fts_ci_tags
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tags where fts_match_word('needle', body) and tag in ('A','a') and weight=1.25;
+id
+1
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tags where fts_match_word('needle', body) and tag>='A' and tag<'a' and tag!='B';
+id
+1
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tags where fts_match_word('needle', body) and tag='';
+id
+3
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tags where fts_match_word('needle', body) and tag is null;
+id
+4
+
+mysql> drop table test.fts_ci_tags;

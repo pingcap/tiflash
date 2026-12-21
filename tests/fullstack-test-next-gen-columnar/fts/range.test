@@ -1,0 +1,127 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Backfill unsigned handles on both sides of the signed integer boundary.
+mysql> drop table if exists test.fts_ci_uint;
+mysql> create table test.fts_ci_uint (id bigint unsigned primary key clustered, title text, body text);
+mysql> insert into test.fts_ci_uint values (9223372036854775807,'security','manual'), (9223372036854775808,'database','security'), (9223372036854775809,'other','manual'), (18446744073709551615,'security','guide');
+mysql> alter table test.fts_ci_uint set tiflash replica 1;
+
+func> wait_table test fts_ci_uint
+mysql> alter table test.fts_ci_uint add fulltext index ft(title, body);
+
+func> wait_table test fts_ci_uint
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_uint where fts_match_word('security', title, body);
++----------------------+
+| id                   |
++----------------------+
+| 9223372036854775807  |
+| 9223372036854775808  |
+| 18446744073709551615 |
++----------------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, title from test.fts_ci_uint where id>=9223372036854775808 and fts_match_word('security', body, title);
++----------------------+----------+
+| id                   | title    |
++----------------------+----------+
+| 9223372036854775808  | database |
+| 18446744073709551615 | security |
++----------------------+----------+
+
+mysql> update test.fts_ci_uint set body='replacement' where id=9223372036854775808;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_uint where fts_match_word('security', title, body);
++----------------------+
+| id                   |
++----------------------+
+| 9223372036854775807  |
+| 18446744073709551615 |
++----------------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_uint where fts_match_word('replacement', title, body);
++---------------------+
+| id                  |
++---------------------+
+| 9223372036854775808 |
++---------------------+
+
+mysql> drop table test.fts_ci_uint;
+
+# Use explicit hidden handles so the range boundaries do not depend on the ID allocator.
+mysql> drop table if exists test.fts_ci_rowid;
+mysql> create table test.fts_ci_rowid (body text, marker int unique, fulltext index ft(body));
+
+func> wait_table test fts_ci_rowid
+mysql> set tidb_opt_write_row_id=1; insert into test.fts_ci_rowid (_tidb_rowid,body,marker) values (10,'needle',1), (20,'other',2), (30,'needle',3), (40,'needle',4);
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select _tidb_rowid, marker from test.fts_ci_rowid where fts_match_word('needle', body) and _tidb_rowid between 20 and 30;
++-------------+--------+
+| _tidb_rowid | marker |
++-------------+--------+
+| 30          | 3      |
++-------------+--------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_rowid where fts_match_word('needle', body) and _tidb_rowid<10;
++------+
+| hits |
++------+
+| 0    |
++------+
+
+# Both unique keys exist, but only one of their rows matches the search term.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select _tidb_rowid from test.fts_ci_rowid where marker=3 and fts_match_word('needle', body);
+_tidb_rowid
+30
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_rowid where marker=2 and fts_match_word('needle', body);
+hits
+0
+
+mysql> drop table test.fts_ci_rowid;
+
+# TiFlash #10852: Check both endpoints of the signed handle range.
+mysql> drop table if exists test.fts_ci_signed;
+mysql> create table test.fts_ci_signed (id bigint primary key clustered, a int, b int as (a+1) virtual, body text, fulltext index ft(body));
+mysql> insert into test.fts_ci_signed values (-9223372036854775808,4,default,'needle'), (0,8,default,'other'), (9223372036854775807,10,default,'needle');
+
+func> wait_table test fts_ci_signed
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_signed where fts_match_word('needle', body);
++----------------------+
+| id                   |
++----------------------+
+| -9223372036854775808 |
+| 9223372036854775807  |
++----------------------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_signed where fts_match_word('needle', body) and id>0;
++---------------------+
+| id                  |
++---------------------+
+| 9223372036854775807 |
++---------------------+
+
+# TiFlash #10856: Read a virtual column alongside its base column on both matching rows.
+mysql> set session tidb_isolation_read_engines='tiflash'; select a, b from test.fts_ci_signed where fts_match_word('needle', body);
++----+----+
+| a  | b  |
++----+----+
+| 4  | 5  |
+| 10 | 11 |
++----+----+
+
+mysql> drop table test.fts_ci_signed;

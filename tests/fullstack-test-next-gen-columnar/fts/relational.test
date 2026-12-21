@@ -1,0 +1,172 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Check the multiplicity of full-text hits through a join, grouping and set operations.
+mysql> drop table if exists test.fts_ci_docs, test.fts_ci_links;
+mysql> create table test.fts_ci_docs (id int primary key, body text, fulltext index ft(body));
+mysql> create table test.fts_ci_links (id int primary key, doc int, category int, body text, fulltext index ft(body));
+mysql> insert into test.fts_ci_docs values (1,'red'), (2,'red blue'), (3,'blue'), (4,'red');
+mysql> insert into test.fts_ci_links values (1,1,10,'red'), (2,1,20,'blue'), (3,2,10,'red'), (4,3,30,'blue');
+
+func> wait_table test fts_ci_docs fts_ci_links
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select distinct l.category from test.fts_ci_docs d join test.fts_ci_links l on l.doc=d.id where fts_match_word('red', d.body);
++----------+
+| category |
++----------+
+| 10       |
+| 20       |
++----------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select l.category, count(*) as hits from test.fts_ci_docs d join test.fts_ci_links l on l.doc=d.id where fts_match_word('red', d.body) group by l.category;
++----------+------+
+| category | hits |
++----------+------+
+| 10       | 2    |
+| 20       | 1    |
++----------+------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; with hits as (select id from test.fts_ci_docs where fts_match_word('red', body)) select doc from test.fts_ci_links where doc in (select id from hits) order by doc desc limit 1;
++-----+
+| doc |
++-----+
+| 2   |
++-----+
+
+# Retain unmatched rows when the right side is filtered by FTS.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select d.id, l.id as link_id from test.fts_ci_docs d left join (
+    select id, doc from test.fts_ci_links where fts_match_word('red', body)) l on d.id=l.doc order by d.id;
+{#REGEXP}^id\tlink_id$
+{#REGEXP}^1\t1$
+{#REGEXP}^2\t3$
+{#REGEXP}^3\tNULL$
+{#REGEXP}^4\tNULL$
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_docs where id not in (select doc from test.fts_ci_links where fts_match_word('red', body)) order by id;
+id
+3
+4
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_docs where id in (select min(id) from test.fts_ci_links where fts_match_word('blue', body)) or id=3 order by id;
+id
+2
+3
+
+# Both blue links must contribute to the grand total.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select category, count(*) as hits from test.fts_ci_links where fts_match_word('blue', body) group by category with rollup;
++----------+------+
+| category | hits |
++----------+------+
+| 20       | 1    |
+| 30       | 1    |
+| NULL     | 2    |
++----------+------+
+
+# The two branches share only id 1. UNION ALL must preserve both copies.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) union all select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 1  |
+| 1  |
+| 2  |
+| 3  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) union select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 3  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) intersect select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_docs where fts_match_word('red', body) except select id from test.fts_ci_links where fts_match_word('red', body);
++----+
+| id |
++----+
+| 2  |
+| 4  |
++----+
+
+# Only one branch reads an FTS index. The ordinary branch returns ids 2 and 3.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_docs where fts_match_word('red', body) intersect select id from test.fts_ci_links where id between 2 and 3;
+id
+2
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_docs where fts_match_word('red', body) except select id from test.fts_ci_links where id between 2 and 3 order by id;
+id
+1
+4
+
+# Apply ordering and filtering to the combined result of two searches.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from (select id from test.fts_ci_docs where fts_match_word('red', body) union all select id from test.fts_ci_links where fts_match_word('red', body)) as hits order by id desc limit 2;
++----+
+| id |
++----+
+| 3  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from (select id from test.fts_ci_docs where fts_match_word('red', body) union select id from test.fts_ci_links where fts_match_word('red', body)) as hits where id>=3;
++----+
+| id |
++----+
+| 3  |
+| 4  |
++----+
+
+# Keep the full-text predicate in the view and apply the key filter outside it.
+mysql> drop view if exists test.fts_ci_red_docs;
+mysql> create view test.fts_ci_red_docs as select id from test.fts_ci_docs where fts_match_word('red', body);
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_red_docs where id>1;
++----+
+| id |
++----+
+| 2  |
+| 4  |
++----+
+
+mysql> drop view test.fts_ci_red_docs;
+
+# Two scans of the same table must retain independent search terms.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select a.id as red_id, b.id as blue_id from test.fts_ci_docs a join test.fts_ci_docs b on a.id+1=b.id where fts_match_word('red', a.body) and fts_match_word('blue', b.body);
++--------+---------+
+| red_id | blue_id |
++--------+---------+
+| 1      | 2       |
+| 2      | 3       |
++--------+---------+
+
+mysql> drop table test.fts_ci_docs, test.fts_ci_links;

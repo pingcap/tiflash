@@ -1,0 +1,95 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Combine text search with path and extension filters on the same index.
+mysql> drop table if exists test.fts_ci_files;
+mysql> create table test.fts_ci_files (
+    id int primary key, title text, body text, path varchar(128) collate utf8mb4_bin, ext varchar(8) collate utf8mb4_bin,
+    fulltext index ft(title with (standard), body with (ngram(min_gram=3,max_gram=3)),
+    path with (path_hierarchy(delimiter='/')), ext with (exact)));
+mysql> insert into test.fts_ci_files values
+    (1,'parser','compiler','/src/parser/a.go','go'),
+    (2,'parser','compiler','/src2/b.rs','rs'),
+    (3,'parser','notes','/src/c.txt','txt'),
+    (4,'other','compiler','/src/d.go','go');
+
+func> wait_table test fts_ci_files
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_files where fts_match_word('parser', title) and path like '/src/%';
++----+
+| id |
++----+
+| 1  |
+| 3  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_files where fts_match_word('mpil', body with parser ngram) and path like '/src/%';
++----+
+| id |
++----+
+| 1  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_files where fts_match_word('parser', title) and ext in ('go','rs');
++----+
+| id |
++----+
+| 1  |
+| 2  |
++----+
+
+# Move a matching file across the directory boundary without changing its text.
+mysql> update test.fts_ci_files set path='/src2/a.go' where id=1;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_files where fts_match_word('parser', title) and path like '/src/%';
++----+
+| id |
++----+
+| 3  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_files where fts_match_word('parser', title) and path like '/src2/%';
++----+
+| id |
++----+
+| 1  |
+| 2  |
++----+
+
+mysql> drop table test.fts_ci_files;
+
+# TiFlash #11057: One physical index holds two analyzers for body followed by an EXACT field.
+mysql> drop table if exists test.fts_ci_dual;
+mysql> create table test.fts_ci_dual (id int primary key, body text, tenant int, fulltext index ft(body with (standard, ngram(min_gram=2,max_gram=2)), tenant with (exact)));
+mysql> insert into test.fts_ci_dual values (1,'storage',1), (2,'ora',1), (3,'storage',2);
+
+func> wait_table test fts_ci_dual
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_dual where fts_match_word('ora', body with parser standard) and tenant=1;
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_dual where fts_match_word('ora', body with parser ngram) and tenant=1;
++----+
+| id |
++----+
+| 1  |
+| 2  |
++----+
+
+mysql> drop table test.fts_ci_dual;
