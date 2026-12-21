@@ -16,6 +16,7 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/KVStore/FFI/ColumnFamily.h>
+#include <Storages/KVStore/KVStorePayloadDeltaBatcher.h>
 #include <Storages/KVStore/MultiRaft/RegionData.h>
 #include <Storages/KVStore/Read/RegionLockInfo.h>
 
@@ -29,24 +30,20 @@ extern const int ILLFORMAT_RAFT_ROW;
 
 void RegionData::reportAlloc(size_t delta)
 {
-    root_of_kvstore_mem_trackers->alloc(delta, false);
+    KVStorePayloadDeltaBatcher::add(static_cast<Int64>(delta));
 }
 
 void RegionData::reportDealloc(size_t delta)
 {
-    root_of_kvstore_mem_trackers->free(delta);
+    KVStorePayloadDeltaBatcher::add(-static_cast<Int64>(delta));
 }
 
 void RegionData::reportDelta(size_t prev, size_t current)
 {
     if (current >= prev)
-    {
-        root_of_kvstore_mem_trackers->alloc(current - prev, false);
-    }
+        reportAlloc(current - prev);
     else
-    {
-        root_of_kvstore_mem_trackers->free(prev - current);
-    }
+        reportDealloc(prev - current);
 }
 
 RegionDataRes RegionData::insert(ColumnFamilyType cf, TiKVKey && key, TiKVValue && value, DupCheck mode)
@@ -281,9 +278,10 @@ void RegionData::mergeFrom(const RegionData & ori_region_data)
     size_t size_changed = 0;
     size_changed += default_cf.mergeFrom(ori_region_data.default_cf);
     size_changed += write_cf.mergeFrom(ori_region_data.write_cf);
-    // reportAlloc: Remember to track memory here if we have a region-wise metrics later.
     size_changed += lock_cf.mergeFrom(ori_region_data.lock_cf);
     cf_data_size += size_changed;
+    // The destination owns copies while the source remains charged for its entries.
+    reportAlloc(size_changed);
 }
 
 size_t RegionData::dataSize() const
@@ -298,7 +296,9 @@ void RegionData::assignRegionData(RegionData && new_region_data)
     lock_cf = std::move(new_region_data.lock_cf);
     orphan_keys_info = std::move(new_region_data.orphan_keys_info);
 
-    cf_data_size = new_region_data.cf_data_size.load();
+    // Release the old destination payload and transfer the source's existing charge.
+    reportDealloc(cf_data_size.load());
+    cf_data_size = new_region_data.cf_data_size.exchange(0);
 }
 
 size_t RegionData::serialize(WriteBuffer & buf) const
@@ -349,13 +349,6 @@ bool RegionData::isEqual(const RegionData & r2) const
     return default_cf == r2.default_cf && write_cf == r2.write_cf && lock_cf == r2.lock_cf
         && cf_data_size == r2.cf_data_size;
 }
-
-RegionData::RegionData(RegionData && data)
-    : write_cf(std::move(data.write_cf))
-    , default_cf(std::move(data.default_cf))
-    , lock_cf(std::move(data.lock_cf))
-    , cf_data_size(data.cf_data_size.load())
-{}
 
 RegionData & RegionData::operator=(RegionData && rhs)
 {
