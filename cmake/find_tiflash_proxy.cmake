@@ -55,7 +55,8 @@ endif()
 
 set(TIFLASH_PROXY_FOUND TRUE)
 if (ENABLE_NEXT_GEN AND NOT EXISTS "${TiFlash_SOURCE_DIR}/contrib/tiflash-proxy-next-gen/proxy_components/proxy_ffi/src/cloud_helper.rs")
-    message(FATAL "Can't find next-gen tiflash-proxy")
+    message(FATAL "Can't find next-gen tiflash-proxy. To fix try run:\n"
+        "git submodule sync -- contrib/tiflash-proxy-next-gen && git submodule update --init -- contrib/tiflash-proxy-next-gen")
 endif()
 
 message(STATUS "Using tiflash-proxy: USE_INTERNAL_TIFLASH_PROXY:${USE_INTERNAL_TIFLASH_PROXY}, headers:${TIFLASH_PROXY_INCLUDE_DIR}, lib:${TIFLASH_PROXY_LIBRARY}, ENABLE_NEXT_GEN:${ENABLE_NEXT_GEN}")
