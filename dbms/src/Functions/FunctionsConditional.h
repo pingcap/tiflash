@@ -946,24 +946,85 @@ private:
         return false;
     }
 
+    /// Convert an enum branch (including enum elements nested in arrays) to the element-name
+    /// column expected by the inferred result type. Returns the original column and type when
+    /// no conversion is needed.
+    static std::pair<ColumnPtr, DataTypePtr> convertEnumBranchToResultType(
+        const ColumnPtr & column,
+        const DataTypePtr & type,
+        const DataTypePtr & result_type)
+    {
+        if (type->equals(*result_type))
+            return {column, type};
+
+        if (const auto * const_column = typeid_cast<const ColumnConst *>(column.get()))
+        {
+            auto [converted, converted_type]
+                = convertEnumBranchToResultType(const_column->getDataColumnPtr(), type, result_type);
+            if (converted.get() == const_column->getDataColumnPtr().get())
+                return {column, type};
+            return {ColumnConst::create(converted, const_column->size()), converted_type};
+        }
+
+        if (const auto * nullable_type = typeid_cast<const DataTypeNullable *>(type.get()))
+        {
+            const auto * nullable_column = typeid_cast<const ColumnNullable *>(column.get());
+            if (!nullable_column)
+                return {column, type};
+
+            auto [converted, converted_type] = convertEnumBranchToResultType(
+                nullable_column->getNestedColumnPtr(),
+                nullable_type->getNestedType(),
+                removeNullable(result_type));
+            if (converted.get() == nullable_column->getNestedColumnPtr().get())
+                return {column, type};
+            DataTypePtr converted_nullable_type
+                = result_type->isNullable() ? makeNullable(converted_type) : converted_type;
+            return {
+                ColumnNullable::create(converted, nullable_column->getNullMapColumnPtr()),
+                std::move(converted_nullable_type)};
+        }
+
+        if (const auto * array_type = typeid_cast<const DataTypeArray *>(type.get()))
+        {
+            const auto * result_array_type = typeid_cast<const DataTypeArray *>(result_type.get());
+            const auto * array_column = typeid_cast<const ColumnArray *>(column.get());
+            if (!result_array_type || !array_column)
+                return {column, type};
+
+            auto [converted, converted_type] = convertEnumBranchToResultType(
+                array_column->getDataPtr(),
+                array_type->getNestedType(),
+                result_array_type->getNestedType());
+            if (converted.get() == array_column->getDataPtr().get())
+                return {column, type};
+            return {
+                ColumnArray::create(converted, array_column->getOffsetsPtr()),
+                std::make_shared<DataTypeArray>(converted_type)};
+        }
+
+        if (const auto * enum_type = dynamic_cast<const IDataTypeEnum *>(type.get());
+            enum_type != nullptr && result_type->isStringOrFixedString())
+            return {enum_type->convertToNameColumn(*column), std::make_shared<DataTypeString>()};
+
+        return {column, type};
+    }
+
     bool executeWithConvertedEnumBranches(Block & block, const ColumnNumbers & arguments, size_t result) const
     {
         const auto & result_type = block.getByPosition(result).type;
         const auto result_nested = removeNullable(result_type);
-        if (result_nested->isEnum() || !result_nested->isStringOrFixedString())
+        if (result_nested->isEnum())
+            return false;
+        const bool result_is_string = result_nested->isStringOrFixedString();
+        const bool result_is_array = typeid_cast<const DataTypeArray *>(result_nested.get()) != nullptr;
+        if (!result_is_string && !result_is_array)
             return false;
 
-        auto convert_enum_branch = [](const ColumnWithTypeAndName & arg) -> ColumnWithTypeAndName {
-            const auto nested_type = removeNullable(arg.type);
-            const auto * enum_type = dynamic_cast<const IDataTypeEnum *>(nested_type.get());
-            if (!enum_type)
+        auto convert_enum_branch = [&](const ColumnWithTypeAndName & arg) -> ColumnWithTypeAndName {
+            auto [column, type] = convertEnumBranchToResultType(arg.column, arg.type, result_type);
+            if (column.get() == arg.column.get())
                 return arg;
-
-            ColumnPtr column = enum_type->convertToNameColumn(*arg.column);
-            if (column->isColumnConst())
-                column = column->convertToFullColumnIfConst();
-            DataTypePtr type = arg.type->isNullable() ? makeNullable(std::make_shared<DataTypeString>())
-                                                      : std::make_shared<DataTypeString>();
             return {std::move(column), std::move(type), arg.name};
         };
 

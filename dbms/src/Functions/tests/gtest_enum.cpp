@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Columns/ColumnArray.h>
+#include <Columns/ColumnConst.h>
+#include <Columns/ColumnString.h>
 #include <Columns/ColumnVector.h>
 #include <DataStreams/SizeLimits.h>
+#include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeEnum.h>
 #include <Interpreters/Set.h>
 #include <Parsers/ASTExpressionList.h>
@@ -45,6 +49,39 @@ ColumnWithTypeAndName createEnumColumn(const DataTypePtr & type, std::initialize
 ColumnWithTypeAndName createCastTypeConstColumn(String type_name)
 {
     return createConstColumn<String>(1, type_name);
+}
+
+ColumnWithTypeAndName createEnumArrayColumn(const DataTypePtr & enum_type, const std::vector<std::vector<Int16>> & rows)
+{
+    auto data = ColumnVector<Int16>::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (const auto & row : rows)
+    {
+        for (const auto value : row)
+            data->insert(value);
+        offsets->insert(data->size());
+    }
+    ColumnPtr data_ptr = std::move(data);
+    ColumnPtr offsets_ptr = std::move(offsets);
+    return {ColumnArray::create(data_ptr, offsets_ptr), std::make_shared<DataTypeArray>(enum_type), "enum_array"};
+}
+
+ColumnWithTypeAndName createStringArrayColumn(const std::vector<std::vector<String>> & rows)
+{
+    auto data = ColumnString::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (const auto & row : rows)
+    {
+        for (const auto & value : row)
+            data->insertData(value.data(), value.size());
+        offsets->insert(data->size());
+    }
+    ColumnPtr data_ptr = std::move(data);
+    ColumnPtr offsets_ptr = std::move(offsets);
+    return {
+        ColumnArray::create(data_ptr, offsets_ptr),
+        std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()),
+        "string_array"};
 }
 } // namespace
 
@@ -87,6 +124,18 @@ TEST_F(TestEnumFunctions, CastStringToEnum)
             {createColumn<String>({"a", "c", "unknown"}), createCastTypeConstColumn(enum_type->getName())}));
 }
 
+TEST_F(TestEnumFunctions, CastNumericStringToEnum)
+{
+    const auto enum_type = createEnumType({{"a", 1}, {"b", 2}, {"c", 3}});
+    /// TiDB's ParseEnum falls back to parsing the string as a number when no element matches.
+    ASSERT_COLUMN_EQ(
+        createEnumColumn(enum_type, {2, 3, 0, 1, 0}),
+        executeFunction(
+            cast_func_name,
+            {createColumn<String>({"2", "0x3", "4", "a", "unknown"}),
+             createCastTypeConstColumn(enum_type->getName())}));
+}
+
 TEST_F(TestEnumFunctions, CastNumberToEnum)
 {
     const auto enum_type = createEnumType({{"a", 1}, {"b", 2}, {"c", 3}});
@@ -102,11 +151,17 @@ TEST_F(TestEnumFunctions, CastNumberToNonContiguousEnum)
 {
     const auto enum_type = createEnumType({{"a", 10}, {"b", 20}});
     /// Valid numbers are the enum's defined values, not the range 1..element_count.
+    /// The DAG field type only carries element names and assumes contiguous 1..N values,
+    /// so use the raw function path to cover a non-contiguous enum definition.
     ASSERT_COLUMN_EQ(
         createEnumColumn(enum_type, {10, 20, 0, 0, 0}),
         executeFunction(
             cast_func_name,
-            {createColumn<Int64>({10, 20, 1, 0, 30}), createCastTypeConstColumn(enum_type->getName())}));
+            ColumnsWithTypeAndName{
+                createColumn<Int64>({10, 20, 1, 0, 30}),
+                createCastTypeConstColumn(enum_type->getName())},
+            nullptr,
+            true));
 }
 
 TEST_F(TestEnumFunctions, CastEnumToEnum)
@@ -119,6 +174,30 @@ TEST_F(TestEnumFunctions, CastEnumToEnum)
         executeFunction(
             cast_func_name,
             {createEnumColumn(from_type, {1, 2}), createCastTypeConstColumn(to_type->getName())}));
+}
+
+TEST_F(TestEnumFunctions, CastEnumToEnumPreservesInvalidValue)
+{
+    const auto from_type = createEnumType({{"a", 1}});
+    const auto to_type = createEnumType({{"", 1}, {"a", 2}});
+    /// The invalid enum value 0 stays 0 even if the target enum has an element named "".
+    ASSERT_COLUMN_EQ(
+        createEnumColumn(to_type, {0, 2}),
+        executeFunction(
+            cast_func_name,
+            {createEnumColumn(from_type, {0, 1}), createCastTypeConstColumn(to_type->getName())}));
+}
+
+TEST_F(TestEnumFunctions, CastEnumToEnumWithNumericElementName)
+{
+    const auto from_type = createEnumType({{"2", 1}});
+    const auto to_type = createEnumType({{"a", 1}, {"b", 2}});
+    /// TiDB's ParseEnum falls back to parsing the source element name as a number.
+    ASSERT_COLUMN_EQ(
+        createEnumColumn(to_type, {2}),
+        executeFunction(
+            cast_func_name,
+            {createEnumColumn(from_type, {1}), createCastTypeConstColumn(to_type->getName())}));
 }
 
 TEST_F(TestEnumFunctions, CompareEnumWithString)
@@ -204,11 +283,49 @@ TEST_F(TestEnumFunctions, IfWithDifferentEnumBranches)
 {
     const auto left_type = createEnumType({{"x", 1}, {"y", 2}});
     const auto right_type = createEnumType({{"y", 1}, {"x", 2}});
+    /// `if` is not a DAG function (TiDB pushes `multiIf`), so use the raw function path.
     ASSERT_COLUMN_EQ(
         createColumn<String>({"x", "y"}),
         executeFunction(
             "if",
-            {createColumn<UInt8>({1, 0}), createEnumColumn(left_type, {1, 1}), createEnumColumn(right_type, {1, 1})}));
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createEnumColumn(left_type, {1, 1}),
+                createEnumColumn(right_type, {1, 1})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithDifferentEnumArrays)
+{
+    const auto left_type = createEnumType({{"x", 1}, {"y", 2}});
+    const auto right_type = createEnumType({{"y", 1}, {"x", 2}});
+    /// Different enum arrays have the common type Array(String), so enum elements must be
+    /// materialized to element names before the array dispatch.
+    ASSERT_COLUMN_EQ(
+        createStringArrayColumn({{"x"}, {"y", "x"}}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createEnumArrayColumn(left_type, {{1}, {1, 2}}),
+                createEnumArrayColumn(right_type, {{1}, {1, 2}})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithConstEnumArrayAndStringArray)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    auto enum_array = createEnumArrayColumn(enum_type, {{1, 2}});
+    enum_array.column = ColumnConst::create(enum_array.column, 2);
+    ASSERT_COLUMN_EQ(
+        createStringArrayColumn({{"x", "y"}, {"a"}}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{createColumn<UInt8>({1, 0}), enum_array, createStringArrayColumn({{"a"}, {"a"}})},
+            nullptr,
+            true));
 }
 
 TEST_F(TestEnumFunctions, IfWithEnumAndStringBranches)
@@ -218,9 +335,12 @@ TEST_F(TestEnumFunctions, IfWithEnumAndStringBranches)
         createColumn<String>({"x", "hello"}),
         executeFunction(
             "if",
-            {createColumn<UInt8>({1, 0}),
-             createEnumColumn(enum_type, {1, 1}),
-             createColumn<String>({"hello", "hello"})}));
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createEnumColumn(enum_type, {1, 1}),
+                createColumn<String>({"hello", "hello"})},
+            nullptr,
+            true));
 }
 
 TEST_F(TestEnumFunctions, IfWithSameEnumType)
@@ -230,7 +350,12 @@ TEST_F(TestEnumFunctions, IfWithSameEnumType)
         createEnumColumn(enum_type, {1, 2}),
         executeFunction(
             "if",
-            {createColumn<UInt8>({1, 0}), createEnumColumn(enum_type, {1, 1}), createEnumColumn(enum_type, {2, 2})}));
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createEnumColumn(enum_type, {1, 1}),
+                createEnumColumn(enum_type, {2, 2})},
+            nullptr,
+            true));
 }
 
 } // namespace DB::tests
