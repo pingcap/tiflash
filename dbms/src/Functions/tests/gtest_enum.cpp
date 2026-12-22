@@ -14,6 +14,7 @@
 
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>
+#include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnVector.h>
 #include <DataStreams/SizeLimits.h>
@@ -82,6 +83,48 @@ ColumnWithTypeAndName createStringArrayColumn(const std::vector<std::vector<Stri
         ColumnArray::create(data_ptr, offsets_ptr),
         std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()),
         "string_array"};
+}
+
+ColumnWithTypeAndName createNullableEnumArrayColumn(
+    const DataTypePtr & enum_type,
+    const std::vector<std::vector<Int16>> & rows)
+{
+    auto data = ColumnVector<Int16>::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (const auto & row : rows)
+    {
+        for (const auto value : row)
+            data->insert(value);
+        offsets->insert(data->size());
+    }
+    ColumnPtr nested = std::move(data);
+    ColumnPtr null_map = ColumnUInt8::create(nested->size(), 0);
+    ColumnPtr nullable_nested = ColumnNullable::create(nested, null_map);
+    ColumnPtr offsets_ptr = std::move(offsets);
+    return {
+        ColumnArray::create(nullable_nested, offsets_ptr),
+        std::make_shared<DataTypeArray>(makeNullable(enum_type)),
+        "nullable_enum_array"};
+}
+
+ColumnWithTypeAndName createNullableStringArrayColumn(const std::vector<std::vector<String>> & rows)
+{
+    auto data = ColumnString::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (const auto & row : rows)
+    {
+        for (const auto & value : row)
+            data->insertData(value.data(), value.size());
+        offsets->insert(data->size());
+    }
+    ColumnPtr nested = std::move(data);
+    ColumnPtr null_map = ColumnUInt8::create(nested->size(), 0);
+    ColumnPtr nullable_nested = ColumnNullable::create(nested, null_map);
+    ColumnPtr offsets_ptr = std::move(offsets);
+    return {
+        ColumnArray::create(nullable_nested, offsets_ptr),
+        std::make_shared<DataTypeArray>(makeNullable(std::make_shared<DataTypeString>())),
+        "nullable_string_array"};
 }
 } // namespace
 
@@ -324,6 +367,63 @@ TEST_F(TestEnumFunctions, IfWithConstEnumArrayAndStringArray)
         executeFunction(
             "if",
             ColumnsWithTypeAndName{createColumn<UInt8>({1, 0}), enum_array, createStringArrayColumn({{"a"}, {"a"}})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithConstNullableEnumAndStringBranches)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    auto enum_data = ColumnVector<Int16>::create();
+    enum_data->insert(1);
+    ColumnPtr enum_data_ptr = std::move(enum_data);
+    ColumnPtr null_map = ColumnUInt8::create(1, 0);
+    ColumnPtr nullable_enum = ColumnNullable::create(enum_data_ptr, null_map);
+    ColumnPtr const_nullable_enum = ColumnConst::create(nullable_enum, 2);
+    /// The converted constant must be materialized because downstream nullable handlers
+    /// don't recognize ColumnConst(ColumnNullable).
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>({"x", "hello"}, {0, 0}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                {const_nullable_enum, makeNullable(enum_type), "enum_col"},
+                createColumn<String>({"hello", "hello"})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithNullableConditionAndEnumBranch)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    /// A nullable condition makes the inferred result type Nullable(String), which must
+    /// still trigger the enum branch conversion.
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>({"x", "hello"}, {0, 0}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createNullableColumn<UInt8>({1, 0}, {0, 0}),
+                createEnumColumn(enum_type, {1, 1}),
+                createColumn<String>({"hello", "hello"})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithNullableEnumArrayAndStringArray)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    /// Array(Nullable(Enum)) and Array(String) infer Array(Nullable(String)), so the
+    /// non-nullable string branch must also be promoted to nullable elements.
+    ASSERT_COLUMN_EQ(
+        createNullableStringArrayColumn({{"x"}, {"a"}}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createNullableEnumArrayColumn(enum_type, {{1}, {1}}),
+                createStringArrayColumn({{"a"}, {"a"}})},
             nullptr,
             true));
 }

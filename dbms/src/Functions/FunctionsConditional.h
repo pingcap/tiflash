@@ -957,13 +957,30 @@ private:
         if (type->equals(*result_type))
             return {column, type};
 
+        /// Promote a non-nullable branch to the nullable result type so that both branches
+        /// have compatible types, e.g. String and Nullable(String) elements inside arrays.
+        if (!type->isNullable() && result_type->isNullable())
+        {
+            auto [converted, converted_type] = convertEnumBranchToResultType(column, type, removeNullable(result_type));
+            ColumnPtr materialized = converted->convertToFullColumnIfConst();
+            if (!materialized)
+                materialized = converted;
+            ColumnPtr null_map = ColumnUInt8::create(materialized->size(), 0);
+            return {ColumnNullable::create(materialized, null_map), makeNullable(std::move(converted_type))};
+        }
+
         if (const auto * const_column = typeid_cast<const ColumnConst *>(column.get()))
         {
             auto [converted, converted_type]
                 = convertEnumBranchToResultType(const_column->getDataColumnPtr(), type, result_type);
             if (converted.get() == const_column->getDataColumnPtr().get())
                 return {column, type};
-            return {ColumnConst::create(converted, const_column->size()), converted_type};
+            ColumnPtr converted_const = ColumnConst::create(converted, const_column->size());
+            /// Downstream nullable handlers don't recognize ColumnConst(ColumnNullable),
+            /// so materialize converted nullable constants.
+            if (converted_type->isNullable())
+                return {converted_const->convertToFullColumnIfConst(), converted_type};
+            return {converted_const, converted_type};
         }
 
         if (const auto * nullable_type = typeid_cast<const DataTypeNullable *>(type.get()))
@@ -987,7 +1004,7 @@ private:
 
         if (const auto * array_type = typeid_cast<const DataTypeArray *>(type.get()))
         {
-            const auto * result_array_type = typeid_cast<const DataTypeArray *>(result_type.get());
+            const auto * result_array_type = typeid_cast<const DataTypeArray *>(removeNullable(result_type).get());
             const auto * array_column = typeid_cast<const ColumnArray *>(column.get());
             if (!result_array_type || !array_column)
                 return {column, type};
@@ -1004,7 +1021,7 @@ private:
         }
 
         if (const auto * enum_type = dynamic_cast<const IDataTypeEnum *>(type.get());
-            enum_type != nullptr && result_type->isStringOrFixedString())
+            enum_type != nullptr && removeNullable(result_type)->isStringOrFixedString())
             return {enum_type->convertToNameColumn(*column), std::make_shared<DataTypeString>()};
 
         return {column, type};
