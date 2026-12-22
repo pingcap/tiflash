@@ -71,7 +71,7 @@ public:
         const tipb::Expr & expr,
         const ExpressionActionsPtr & actions);
 
-    static String buildSingleParamJsonRelatedFunctions(
+    static String buildUnaryFunctionWithFieldType(
         DAGExpressionAnalyzer * analyzer,
         const tipb::Expr & expr,
         const ExpressionActionsPtr & actions);

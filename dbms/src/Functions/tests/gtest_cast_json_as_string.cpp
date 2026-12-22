@@ -29,6 +29,26 @@ class TestCastJsonAsString : public DB::tests::FunctionTest
 {
 };
 
+TEST_F(TestCastJsonAsString, StrictWidth)
+{
+    auto & dag = getDAGContext();
+    dag.setSQLMode(TiDBSQLMode::STRICT_TRANS_TABLES);
+    dag.setFlags(TiDBSQLFlags::IN_INSERT_STMT);
+    tipb::FieldType tp;
+    tp.set_charset("utf8mb4");
+    tp.set_flen(1);
+    const String json(
+        "\x0c\x02"
+        "ab",
+        4);
+    auto input = createColumn<Nullable<String>>({json, {}});
+    EXPECT_THROW(executeCastJsonAsStringFunction(input, tp), TiFlashException);
+    EXPECT_THROW(executeCastJsonAsStringFunction(createConstColumn<String>(2, json), tp), TiFlashException);
+    dag.addFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"\"", {}}), executeCastJsonAsStringFunction(input, tp));
+    ASSERT_EQ(dag.getWarningCount(), 1);
+}
+
 TEST_F(TestCastJsonAsString, TestAll)
 try
 {

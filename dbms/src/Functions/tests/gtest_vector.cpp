@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Core/Field.h>
+#include <Functions/FunctionsVector.h>
 #include <TestUtils/FunctionTestUtils.h>
 #include <TestUtils/TiFlashTestBasic.h>
 
@@ -303,6 +304,59 @@ try
                 {Array{}, Array{1.0, 2.0}})));
 }
 CATCH
+
+TEST_F(Vector, CastAsStringWidth)
+{
+    auto & dag = getDAGContext();
+    dag.setFlags(TiDBSQLFlags::IN_INSERT_STMT);
+    dag.setSQLMode(TiDBSQLMode::STRICT_TRANS_TABLES);
+    auto builder = FunctionFactory::instance().get("cast_vector_float32_as_string", *context);
+    auto impl = static_cast<DefaultFunctionBuilder &>(*builder).getFunctionImpl();
+    auto & cast = dynamic_cast<FunctionsCastVectorFloat32AsString &>(*impl);
+    tipb::FieldType tp;
+    tp.set_flen(1);
+    cast.setOutputTiDBFieldType(tp);
+    auto input
+        = createColumn<Nullable<Array>>(std::make_tuple(std::make_shared<DataTypeFloat32>()), {Array{1.0, 2.0}, {}});
+    auto fn = builder->build({input});
+    Block block({input, {nullptr, fn->getReturnType(), "result"}});
+    ASSERT_TRUE(fn->canThrow());
+    EXPECT_THROW(fn->execute(block, {0}, 1), TiFlashException);
+    dag.addFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING);
+    ASSERT_FALSE(fn->canThrow());
+    fn->execute(block, {0}, 1);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"[", {}}), block.getByPosition(1));
+    ASSERT_EQ(dag.getWarningCount(), 1);
+    tp.set_flen(5);
+    cast.setOutputTiDBFieldType(tp);
+    dag.setFlags(TiDBSQLFlags::IN_INSERT_STMT);
+    fn->execute(block, {0}, 1);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"[1,2]", {}}), block.getByPosition(1));
+}
+
+TEST_F(Vector, DimensionMismatchIsAlwaysAnError)
+{
+    auto builder = FunctionFactory::instance().get("cast_vector_float32_as_vector_float32", *context);
+    auto impl = static_cast<DefaultFunctionBuilder &>(*builder).getFunctionImpl();
+    auto & cast = dynamic_cast<FunctionsCastVectorFloat32AsVectorFloat32 &>(*impl);
+    tipb::FieldType tp;
+    tp.set_flen(3);
+    cast.setOutputTiDBFieldType(tp);
+    auto input
+        = createColumn<Nullable<Array>>(std::make_tuple(std::make_shared<DataTypeFloat32>()), {Array{1.0, 2.0}, {}});
+    auto fn = builder->build({input});
+    Block block({input, {nullptr, fn->getReturnType(), "result"}});
+    for (UInt64 flags : {TiDBSQLFlags::IN_INSERT_STMT, TiDBSQLFlags::TRUNCATE_AS_WARNING})
+    {
+        getDAGContext().setFlags(flags);
+        ASSERT_TRUE(fn->canThrow());
+        EXPECT_THROW(fn->execute(block, {0}, 1), Exception);
+    }
+    tp.set_flen(2);
+    cast.setOutputTiDBFieldType(tp);
+    fn->execute(block, {0}, 1);
+    ASSERT_COLUMN_EQ(input, block.getByPosition(1));
+}
 
 TEST_F(Vector, CastAsVector)
 try

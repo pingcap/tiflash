@@ -534,22 +534,19 @@ public:
 
     bool useDefaultImplementationForConstants() const override { return true; }
 
-    /// Deliberately not canThrow: the only data-dependent error path is the
-    /// CHAR(n) branch calling DAGContext::handleTruncateError, which warns
-    /// under the TRUNCATE_AS_WARNING flag that SELECT pushdowns always carry
-    /// and only throws under strict DML flags - a configuration TiDB cannot
-    /// produce today, because DML statements do not push expressions to
-    /// TiFlash (see the matching comment on FunctionTiDBCast). When deferred
-    /// as the wrapper of a throwing JSON subtree, its masked rows read the
-    /// null placeholders written by the subtree below, and CAST(null) is
-    /// NULL. If a throwing configuration ever becomes reachable, add a
-    /// canThrow override mirroring the flag condition.
+    bool useDefaultImplementationForNulls() const override { return false; }
+    bool canThrow() const override
+    {
+        return tidb_tp && tidb_tp->flen() >= 0 && context.getDAGContext()->canThrowOnTruncate();
+    }
 
     void setOutputTiDBFieldType(const tipb::FieldType & tidb_tp_) { tidb_tp = tidb_tp_; }
 
     DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
     {
-        if unlikely (!arguments[0]->isString())
+        if (arguments[0]->onlyNull())
+            return arguments[0];
+        if unlikely (!removeNullable(arguments[0])->isString())
             throw Exception(
                 "Illegal type " + arguments[0]->getName() + " of argument of function " + getName(),
                 ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
@@ -560,7 +557,13 @@ public:
     {
         const ColumnPtr column = block.getByPosition(arguments[0]).column;
         size_t rows = block.rows();
-        if (const auto * col_from = checkAndGetColumn<ColumnString>(column.get()))
+        if (column->onlyNull())
+        {
+            block.getByPosition(result).column = column;
+            return;
+        }
+        const auto [nested, null_map] = removeNullable(column.get());
+        if (const auto * col_from = checkAndGetColumn<ColumnString>(nested))
         {
             const ColumnString::Chars_t & data_from = col_from->getChars();
             const IColumn::Offsets & offsets_from = col_from->getOffsets();
@@ -580,7 +583,7 @@ public:
                 {
                     size_t next_offset = offsets_from[i];
                     size_t json_length = next_offset - current_offset - 1;
-                    if unlikely (isNullJsonBinary(json_length))
+                    if unlikely ((null_map && (*null_map)[i]) || isNullJsonBinary(json_length))
                         vec_null_map[i] = 1;
                     else
                     {
@@ -602,7 +605,7 @@ public:
                 {
                     size_t next_offset = offsets_from[i];
                     size_t json_length = next_offset - current_offset - 1;
-                    if unlikely (isNullJsonBinary(json_length))
+                    if unlikely ((null_map && (*null_map)[i]) || isNullJsonBinary(json_length))
                         vec_null_map[i] = 1;
                     else
                     {
@@ -612,10 +615,12 @@ public:
                             StringRef(&data_from[current_offset + 1], json_length - 1));
                         json_binary.toStringInBuffer(element_write_buffer);
                         size_t orig_length = element_write_buffer.count();
-                        auto byte_length = charLengthToByteLengthFromUTF8(
-                            reinterpret_cast<char *>(container_per_element.data()),
-                            orig_length,
-                            tidb_tp->flen());
+                        auto byte_length = tidb_tp->charset() == "binary"
+                            ? std::min<size_t>(orig_length, tidb_tp->flen())
+                            : charLengthToByteLengthFromUTF8(
+                                reinterpret_cast<char *>(container_per_element.data()),
+                                orig_length,
+                                tidb_tp->flen());
                         if (byte_length < element_write_buffer.count())
                             context.getDAGContext()->handleTruncateError("Data Too Long");
                         write_buffer.write(reinterpret_cast<char *>(container_per_element.data()), byte_length);
