@@ -24,7 +24,9 @@ The predicate should pick some matching rows, leaving other hits indexed.
 Specify one text field per index, including WITH PARSER for ambiguous fields.
 """
 
+import fcntl
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -225,8 +227,7 @@ def check_isolated_region(action):
     wait_for(f"{action} Region {region_id}", region, matches)
 
 
-if __name__ == "__main__":
-    action, *args = sys.argv[1:-1]
+def main(action, *args):
     if action == "enable":
         print(set_build(tikv(), True))
     elif action == "restore":
@@ -245,3 +246,20 @@ if __name__ == "__main__":
         check_isolated_region(action)
     else:
         sys.exit(f"Unknown FTS action: {action}")
+
+
+if __name__ == "__main__":
+    action, *args = sys.argv[1:-1]
+    lock_path = os.environ.get("FTS_STATE_LOCK")
+    if not lock_path:
+        main(action, *args)
+    else:
+        # Wait for any active helper before restoring the switch. Unlinking under
+        # the lock also stops a late helper that already opened the file.
+        with open(lock_path, "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if os.fstat(lock.fileno()).st_nlink == 0:
+                sys.exit("FTS test already finished")
+            if action == "restore":
+                os.unlink(lock_path)
+            main(action, *args)

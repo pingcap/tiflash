@@ -30,9 +30,12 @@ export -f fts_state
 # its original value even when the runner fails a match or hits its timeout.
 function run_fts_file()
 (
-	local previous
+	local previous FTS_STATE_LOCK
 	previous=$(fts_state enable "$4") || exit 1
 	trap 'fts_state restore "$previous" "$4" || exit 1' EXIT
+	# A helper started by run-test.py can outlive the file timeout.
+	FTS_STATE_LOCK=$(mktemp) || exit 1
+	export FTS_STATE_LOCK
 	${PY} run-test.py "$@"
 )
 
