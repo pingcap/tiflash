@@ -12,16 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Regression for pingcap/ticse#7475. Keep the update in one Region and read the
-# same snapshot through both a columnar scan and FTS.
+# Regression for pingcap/ticse#7475. Keep the update in one Region and read
+# snapshots while a 1PC or async-commit write is still in flight.
 mysql> drop table if exists test.columnar_mvcc_snapshot;
 mysql> create table test.columnar_mvcc_snapshot (id bigint primary key clustered, body text not null, payload bigint not null, fulltext index ft(body));
 func> wait_table test columnar_mvcc_snapshot
-mysql> insert into test.columnar_mvcc_snapshot values
-    (1,'alpha',100), (2,'alpha',200), (3,'alpha',300), (4,'alpha',400),
-    (5,'alpha',500), (6,'alpha',600), (7,'alpha',700), (8,'alpha',800),
-    (9,'alpha',900), (10,'alpha',1000), (11,'alpha',1100), (12,'alpha',1200),
-    (13,'alpha',1300), (14,'alpha',1400), (15,'alpha',1500), (16,'alpha',1600);
+mysql> insert into test.columnar_mvcc_snapshot with recursive n as (select 1 as id union all select id+1 from n where id<200) select id, 'alpha', id*100 from n;
 
 func> python3 fullstack-test-next-gen-columnar/mvcc/snapshot_consistency.py
 mysql> drop table test.columnar_mvcc_snapshot;
