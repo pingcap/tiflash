@@ -35,6 +35,7 @@
 #include <Flash/Mpp/MppVersion.h>
 #include <Flash/Mpp/Utils.h>
 #include <Flash/ServiceUtils.h>
+#include <Functions/FunctionHelpers.h>
 #include <IO/Buffer/MemoryReadWriteBuffer.h>
 #include <IO/IOThreadPools.h>
 #include <Interpreters/Context.h>
@@ -1252,11 +1253,6 @@ void ensureSystemTableIdentifier(const ASTIdentifier & identifier)
         throw Exception("GetTiFlashSystemTable only allows SELECT from system", ErrorCodes::READONLY);
 }
 
-bool isInOperator(const String & name)
-{
-    return name == "in" || name == "notIn" || name == "globalIn" || name == "globalNotIn";
-}
-
 void ensureSelectFromSystemDatabase(const IAST & node)
 {
     if (const auto * table_expression = typeid_cast<const ASTTableExpression *>(&node))
@@ -1275,7 +1271,8 @@ void ensureSelectFromSystemDatabase(const IAST & node)
             throw Exception("GetTiFlashSystemTable only allows SELECT from system", ErrorCodes::READONLY);
 
         // `x IN other_db.t` is an identifier, not a table expression. Execution rewrites it to SELECT FROM that table.
-        if (isInOperator(function->name) && function->arguments && function->arguments->children.size() >= 2)
+        if (functionIsInOrGlobalInOperator(function->name) && function->arguments
+            && function->arguments->children.size() >= 2)
         {
             if (const auto * identifier = typeid_cast<const ASTIdentifier *>(function->arguments->children[1].get()))
                 ensureSystemTableIdentifier(*identifier);
