@@ -98,10 +98,7 @@ def new_fts():
 
 def force_tiflash(read):
     read("set session transaction isolation level repeatable read")
-    read(
-        "set tidb_isolation_read_engines='tiflash', tidb_allow_fallback_to_tikv='', "
-        "tidb_guarantee_linearizability=off"
-    )
+    read("set tidb_isolation_read_engines='tiflash', tidb_allow_fallback_to_tikv=''")
 
 
 def split_snapshot(rows):
@@ -156,8 +153,10 @@ def check_mode(write, read, mode, enable_1pc, enable_async, expect_commit_mode):
     if read(SCAN) != old_scan() or read(FTS) != old_fts():
         raise RuntimeError(f"{mode}: unexpected initial TiFlash rows")
 
-    # An explicit transaction normally fetches an extra TSO before prewrite.
-    # Disable that bound only on the writer so the store must publish the read.
+    # Keep linearizability on for the reader. On the writer, turn it off so
+    # 1PC and async commit do not take an extra TSO before prewrite. That extra
+    # timestamp would become min_commit_ts and hide the race. With the bound
+    # removed, commit_ts is more likely to be chosen from the store-side max_ts.
     write(
         "set tidb_enable_1pc={enable_1pc}, tidb_enable_async_commit={enable_async}, "
         "tidb_guarantee_linearizability=off".format(
