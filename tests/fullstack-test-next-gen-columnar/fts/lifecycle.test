@@ -15,9 +15,13 @@
 # TRUNCATE replaces the physical table. Reusing a key must not expose hits from the old table.
 mysql> drop table if exists test.fts_ci_lifecycle;
 mysql> create table test.fts_ci_lifecycle (id int primary key, body text, fulltext index ft(body));
-mysql> insert into test.fts_ci_lifecycle values (1,'beforeword'), (2,'beforeword');
 
 func> wait_table test fts_ci_lifecycle
+func> fts_state pause fts_ci_lifecycle
+mysql> insert into test.fts_ci_lifecycle values (1,'beforeword'), (2,'beforeword');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_lifecycle "id=2" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_lifecycle where fts_match_word('beforeword', body);
 +----+
@@ -26,6 +30,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 1  |
 | 2  |
 +----+
+
+func> fts_state check {phase} fts_ci_lifecycle "id=2" body
+endfor>
+func> fts_state resume
 
 mysql> truncate table test.fts_ci_lifecycle;
 

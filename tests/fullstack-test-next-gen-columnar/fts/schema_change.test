@@ -15,11 +15,16 @@
 # Read a new column immediately after DDL on a table with an existing full-text index.
 mysql> drop table if exists test.fts_ci_alter, test.fts_ci_renamed;
 mysql> create table test.fts_ci_alter (id int primary key, body text, payload int, fulltext index ft(body));
-mysql> insert into test.fts_ci_alter values (1,'needle',42), (2,'other',7), (3,'needle',null);
 
 func> wait_table test fts_ci_alter
+func> fts_state pause fts_ci_alter
+mysql> insert into test.fts_ci_alter values (1,'needle',42), (2,'other',7), (3,'needle',null);
 
 mysql> alter table test.fts_ci_alter add column source_name varchar(32) not null default 'archive' after id;
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_alter "id=3" body
+
 mysql> set session tidb_isolation_read_engines='tiflash'; select id, source_name, payload from test.fts_ci_alter where fts_match_word('needle', body);
 +----+-------------+---------+
 | id | source_name | payload |
@@ -27,6 +32,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id, source_name
 | 1  | archive     | 42      |
 | 3  | archive     | NULL    |
 +----+-------------+---------+
+
+func> fts_state check {phase} fts_ci_alter "id=3" body
+endfor>
+func> fts_state resume
 
 # Reorganize a non-indexed column and write a value that cannot fit its previous type.
 mysql> alter table test.fts_ci_alter modify column payload varchar(32);

@@ -15,9 +15,13 @@
 # CSE #2631: return the original clustered key, including when the projection adds a non-indexed column.
 mysql> drop table if exists test.fts_ci_handle;
 mysql> create table test.fts_ci_handle (pk varchar(14) collate utf8mb4_0900_ai_ci primary key clustered, tenant int, body text, fulltext index ft(body));
-mysql> insert into test.fts_ci_handle values ('id000000000001',1,'Note'), ('id000000000002',2,'Other');
 
 func> wait_table test fts_ci_handle
+func> fts_state pause fts_ci_handle
+mysql> insert into test.fts_ci_handle values ('id000000000001',1,'Note'), ('id000000000002',2,'Other');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_handle "tenant=1" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select hex(pk) as pk_hex, pk from test.fts_ci_handle where fts_match_word('note', body);
 +------------------------------+----------------+
@@ -33,14 +37,22 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select pk, tenant, bod
 | id000000000001 | 1      | Note |
 +----------------+--------+------+
 
+func> fts_state check {phase} fts_ci_handle "tenant=1" body
+endfor>
+func> fts_state resume
+
 mysql> drop table test.fts_ci_handle;
 
 # The leading key part is shared. Filter by a non-indexed DATETIME and read a nullable DATE.
 mysql> drop table if exists test.fts_ci_composite;
 mysql> create table test.fts_ci_composite (a bigint, b timestamp(5), c datetime(3), d date, body text, primary key(a,b) clustered, fulltext index ft(body));
-mysql> insert into test.fts_ci_composite values (1,'2025-01-01 12:00:00.12345','2025-01-01 12:00:00.123',NULL,'needle'), (1,'2025-01-01 12:00:00.12346','2025-01-01 12:00:00.124','2025-01-02','needle');
 
 func> wait_table test fts_ci_composite
+func> fts_state pause fts_ci_composite
+mysql> insert into test.fts_ci_composite values (1,'2025-01-01 12:00:00.12345','2025-01-01 12:00:00.123',NULL,'needle'), (1,'2025-01-01 12:00:00.12346','2025-01-01 12:00:00.124','2025-01-02','needle');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_composite "microsecond(b)=123450" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select a, microsecond(b) as us, d from test.fts_ci_composite where fts_match_word('needle', body) and c='2025-01-01 12:00:00.123';
 +---+--------+------+
@@ -48,6 +60,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select a, microsecond(
 +---+--------+------+
 | 1 | 123450 | NULL |
 +---+--------+------+
+
+func> fts_state check {phase} fts_ci_composite "microsecond(b)=123450" body
+endfor>
+func> fts_state resume
 
 # Intersect full-text hits with a clustered key prefix and a suffix range.
 mysql> insert into test.fts_ci_composite values (2,'2025-01-01 12:00:00.12346',NULL,NULL,'needle'), (1,'2025-01-01 12:00:00.12347',NULL,NULL,'other');
@@ -98,9 +114,13 @@ mysql> drop table test.fts_ci_composite;
 # TiFlash #10851: Return the original label and ordinal of each matching ENUM handle.
 mysql> drop table if exists test.fts_ci_enum;
 mysql> create table test.fts_ci_enum (id enum('tidb','pd','tikv','tiflash') primary key clustered, body text, fulltext index ft(body));
-mysql> insert into test.fts_ci_enum values ('tidb','needle'), ('pd','other'), ('tiflash','needle');
 
 func> wait_table test fts_ci_enum
+func> fts_state pause fts_ci_enum
+mysql> insert into test.fts_ci_enum values ('tidb','needle'), ('pd','other'), ('tiflash','needle');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_enum "id='tiflash'" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id, id+0 as ordinal_value from test.fts_ci_enum where fts_match_word('needle', body);
 +---------+---------------+
@@ -110,6 +130,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id, id+0 as ord
 | tiflash | 4             |
 +---------+---------------+
 
+func> fts_state check {phase} fts_ci_enum "id='tiflash'" body
+endfor>
+func> fts_state resume
+
 mysql> drop table test.fts_ci_enum;
 
 # Preserve original case, accents and trailing spaces in a composite clustered key.
@@ -118,11 +142,15 @@ mysql> create table test.fts_ci_collation (
     tenant varchar(16) collate utf8mb4_general_ci, label varchar(32) collate utf8mb4_unicode_ci,
     suffix varchar(8) collate utf8mb4_bin, body text, payload int,
     primary key(tenant,label,suffix) clustered, fulltext index ft(body));
+
+func> wait_table test fts_ci_collation
+func> fts_state pause fts_ci_collation
 mysql> insert into test.fts_ci_collation values
     ('Team','Café ','A','needle',1), ('TEAM','CAFÉ','a','needle',2),
     ('team','Café','B','other',3), ('Else','Café','A','needle',4);
 
-func> wait_table test fts_ci_collation
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_collation "payload=2" body
 
 mysql> set session tidb_isolation_read_engines='tiflash';
     select hex(tenant) as team_hex, hex(label) as label_hex, hex(suffix) as suffix_hex, payload from test.fts_ci_collation where fts_match_word('needle', body) and tenant='team' and label='cafe';
@@ -132,5 +160,9 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 | 5465616D | 436166C3A920 | 41         | 1       |
 | 5445414D | 434146C389   | 61         | 2       |
 +----------+--------------+------------+---------+
+
+func> fts_state check {phase} fts_ci_collation "payload=2" body
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_collation;

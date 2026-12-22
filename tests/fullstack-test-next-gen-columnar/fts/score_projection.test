@@ -29,6 +29,9 @@ mysql> ALTER TABLE test.fts_ci_addr ADD FULLTEXT INDEX ft (first_name, last_name
 
 func> wait_table test fts_ci_addr
 
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_addr "id=4" last_name
+
 mysql> set session tidb_isolation_read_engines='tiflash';
     select id, fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) as s from test.fts_ci_addr where fts_match_word('smith', first_name, last_name, company, address_1, address_2, city, state, postcode, country, email, phone) order by id;
 {#REGEXP}^id\ts$
@@ -61,6 +64,10 @@ mysql> set session tidb_isolation_read_engines='tiflash';
 | 1  |
 | 4  |
 +----+
+
+func> fts_state check {phase} fts_ci_addr "id=4" last_name
+endfor>
+func> fts_state resume
 
 # Project the base column, its virtual length and the score together.
 mysql> alter table test.fts_ci_addr add column name_len int as (char_length(first_name)) virtual;

@@ -24,6 +24,9 @@ mysql> alter table test.fts_ci_ngram add fulltext index ft(body) with parser ngr
 func> wait_table test fts_ci_ngram
 mysql> insert into test.fts_ci_ngram values (3,'分布式数据库','新增');
 
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_ngram "id=3" body
+
 mysql> set session tidb_isolation_read_engines='tiflash';
     select id, title, body, hex(body) as bytes from test.fts_ci_ngram where fts_match_word('据库', body) order by id;
 {#REGEXP}^id\ttitle\tbody\tbytes$
@@ -36,6 +39,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 +----+
 | 2  |
 +----+
+
+func> fts_state check {phase} fts_ci_ngram "id=3" body
+endfor>
+func> fts_state resume
 
 mysql> update test.fts_ci_ngram set body='Storage' where id=2;
 

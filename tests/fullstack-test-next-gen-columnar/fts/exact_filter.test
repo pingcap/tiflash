@@ -20,13 +20,25 @@ mysql> create table test.fts_ci_exact (
     fulltext index ft(body with (standard), i with (exact), u with (exact),
     flag with (exact), b with (exact), f with (exact), e with (exact), ts with (exact), dt with (exact),
     yr with (exact), d with (exact), tm with (exact)));
+
+func> wait_table test fts_ci_exact
+func> fts_state pause fts_ci_exact
 mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, i, u, flag, b, f, e, ts, dt) values
     (1,'needle',-9223372036854775808,18446744073709551615,true,b'1',1.5,'red','2024-02-29 23:30:00','2024-02-29 23:30:00'),
     (2,'needle',0,0,false,b'0',0,'blue','2024-03-01 07:30:00','2024-03-01 07:30:00'),
     (3,'other',0,0,true,b'1',1.5,'red','2024-02-29 23:30:00','2024-02-29 23:30:00'),
     (4,'needle',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
 
-func> wait_table test fts_ci_exact
+mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, ts, yr, d, tm) values
+    (5,'spring','2024-03-10 09:30:00',2024,'2024-03-10','09:30:00'),
+    (6,'spring','2024-03-10 10:30:00',2023,'2024-03-11','10:30:00'),
+    (7,'other','2024-03-10 10:30:00',2024,'2024-03-10','09:30:00');
+mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, ts) values
+    (8,'autumn','2024-11-03 08:30:00'), (9,'autumn','2024-11-03 09:30:00'),
+    (10,'other','2024-11-03 09:30:00'), (11,'autumn','2024-11-03 10:30:00');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_exact "id in (1,5,9)" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_exact where fts_match_word('needle', body) and i=-9223372036854775808;
 +----+
@@ -94,11 +106,6 @@ mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+08:00'
 +----+
 
 # Los Angeles skips from 01:59 to 03:00 on March 10. DATE and TIME stay literal.
-mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, ts, yr, d, tm) values
-    (5,'spring','2024-03-10 09:30:00',2024,'2024-03-10','09:30:00'),
-    (6,'spring','2024-03-10 10:30:00',2023,'2024-03-11','10:30:00'),
-    (7,'other','2024-03-10 10:30:00',2024,'2024-03-10','09:30:00');
-
 mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles'; select id from test.fts_ci_exact where fts_match_word('spring', body) and ts='2024-03-10 01:30:00';
 +----+
 | id |
@@ -135,10 +142,6 @@ mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America
 +----+
 
 # Two distinct UTC instants map to the same local hour when daylight saving ends.
-mysql> set time_zone='+00:00'; insert into test.fts_ci_exact (id, body, ts) values
-    (8,'autumn','2024-11-03 08:30:00'), (9,'autumn','2024-11-03 09:30:00'),
-    (10,'other','2024-11-03 09:30:00'), (11,'autumn','2024-11-03 10:30:00');
-
 mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='America/Los_Angeles';
     select id, hour(ts) as local_hour, minute(ts) as local_minute from test.fts_ci_exact where fts_match_word('autumn', body) and ts>='2024-11-03 00:30:00' and ts<'2024-11-03 02:00:00';
 +----+------------+--------------+
@@ -153,14 +156,22 @@ mysql> set session tidb_isolation_read_engines='tiflash'; set time_zone='+00:00'
 id
 9
 
+func> fts_state check {phase} fts_ci_exact "id in (1,5,9)" body
+endfor>
+func> fts_state resume
+
 mysql> drop table test.fts_ci_exact;
 
 # TiFlash #11456: Exercise out-of-range constants with FTS and EXACT filters.
 mysql> drop table if exists test.fts_ci_tinyint;
 mysql> create table test.fts_ci_tinyint (id int primary key, body text, a tinyint, u tinyint unsigned, fulltext index ft(body with (standard), a with (exact), u with (exact)));
-mysql> insert into test.fts_ci_tinyint values (1,'needle',-128,0), (2,'needle',0,1), (3,'needle',127,255), (4,'needle',null,null), (5,'other',127,2);
 
 func> wait_table test fts_ci_tinyint
+func> fts_state pause fts_ci_tinyint
+mysql> insert into test.fts_ci_tinyint values (1,'needle',-128,0), (2,'needle',0,1), (3,'needle',127,255), (4,'needle',null,null), (5,'other',127,2);
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_tinyint "id=3" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tinyint where fts_match_word('needle', body) and a<128;
 +----+
@@ -179,6 +190,10 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 | 3  |
 +----+
 
+func> fts_state check {phase} fts_ci_tinyint "id=3" body
+endfor>
+func> fts_state resume
+
 mysql> drop table test.fts_ci_tinyint;
 
 # Combine exact string and single-precision filters. Empty and NULL tags must remain distinct.
@@ -186,11 +201,15 @@ mysql> drop table if exists test.fts_ci_tags;
 mysql> create table test.fts_ci_tags (
     id int primary key, body text, tag varchar(16) collate utf8mb4_bin, weight float,
     fulltext index ft(body with (standard), tag with (exact), weight with (exact)));
+
+func> wait_table test fts_ci_tags
+func> fts_state pause fts_ci_tags
 mysql> insert into test.fts_ci_tags values
     (1,'needle','A',1.25), (2,'needle','a',-0.5), (3,'needle','',1.25),
     (4,'needle',null,1.25), (5,'other','A',1.25), (6,'needle','B',1.25);
 
-func> wait_table test fts_ci_tags
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_tags "id=3" body
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tags where fts_match_word('needle', body) and tag in ('A','a') and weight=1.25;
 id
@@ -207,5 +226,9 @@ id
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_tags where fts_match_word('needle', body) and tag is null;
 id
 4
+
+func> fts_state check {phase} fts_ci_tags "id=3" body
+endfor>
+func> fts_state resume
 
 mysql> drop table test.fts_ci_tags;
