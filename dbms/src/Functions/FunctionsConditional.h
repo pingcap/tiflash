@@ -946,9 +946,27 @@ private:
         return false;
     }
 
-    /// Convert an enum branch (including enum elements nested in arrays) to the element-name
-    /// column expected by the inferred result type. Returns the original column and type when
-    /// no conversion is needed.
+    static bool typeContainsEnum(const DataTypePtr & type)
+    {
+        const auto nested = removeNullable(type);
+        if (nested->isEnum())
+            return true;
+        if (const auto * array_type = typeid_cast<const DataTypeArray *>(nested.get()))
+            return typeContainsEnum(array_type->getNestedType());
+        if (const auto * tuple_type = typeid_cast<const DataTypeTuple *>(nested.get()))
+        {
+            for (const auto & element : tuple_type->getElements())
+            {
+                if (typeContainsEnum(element))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// Convert an enum branch (including enum elements nested in arrays and tuples) to the
+    /// element-name column expected by the inferred result type. Returns the original column
+    /// and type when no conversion is needed.
     static std::pair<ColumnPtr, DataTypePtr> convertEnumBranchToResultType(
         const ColumnPtr & column,
         const DataTypePtr & type,
@@ -1020,6 +1038,48 @@ private:
                 std::make_shared<DataTypeArray>(converted_type)};
         }
 
+        if (const auto * tuple_type = typeid_cast<const DataTypeTuple *>(type.get()))
+        {
+            const auto * result_tuple_type = typeid_cast<const DataTypeTuple *>(removeNullable(result_type).get());
+            const auto * tuple_column = typeid_cast<const ColumnTuple *>(column.get());
+            if (!result_tuple_type || !tuple_column)
+                return {column, type};
+
+            const auto & elements = tuple_type->getElements();
+            const auto & result_elements = result_tuple_type->getElements();
+            if (elements.size() != result_elements.size())
+                return {column, type};
+
+            bool changed = false;
+            Columns converted_columns;
+            DataTypes converted_elements;
+            converted_columns.reserve(elements.size());
+            converted_elements.reserve(elements.size());
+            for (size_t i = 0; i < elements.size(); ++i)
+            {
+                auto [converted, converted_type]
+                    = convertEnumBranchToResultType(tuple_column->getColumns()[i], elements[i], result_elements[i]);
+                changed = changed || converted.get() != tuple_column->getColumns()[i].get();
+                converted_columns.push_back(std::move(converted));
+                converted_elements.push_back(std::move(converted_type));
+            }
+            if (!changed)
+                return {column, type};
+            return {ColumnTuple::create(converted_columns), std::make_shared<DataTypeTuple>(converted_elements)};
+        }
+
+        if (typeid_cast<const DataTypeFixedString *>(type.get()) != nullptr
+            && removeNullable(result_type)->isStringOrFixedString())
+        {
+            auto res = ColumnString::create();
+            for (size_t i = 0; i < column->size(); ++i)
+            {
+                const auto value = column->getDataAt(i);
+                res->insertData(value.data, value.size);
+            }
+            return {std::move(res), std::make_shared<DataTypeString>()};
+        }
+
         if (const auto * enum_type = dynamic_cast<const IDataTypeEnum *>(type.get());
             enum_type != nullptr && removeNullable(result_type)->isStringOrFixedString())
             return {enum_type->convertToNameColumn(*column), std::make_shared<DataTypeString>()};
@@ -1038,6 +1098,11 @@ private:
         if (!result_is_string && !result_is_array)
             return false;
 
+        const auto & arg_then = block.getByPosition(arguments[1]);
+        const auto & arg_else = block.getByPosition(arguments[2]);
+        if (!typeContainsEnum(arg_then.type) && !typeContainsEnum(arg_else.type))
+            return false;
+
         auto convert_enum_branch = [&](const ColumnWithTypeAndName & arg) -> ColumnWithTypeAndName {
             auto [column, type] = convertEnumBranchToResultType(arg.column, arg.type, result_type);
             if (column.get() == arg.column.get())
@@ -1045,8 +1110,6 @@ private:
             return {std::move(column), std::move(type), arg.name};
         };
 
-        const auto & arg_then = block.getByPosition(arguments[1]);
-        const auto & arg_else = block.getByPosition(arguments[2]);
         auto then_column = convert_enum_branch(arg_then);
         auto else_column = convert_enum_branch(arg_else);
         if (then_column.column.get() == arg_then.column.get() && else_column.column.get() == arg_else.column.get())

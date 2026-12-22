@@ -14,12 +14,16 @@
 
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>
+#include <Columns/ColumnFixedString.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
+#include <Columns/ColumnTuple.h>
 #include <Columns/ColumnVector.h>
 #include <DataStreams/SizeLimits.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeEnum.h>
+#include <DataTypes/DataTypeFixedString.h>
+#include <DataTypes/DataTypeTuple.h>
 #include <Interpreters/Set.h>
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTLiteral.h>
@@ -125,6 +129,66 @@ ColumnWithTypeAndName createNullableStringArrayColumn(const std::vector<std::vec
         ColumnArray::create(nullable_nested, offsets_ptr),
         std::make_shared<DataTypeArray>(makeNullable(std::make_shared<DataTypeString>())),
         "nullable_string_array"};
+}
+
+ColumnWithTypeAndName createEnumTupleArrayColumn(
+    const DataTypePtr & enum_type,
+    const std::vector<std::vector<Int16>> & rows)
+{
+    auto data = ColumnVector<Int16>::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (const auto & row : rows)
+    {
+        for (const auto value : row)
+            data->insert(value);
+        offsets->insert(data->size());
+    }
+    ColumnPtr data_ptr = std::move(data);
+    Columns tuple_columns{data_ptr};
+    ColumnPtr tuple_column = ColumnTuple::create(tuple_columns);
+    ColumnPtr offsets_ptr = std::move(offsets);
+    return {
+        ColumnArray::create(tuple_column, offsets_ptr),
+        std::make_shared<DataTypeArray>(std::make_shared<DataTypeTuple>(DataTypes{enum_type})),
+        "enum_tuple_array"};
+}
+
+ColumnWithTypeAndName createStringTupleArrayColumn(const std::vector<std::vector<String>> & rows)
+{
+    auto data = ColumnString::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (const auto & row : rows)
+    {
+        for (const auto & value : row)
+            data->insertData(value.data(), value.size());
+        offsets->insert(data->size());
+    }
+    ColumnPtr data_ptr = std::move(data);
+    Columns tuple_columns{data_ptr};
+    ColumnPtr tuple_column = ColumnTuple::create(tuple_columns);
+    ColumnPtr offsets_ptr = std::move(offsets);
+    return {
+        ColumnArray::create(tuple_column, offsets_ptr),
+        std::make_shared<DataTypeArray>(std::make_shared<DataTypeTuple>(DataTypes{std::make_shared<DataTypeString>()})),
+        "string_tuple_array"};
+}
+
+ColumnWithTypeAndName createFixedStringArrayColumn(const std::vector<std::vector<String>> & rows)
+{
+    auto data = ColumnFixedString::create(1);
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (const auto & row : rows)
+    {
+        for (const auto & value : row)
+            data->insertData(value.data(), value.size());
+        offsets->insert(data->size());
+    }
+    ColumnPtr data_ptr = std::move(data);
+    ColumnPtr offsets_ptr = std::move(offsets);
+    return {
+        ColumnArray::create(data_ptr, offsets_ptr),
+        std::make_shared<DataTypeArray>(std::make_shared<DataTypeFixedString>(1)),
+        "fixed_string_array"};
 }
 } // namespace
 
@@ -424,6 +488,39 @@ TEST_F(TestEnumFunctions, IfWithNullableEnumArrayAndStringArray)
                 createColumn<UInt8>({1, 0}),
                 createNullableEnumArrayColumn(enum_type, {{1}, {1}}),
                 createStringArrayColumn({{"a"}, {"a"}})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithEnumTupleArrays)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    /// Tuple elements nested in enum arrays must be converted to element names as well.
+    ASSERT_COLUMN_EQ(
+        createStringTupleArrayColumn({{"x"}, {"a"}}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createEnumTupleArrayColumn(enum_type, {{1}, {1}}),
+                createStringTupleArrayColumn({{"a"}, {"a"}})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithEnumArrayAndFixedStringArray)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    /// Array(Enum) and Array(FixedString) infer Array(String), so the FixedString branch
+    /// must be converted to String elements as well.
+    ASSERT_COLUMN_EQ(
+        createStringArrayColumn({{"x"}, {"a"}}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createEnumArrayColumn(enum_type, {{1}, {1}}),
+                createFixedStringArrayColumn({{"a"}, {"a"}})},
             nullptr,
             true));
 }
