@@ -1,7 +1,7 @@
 # TiDB CAST compatibility for refresh writes
 
 This change builds on [TiFlash #11463](https://github.com/pingcap/tiflash/pull/11463).
-It covers direct CAST evaluation in step 2 of the
+It covers direct CAST evaluation in step 2 and the dependent `DATE()` check from step 3b of the
 [refresh plan](https://github.com/windtalker/tidb/blob/0b2cb9b170cbbcc37c0d4140821387cceb3faaa9/docs/design/2026-12-16-tiflash-strict-mode/implementation.md).
 The reference is TiDB's [vectorized CAST implementation](https://github.com/pingcap/tidb/blob/771b32305b29ccc04b47c0bc85395a396c3d604f/pkg/expression/builtin_cast_vec.go)
 and its scalar equivalents. SQL checks used a local TiDB build at `e51a8506edf7`.
@@ -35,6 +35,17 @@ DROP TEMPORARY TABLE cast_result, cast_source;
 ```
 
 ## Request assumptions
+
+TiDB pushes `DATE(bigint_col)` as `Date(CastIntAsTime(bigint_col))`. With an
+explicit SQL mode, the inner CAST preserves integer zero as a zero DATETIME.
+`DATE()` checks the full value before discarding the time. `NO_ZERO_DATE`
+rejects an all-zero value. `NO_ZERO_IN_DATE` rejects a nonzero value with
+month or day zero. The statement flags determine whether a rejected value
+produces NULL or raises an error.
+
+Older requests can omit `sql_mode`. For these requests the nullable integer
+to time CAST keeps its previous NULL result for zero. An explicit mode of
+`0` allows the zero date. `StrictCast.DateAfterIntegerCast` covers both cases.
 
 The tests supply the effective flags, SQL mode and packet limit. They use nullable
 output types for invalid temporal input and for a binary result that exceeds the

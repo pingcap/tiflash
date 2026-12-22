@@ -66,7 +66,7 @@ bool scanTimeArgs(const std::vector<String> & seps, std::initializer_list<int *>
     for (auto * ptr : list)
     {
         const auto & part = seps[i++];
-        const auto end = part.data() + part.size();
+        const auto * const end = part.data() + part.size();
         const auto [pos, err] = std::from_chars(part.data(), end, *ptr);
         if (err != std::errc{} || pos != end)
             return false;
@@ -878,7 +878,7 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
             MyDateTime date_time(0);
             // Numbers outside the supported range must go through the caller's error policy.
             Int64 number = 0;
-            const auto end = seps[0].data() + l;
+            const auto * const end = seps[0].data() + l;
             const auto [pos, err] = std::from_chars(seps[0].data(), end, number);
             if (err != std::errc{} || pos != end || numberToDateTime(number, date_time, true, allowInvalidDate))
             {

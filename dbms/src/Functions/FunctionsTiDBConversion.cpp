@@ -28,7 +28,7 @@ namespace
 std::string_view trimSpace(std::string_view value)
 {
     // strings.TrimSpace in TiDB includes Unicode separators and NEXT LINE.
-    const auto spaceLength = [](std::string_view text) -> size_t {
+    const auto space_length = [](std::string_view text) -> size_t {
         const auto c = static_cast<UInt8>(text.front());
         if (c < 0x80)
             return c == ' ' || (c >= '\t' && c <= '\r');
@@ -37,7 +37,7 @@ std::string_view trimSpace(std::string_view value)
     };
     while (!value.empty())
     {
-        const auto length = spaceLength(value);
+        const auto length = space_length(value);
         if (!length)
             break;
         value.remove_prefix(length);
@@ -47,7 +47,7 @@ std::string_view trimSpace(std::string_view value)
         size_t pos = value.size() - 1;
         while (pos && UTF8::isContinuationOctet(value[pos]))
             --pos;
-        if (spaceLength(value.substr(pos)) != value.size() - pos)
+        if (space_length(value.substr(pos)) != value.size() - pos)
             break;
         value.remove_suffix(value.size() - pos);
     }
@@ -158,7 +158,7 @@ UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext
 
     // TiDB parses positive text into uint64 even for a SIGNED target.
     UInt64 magnitude = 0;
-    const auto end = value.data() + value.size();
+    const auto * const end = value.data() + value.size();
     const auto [ptr, ec] = std::from_chars(value.data(), end, magnitude);
     if (ptr != end)
         dag.handleTruncateError("cast string as integer");

@@ -21,6 +21,7 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Flash/Coprocessor/DAGExpressionAnalyzer.h>
 #include <Flash/Coprocessor/DAGExpressionAnalyzerHelper.h>
+#include <Functions/FunctionFactory.h>
 #include <Functions/FunctionHelpers.h>
 #include <Functions/FunctionsTiDBConversion.h>
 #include <TestUtils/ColumnsToTiPBExpr.h>
@@ -703,9 +704,110 @@ TEST_F(StrictCast, TemporalPolicies)
         cast(createColumn<String>({"0000-00-00", "2024-01-00"}), target));
 }
 
+TEST_F(StrictCast, DateAfterIntegerCast)
+{
+    // Replay the projection and inputs in fullstack-test/expr/date.test, plus a NULL row.
+    const auto input = createColumn<Nullable<Int64>>(
+        {0, 1, -1, 111111, 11111111111111, 20201212, 20201212111111, -20201212, -20201212111111, 99999999999999, {}},
+        "col_int");
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::ScalarFunc);
+    expr.set_sig(tipb::ScalarFuncSig::Date);
+    expr.mutable_field_type()->set_tp(TiDB::TypeDate);
+    auto * child = expr.add_children();
+    *child = columnsToTiPBExpr(
+        "tidb_cast",
+        {0, 1},
+        {input, createCastTypeConstColumn("Nullable(MyDateTime(0))")},
+        nullptr,
+        "");
+    child->set_sig(tipb::ScalarFuncSig::CastIntAsTime);
+    const auto evaluate = [&]() {
+        Block block({input});
+        DAGExpressionAnalyzer analyzer(block, *context);
+        ExpressionActionsChain chain;
+        auto & step = analyzer.initAndGetLastStep(chain);
+        const auto result = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+        step.required_output = {result};
+        chain.finalize();
+        step.actions->execute(block);
+        return block.getByName(result);
+    };
+    const auto short_date = MyDate(2011, 11, 11).toPackedUInt();
+    const auto long_date = MyDate(1111, 11, 11).toPackedUInt();
+    const auto valid = MyDate(2020, 12, 12).toPackedUInt();
+    const auto expected
+        = createColumn<Nullable<MyDate>>({{}, {}, {}, short_date, long_date, valid, valid, {}, {}, {}, {}});
+    constexpr auto flags = TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING;
+
+    policy(strict_mode, flags);
+    ASSERT_COLUMN_EQ(expected, evaluate());
+    ASSERT_EQ(getDAGContext().getWarningCount(), 6);
+
+    policy(0, flags);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<MyDate>>({0, {}, {}, short_date, long_date, valid, valid, {}, {}, {}, {}}),
+        evaluate());
+    ASSERT_EQ(getDAGContext().getWarningCount(), 5);
+
+    request.clear_sql_mode();
+    request.set_flags(flags);
+    dag_context_ptr = std::make_unique<DAGContext>(request, "LegacyDate", 1);
+    context->setDAGContext(dag_context_ptr.get());
+    ASSERT_FALSE(getDAGContext().hasSQLMode());
+    ASSERT_COLUMN_EQ(expected, evaluate());
+    ASSERT_EQ(getDAGContext().getWarningCount(), 5);
+}
+
+TEST_F(StrictCast, DateZeroModes)
+{
+    const MyDateTime zero(0);
+    const MyDateTime zero_with_time(0, 0, 0, 1, 0, 0, 0);
+    const MyDateTime zero_month(2024, 0, 15, 0, 0, 0, 0);
+    const MyDateTime zero_day(2024, 7, 0, 0, 0, 0, 0);
+    const MyDateTime year_zero(0, 5, 1, 12, 30, 1, 123456);
+    const auto input = createDateTimeColumn({zero, zero_with_time, zero_month, zero_day, year_zero, {}}, 6);
+    const auto valid = MyDate(0, 5, 1).toPackedUInt();
+    policy(TiDBSQLMode::NO_ZERO_DATE, loose_flags);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<MyDate>>({{}, 0, zero_month.toPackedUInt(), zero_day.toPackedUInt(), valid, {}}),
+        executeFunction("tidbDate", input));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 1);
+
+    policy(TiDBSQLMode::NO_ZERO_IN_DATE, loose_flags);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<MyDate>>({0, {}, {}, {}, valid, {}}), executeFunction("tidbDate", input));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 3);
+
+    policy(strict_mode, insert);
+    EXPECT_THROW(executeFunction("tidbDate", createDateTimeColumnConst(2, zero, 0)), TiFlashException);
+    EXPECT_THROW(executeFunction("tidbDate", createColumn<MyDate>({zero_day.toPackedUInt()})), TiFlashException);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<MyDate>>({valid, {}}),
+        executeFunction("tidbDate", createDateTimeColumn({year_zero, {}}, 6)));
+
+    policy(strict_mode, insert | TiDBSQLFlags::IGNORE_TRUNCATE);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<MyDate>>({{}, {}, {}, {}, valid, {}}), executeFunction("tidbDate", input));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 0);
+}
+
+TEST_F(StrictCast, DateSkipsUnselectedErrors)
+{
+    const auto valid = MyDate(2024, 5, 1).toPackedUInt();
+    const auto input = createColumn<MyDate>({0, valid});
+    const auto function = FunctionFactory::instance().get("tidbDate", *context)->build({input});
+    ASSERT_TRUE(function->canThrow());
+    Block block({input, {nullptr, function->getReturnType(), "result"}});
+    function->executeWithMask(block, {0}, 1, IColumn::Filter{0, 1});
+    ASSERT_COLUMN_EQ(createColumn<Nullable<MyDate>>({{}, valid}), block.getByPosition(1));
+    policy(loose_mode, loose_flags);
+    ASSERT_FALSE(function->canThrow());
+    policy(0, insert);
+    ASSERT_FALSE(function->canThrow());
+}
+
 TEST_F(StrictCast, ParseTimeWithCarry)
 {
-    const auto target = "Nullable(MyDateTime(0))";
+    const String target = "Nullable(MyDateTime(0))";
     for (const String text : {"2024-02-31 23:59:59.6", "2024-01-00 23:59:59.5", "9999-12-31 23:59:59.9"})
     {
         SCOPED_TRACE(text);
@@ -1533,11 +1635,13 @@ try
         executeFunction(
             func_name,
             {createColumn<Nullable<UInt32>>({MAX_UINT32}), createCastTypeConstColumn("Nullable(MyDateTime(6))")}));
-    ASSERT_COLUMN_EQ(
-        createDateTimeColumn({MyDateTime(0)}, 6),
-        executeFunction(
-            func_name,
-            {createColumn<Nullable<UInt64>>({0}), createCastTypeConstColumn("Nullable(MyDateTime(6))")}));
+    const ColumnsWithTypeAndName zero_args{
+        createColumn<Nullable<UInt64>>({0}),
+        createCastTypeConstColumn("Nullable(MyDateTime(6))")};
+    ASSERT_FALSE(getDAGContext().hasSQLMode());
+    ASSERT_COLUMN_EQ(createDateTimeColumn({{}}, 6), executeFunction(func_name, zero_args));
+    getDAGContext().setSQLMode(0);
+    ASSERT_COLUMN_EQ(createDateTimeColumn({MyDateTime(0)}, 6), executeFunction(func_name, zero_args));
     ASSERT_COLUMN_EQ(
         createDateTimeColumn({{}, {}}, 6),
         executeFunction(

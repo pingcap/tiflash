@@ -1197,8 +1197,16 @@ public:
 
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
 
+            // Older requests omit sql_mode and relied on the integer cast returning NULL for zero.
+            // With an explicit mode (including 0), preserve zero and let DATE() apply its own rules.
+            const bool legacy_zero = !dag.hasSQLMode();
             for (size_t i = 0; i < size; ++i)
             {
+                if (return_nullable && legacy_zero && vec_from[i] == 0)
+                {
+                    (*vec_null_map_to)[i] = 1;
+                    continue;
+                }
                 MyDateTime datetime(0, 0, 0, 0, 0, 0, 0);
                 if (numberToDateTime(vec_from[i], datetime, true, allow_invalid_date))
                     invalid(i);
