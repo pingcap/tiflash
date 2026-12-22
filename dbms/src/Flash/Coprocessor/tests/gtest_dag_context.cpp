@@ -15,6 +15,7 @@
 #include <Common/Decimal.h>
 #include <Common/TiFlashException.h>
 #include <Flash/Coprocessor/DAGContext.h>
+#include <Flash/Coprocessor/RemoteRequest.h>
 #include <TiDB/Schema/TiDB.h>
 #include <gtest/gtest.h>
 #include <kvproto/disaggregated.pb.h>
@@ -22,6 +23,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <optional>
 
 namespace DB
 {
@@ -29,9 +31,21 @@ namespace tests
 {
 namespace
 {
-tipb::DAGRequest makeDecimalRequest()
+constexpr UInt64 loose_mode
+    = TiDBSQLMode::NO_ZERO_DATE | TiDBSQLMode::NO_ZERO_IN_DATE | TiDBSQLMode::ERROR_FOR_DIVISION_BY_ZERO;
+constexpr UInt64 strict_mode = loose_mode | TiDBSQLMode::STRICT_TRANS_TABLES;
+
+tipb::DAGRequest makeDecimalRequest(
+    UInt64 flags = 0,
+    std::optional<UInt64> mode = std::nullopt,
+    std::optional<UInt64> limit = std::nullopt)
 {
     tipb::DAGRequest request;
+    request.set_flags(flags);
+    if (mode)
+        request.set_sql_mode(*mode);
+    if (limit)
+        request.set_max_allowed_packet(*limit);
     auto * root = request.mutable_root_executor();
     root->set_tp(tipb::ExecType::TypeTableScan);
     root->set_executor_id("scan");
@@ -119,6 +133,147 @@ TEST(DAGContextTest, FlagsTest)
 
     context.delFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING);
     ASSERT_EQ(context.getFlags(), TiDBSQLFlags::IN_LOAD_DATA_STMT);
+}
+
+TEST(DAGContextTest, SQLSettingsPreservePresence)
+{
+    tipb::DAGRequest forwarded;
+    const auto check = [&](std::optional<UInt64> mode, std::optional<UInt64> limit) {
+        auto request = makeDecimalRequest(TiDBSQLFlags::IN_INSERT_STMT, mode, limit);
+        checkContextConstructors(request, [&](auto && make_context) {
+            const auto context = make_context();
+            EXPECT_EQ(context->getFlags(), request.flags());
+            EXPECT_EQ(context->hasSQLMode(), mode.has_value());
+            EXPECT_EQ(context->getSQLMode(), mode.value_or(0));
+            EXPECT_EQ(context->allowInvalidDate(), (mode.value_or(0) & TiDBSQLMode::ALLOW_INVALID_DATES) != 0);
+            EXPECT_EQ(context->getMaxAllowedPacket(), limit);
+
+            // Reuse the destination to catch stale fields across consecutive requests.
+            context->fillSQLSettings(forwarded);
+            EXPECT_EQ(forwarded.flags(), request.flags());
+            EXPECT_EQ(forwarded.has_sql_mode(), mode.has_value());
+            EXPECT_EQ(forwarded.sql_mode(), request.sql_mode());
+            EXPECT_EQ(forwarded.has_max_allowed_packet(), limit.has_value());
+            EXPECT_EQ(forwarded.max_allowed_packet(), request.max_allowed_packet());
+        });
+    };
+
+    check(strict_mode | TiDBSQLMode::ALLOW_INVALID_DATES, 8192);
+    check(std::nullopt, std::nullopt);
+    check(0, 0);
+    check(std::nullopt, UInt64{1} << 32);
+    check(TiDBSQLMode::STRICT_TRANS_TABLES, std::nullopt);
+}
+
+TEST(DAGContextTest, SQLModeChangesPreserveExplicitZero)
+{
+    DAGContext context(1);
+    EXPECT_FALSE(context.hasSQLMode());
+    EXPECT_FALSE(context.getMaxAllowedPacket().has_value());
+    context.delSQLMode(TiDBSQLMode::ALLOW_INVALID_DATES);
+    EXPECT_FALSE(context.hasSQLMode());
+    context.addSQLMode(TiDBSQLMode::ALLOW_INVALID_DATES);
+    EXPECT_TRUE(context.allowInvalidDate());
+    context.delSQLMode(TiDBSQLMode::ALLOW_INVALID_DATES);
+    EXPECT_TRUE(context.hasSQLMode());
+    EXPECT_EQ(context.getSQLMode(), 0);
+}
+
+TEST(DAGContextTest, RemoteReadPreservesSQLSettings)
+{
+    auto request = makeDecimalRequest();
+    auto * scan = request.mutable_root_executor()->mutable_tbl_scan();
+    scan->set_table_id(1);
+    scan->mutable_columns(0)->set_column_id(2);
+    TiDB::TableInfo table;
+    table.id = 1;
+    table.columns.emplace_back().id = 2;
+
+    const auto build = [&] {
+        DAGContext context(request, "DAGContextTest", 1);
+        const TiDBTableScan table_scan(&request.root_executor(), "scan", context);
+        return RemoteRequest::build({}, context, table_scan, table, {}, 0, "", Logger::get("DAGContextTest"));
+    };
+    const auto legacy = build();
+    EXPECT_FALSE(legacy.dag_request.has_sql_mode());
+    EXPECT_FALSE(legacy.dag_request.has_max_allowed_packet());
+
+    request.set_flags(TiDBSQLFlags::IN_INSERT_STMT);
+    request.set_sql_mode(0);
+    request.set_max_allowed_packet(8192);
+    const auto remote = build();
+    EXPECT_EQ(remote.dag_request.flags(), request.flags());
+    EXPECT_TRUE(remote.dag_request.has_sql_mode());
+    EXPECT_EQ(remote.dag_request.sql_mode(), 0);
+    EXPECT_EQ(remote.dag_request.max_allowed_packet(), 8192);
+}
+
+TEST(DAGContextTest, ConversionErrorsFollowStatementFlags)
+{
+    using namespace TiDBSQLFlags;
+    const auto check = [](UInt64 flags, std::optional<UInt64> mode, bool should_throw, UInt64 warnings) {
+        SCOPED_TRACE(flags);
+        SCOPED_TRACE(mode.value_or(0));
+        auto request = makeDecimalRequest(flags, mode);
+        DAGContext context(request, "DAGContextTest", 1);
+        EXPECT_EQ(context.canThrowOnTruncate(), should_throw);
+        EXPECT_EQ(context.getWarningCount(), 0);
+
+        const auto check_error = [&](auto && evaluate) {
+            if (should_throw)
+                EXPECT_THROW(evaluate(), TiFlashException);
+            else
+                EXPECT_NO_THROW(evaluate());
+            EXPECT_EQ(context.getWarningCount(), warnings);
+            context.clearWarnings();
+        };
+        check_error([&] { context.handleTruncateError("truncated"); });
+        check_error([&] { context.handleOverflowError("overflow"); });
+        check_error([&] { context.handleInvalidTime("invalid", Errors::Types::WrongValue); });
+        check_error([&] { context.handleInvalidTime("truncated", Errors::Types::Truncated); });
+        EXPECT_THROW(context.handleInvalidTime("other", Errors::Coprocessor::BadRequest), TiFlashException);
+        EXPECT_EQ(context.getWarningCount(), 0);
+    };
+
+    check(IN_INSERT_STMT, std::nullopt, true, 0);
+    check(IN_INSERT_STMT, strict_mode, true, 0);
+    check(IN_UPDATE_OR_DELETE_STMT, strict_mode, true, 0);
+    check(IN_INSERT_STMT | TRUNCATE_AS_WARNING, loose_mode, false, 1);
+    check(IN_INSERT_STMT | TRUNCATE_AS_WARNING, strict_mode, false, 1); // INSERT IGNORE
+    check(IN_SELECT_STMT | TRUNCATE_AS_WARNING, strict_mode, false, 1);
+    check(IN_INSERT_STMT | IGNORE_TRUNCATE, strict_mode, false, 0);
+    check(IN_INSERT_STMT | IGNORE_TRUNCATE | TRUNCATE_AS_WARNING, strict_mode, false, 0);
+}
+
+TEST(DAGContextTest, DivisionByZeroPolicy)
+{
+    using namespace TiDBSQLFlags;
+    const auto check = [](UInt64 flags, std::optional<UInt64> mode, bool should_throw, UInt64 warnings) {
+        SCOPED_TRACE(flags);
+        SCOPED_TRACE(mode.value_or(0));
+        auto request = makeDecimalRequest(flags, mode);
+        DAGContext context(request, "DAGContextTest", 1);
+        EXPECT_EQ(context.canThrowOnDivisionByZero(), should_throw);
+        EXPECT_EQ(context.getWarningCount(), 0);
+        if (should_throw)
+        {
+            EXPECT_THROW(context.handleDivisionByZero(), TiFlashException);
+        }
+        else
+        {
+            EXPECT_NO_THROW(context.handleDivisionByZero());
+        }
+        EXPECT_EQ(context.getWarningCount(), warnings);
+    };
+
+    check(IN_INSERT_STMT, std::nullopt, false, 0);
+    check(IN_INSERT_STMT, 0, false, 0);
+    check(IN_INSERT_STMT, TiDBSQLMode::STRICT_TRANS_TABLES, false, 0);
+    check(IN_INSERT_STMT, loose_mode, false, 1);
+    check(IN_INSERT_STMT, strict_mode, true, 0);
+    check(IN_UPDATE_OR_DELETE_STMT, loose_mode | TiDBSQLMode::STRICT_ALL_TABLES, true, 0);
+    check(IN_INSERT_STMT | DIVIDED_BY_ZERO_AS_WARNING, strict_mode, false, 1);
+    check(IN_SELECT_STMT, strict_mode, false, 1);
 }
 
 } // namespace tests
