@@ -12,9 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/Exception.h>
 #include <TiDB/Decode/RowCodec.h>
 #include <TiDB/tests/RowCodecTestUtils.h>
 #include <gtest/gtest.h>
+
+namespace DB
+{
+namespace ErrorCodes
+{
+extern const int INCORRECT_DATA;
+} // namespace ErrorCodes
+} // namespace DB
 
 namespace DB::tests
 {
@@ -177,6 +186,73 @@ TEST(RowV2Suite, BigRow)
         ColumnIDValue(3, String(std::numeric_limits<UInt16>::max() - 8, 'a')),
         ColumnIDValue(2, std::numeric_limits<Float64>::min()),
         ColumnIDValue(1, DecimalField(ToDecimal<Float64, Decimal32>(1234.56789, 5), 5)));
+}
+
+TEST(RowV2Suite, EnumValue)
+{
+    constexpr size_t element_count = 32767;
+    auto [table_info, fields] = getEnumTableInfoAndFields(1, element_count, Field(UInt64(0)));
+    auto decoding_schema = getDecodingStorageSchemaSnapshot(table_info);
+    // Indices 128..255 used to be sign-extended from one byte and decoded as negative values.
+    for (UInt64 value : {0UL, 1UL, 127UL, 128UL, 255UL, 256UL, 32767UL})
+    {
+        fields[0] = Field(value);
+        WriteBufferFromOwnString ss;
+        encodeRowV2(table_info, fields, ss);
+        auto block = decodeRowToBlock(ss.str(), decoding_schema);
+        ASSERT_EQ(block.columns(), 1UL);
+        ASSERT_EQ((*block.getByPosition(0).column)[0].safeGet<Int64>(), static_cast<Int64>(value));
+    }
+}
+
+TEST(RowV2Suite, NullableEnumValue)
+{
+    auto [table_info, fields] = getEnumTableInfoAndFields(1, 300, Field(UInt64(128)), /* nullable */ true);
+    auto decoding_schema = getDecodingStorageSchemaSnapshot(table_info);
+    WriteBufferFromOwnString ss;
+    encodeRowV2(table_info, fields, ss);
+    auto block = decodeRowToBlock(ss.str(), decoding_schema);
+    const auto & column = *block.getByPosition(0).column;
+    ASSERT_TRUE(column.isColumnNullable());
+    ASSERT_EQ(column[0].safeGet<Int64>(), 128);
+}
+
+TEST(RowV2Suite, EnumValueOutOfRange)
+{
+    constexpr size_t element_count = 32767;
+    auto [table_info, fields] = getEnumTableInfoAndFields(1, element_count, Field(UInt64(0)));
+    auto decoding_schema = getDecodingStorageSchemaSnapshot(table_info);
+    for (UInt64 value : {32768UL, 65535UL})
+    {
+        fields[0] = Field(value);
+        WriteBufferFromOwnString ss;
+        encodeRowV2(table_info, fields, ss);
+        auto encoded = ss.str();
+
+        try
+        {
+            decodeRowToBlock(encoded, decoding_schema);
+            FAIL() << "Expected decoding enum value " << value << " to fail";
+        }
+        catch (const Exception & e)
+        {
+            ASSERT_EQ(e.code(), ErrorCodes::INCORRECT_DATA);
+        }
+
+        const auto & col_id_to_block_pos = decoding_schema->getColId2BlockPosMap();
+        auto iter = col_id_to_block_pos.begin();
+        for (size_t i = 0; i < 3; ++i)
+            ++iter;
+        Block block = createBlockSortByColumnID(decoding_schema);
+        ASSERT_FALSE(appendRowToBlock(
+            encoded,
+            iter,
+            col_id_to_block_pos.end(),
+            block,
+            3,
+            decoding_schema,
+            /* force_decode */ false));
+    }
 }
 
 } // namespace DB::tests

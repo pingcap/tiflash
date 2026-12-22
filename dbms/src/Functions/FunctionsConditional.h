@@ -25,6 +25,7 @@
 #include <Columns/ColumnVector.h>
 #include <Common/typeid_cast.h>
 #include <DataTypes/DataTypeArray.h>
+#include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypeFixedString.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
@@ -945,6 +946,44 @@ private:
         return false;
     }
 
+    bool executeWithConvertedEnumBranches(Block & block, const ColumnNumbers & arguments, size_t result) const
+    {
+        const auto & result_type = block.getByPosition(result).type;
+        const auto result_nested = removeNullable(result_type);
+        if (result_nested->isEnum() || !result_nested->isStringOrFixedString())
+            return false;
+
+        auto convert_enum_branch = [](const ColumnWithTypeAndName & arg) -> ColumnWithTypeAndName {
+            const auto nested_type = removeNullable(arg.type);
+            const auto * enum_type = dynamic_cast<const IDataTypeEnum *>(nested_type.get());
+            if (!enum_type)
+                return arg;
+
+            ColumnPtr column = enum_type->convertToNameColumn(*arg.column);
+            if (column->isColumnConst())
+                column = column->convertToFullColumnIfConst();
+            DataTypePtr type = arg.type->isNullable() ? makeNullable(std::make_shared<DataTypeString>())
+                                                      : std::make_shared<DataTypeString>();
+            return {std::move(column), std::move(type), arg.name};
+        };
+
+        const auto & arg_then = block.getByPosition(arguments[1]);
+        const auto & arg_else = block.getByPosition(arguments[2]);
+        auto then_column = convert_enum_branch(arg_then);
+        auto else_column = convert_enum_branch(arg_else);
+        if (then_column.column.get() == arg_then.column.get() && else_column.column.get() == arg_else.column.get())
+            return false;
+
+        Block temporary_block{
+            block.getByPosition(arguments[0]),
+            std::move(then_column),
+            std::move(else_column),
+            {nullptr, result_type, ""}};
+        executeImpl(temporary_block, {0, 1, 2}, 3);
+        block.getByPosition(result).column = temporary_block.getByPosition(3).column;
+        return true;
+    }
+
 public:
     String getName() const override { return name; }
 
@@ -973,6 +1012,8 @@ public:
 
     void executeImpl(Block & block, const ColumnNumbers & arguments, size_t result) const override
     {
+        if (executeWithConvertedEnumBranches(block, arguments, result))
+            return;
         if (executeForNullableCondition(block, arguments, result) || executeForNullThenElse(block, arguments, result)
             || executeForNullableThenElse(block, arguments, result))
             return;

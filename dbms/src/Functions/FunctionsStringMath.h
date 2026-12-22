@@ -120,22 +120,33 @@ struct ConvImpl
             is_negative = true;
             ++begin_pos_iter;
         }
+        else if (*begin_pos_iter == '+')
+        {
+            ++begin_pos_iter;
+        }
         auto begin_pos = begin_pos_iter - arg.begin();
 
 #if __has_include(<charconv>)
         UInt64 value;
         auto from_chars_res = std::from_chars(arg.data() + begin_pos, arg.data() + arg.size(), value, from_base);
-        if (from_chars_res.ec != std::errc{})
+        if (from_chars_res.ec == std::errc::invalid_argument)
+        {
+            /// TiDB only converts the valid prefix of the argument, e.g. CONV('z', 10, 2) returns 0.
+            value = 0;
+        }
+        else if (from_chars_res.ec != std::errc{})
         {
             throw Exception(fmt::format("Int too big to conv: {}", arg.c_str() + begin_pos));
         }
 #else
+        errno = 0;
         UInt64 value = strtoull(arg.c_str() + begin_pos, nullptr, from_base);
-        if (errno)
+        if (errno == ERANGE)
         {
             errno = 0;
             throw Exception(fmt::format("Int too big to conv: {}", arg.c_str() + begin_pos));
         }
+        errno = 0;
 #endif
 
 

@@ -895,6 +895,37 @@ private:
                 StrCmpRetColType>(block, result, c0, c1, c0_string, c1_string, c0_const, c1_const);
     }
 
+    /// TiDB compares enum values by their element names, and an enum is compared with
+    /// a string as if it was the string of its element name. Materialize the enum columns
+    /// as string columns and then reuse the string comparison implementation.
+    bool executeEnumAsString(
+        Block & block,
+        size_t result,
+        const ColumnWithTypeAndName & left,
+        const ColumnWithTypeAndName & right) const
+    {
+        const auto * left_enum = dynamic_cast<const IDataTypeEnum *>(left.type.get());
+        const auto * right_enum = dynamic_cast<const IDataTypeEnum *>(right.type.get());
+
+        ColumnPtr left_name_column;
+        ColumnPtr right_name_column;
+        const IColumn * c0 = left.column.get();
+        const IColumn * c1 = right.column.get();
+
+        if (left_enum != nullptr)
+        {
+            left_name_column = left_enum->convertToNameColumn(*c0);
+            c0 = left_name_column.get();
+        }
+        if (right_enum != nullptr)
+        {
+            right_name_column = right_enum->convertToNameColumn(*c1);
+            c1 = right_name_column.get();
+        }
+
+        return executeString(block, result, c0, c1);
+    }
+
     void executeDateOrDateTimeOrEnumWithConstString(
         Block & block,
         size_t result,
@@ -1329,9 +1360,7 @@ public:
                   && right_is_string) /// You can compare the date, datetime and an enumeration with a constant string.
               || (left_is_string && right_is_date) || (left_is_date_time && right_is_date_time)
               || (left_is_date_time && right_is_string) || (left_is_string && right_is_date_time)
-              || (left_is_enum && right_is_enum
-                  && arguments[0]->getName()
-                      == arguments[1]->getName()) /// only equivalent enum type values can be compared against
+              || (left_is_enum && right_is_enum) /// enums are compared by their element names
               || (left_is_enum && right_is_string) || (left_is_string && right_is_enum)
               || (left_tuple && right_tuple && left_tuple->getElements().size() == right_tuple->getElements().size())
               || (arguments[0]->equals(*arguments[1]))))
@@ -1395,6 +1424,17 @@ public:
         const bool left_is_num = col_left_untyped->isNumeric();
         const bool right_is_num = col_right_untyped->isNumeric();
 
+        /// TiDB compares enum values by their element names. An enum compared with
+        /// a string behaves like the string of the element name, and an enum compared
+        /// with another enum compares the names as well.
+        const bool left_is_enum = col_with_type_and_name_left.type->isEnum();
+        const bool right_is_enum = col_with_type_and_name_right.type->isEnum();
+        const bool left_is_string = col_with_type_and_name_left.type->isString();
+        const bool right_is_string = col_with_type_and_name_right.type->isString();
+        if (((left_is_enum && (right_is_enum || right_is_string)) || (right_is_enum && left_is_string))
+            && executeEnumAsString(block, result, col_with_type_and_name_left, col_with_type_and_name_right))
+            return;
+
         if (left_is_num && right_is_num)
         {
             if (!(executeDateWithDateTimeOrDateTimeWithDate(
@@ -1454,6 +1494,14 @@ public:
         const IColumn * col_right_untyped = block.getByPosition(arguments[1]).column.get();
 
         bool success = executeString(block, result, col_left_untyped, col_right_untyped);
+        if (!success)
+        {
+            /// Enums are compared by their element names.
+            const auto & left = block.getByPosition(arguments[0]);
+            const auto & right = block.getByPosition(arguments[1]);
+            if (left.type->isEnum() || right.type->isEnum())
+                success = executeEnumAsString(block, result, left, right);
+        }
         if (!success)
         {
             throw Exception(fmt::format(

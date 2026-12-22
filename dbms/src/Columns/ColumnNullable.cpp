@@ -234,9 +234,14 @@ void ColumnNullable::insertData(const char * pos, size_t length)
     }
 }
 
-bool ColumnNullable::decodeTiDBRowV2Datum(size_t cursor, const String & raw_value, size_t length, bool force_decode)
+bool ColumnNullable::decodeTiDBRowV2Datum(
+    size_t cursor,
+    const String & raw_value,
+    size_t length,
+    bool force_decode,
+    bool decode_as_unsigned)
 {
-    if (!getNestedColumn().decodeTiDBRowV2Datum(cursor, raw_value, length, force_decode))
+    if (!getNestedColumn().decodeTiDBRowV2Datum(cursor, raw_value, length, force_decode, decode_as_unsigned))
         return false;
     getNullMapData().push_back(0);
     return true;
