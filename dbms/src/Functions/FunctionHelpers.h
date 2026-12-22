@@ -120,7 +120,7 @@ const ColumnConst * checkAndGetColumnConstStringOrFixedString(const IColumn * co
 template <typename T>
 inline std::enable_if_t<!IsDecimal<T>, Field> toField(const T & x)
 {
-    return Field(typename NearestFieldType<T>::Type(x));
+    return Field(static_cast<typename NearestFieldType<T>::Type>(x));
 }
 
 template <typename T>
@@ -139,8 +139,6 @@ Block createBlockWithNestedColumns(const Block & block, const ColumnNumbers & ar
 
 /// Similar function as above. Additionally transform the result type if needed.
 Block createBlockWithNestedColumns(const Block & block, const ColumnNumbers & args, size_t result);
-
-bool functionIsInOperator(const String & name);
 
 bool functionIsInOrGlobalInOperator(const String & name);
 
@@ -192,7 +190,7 @@ std::unique_ptr<IGetVecHelper<T>> IGetVecHelper<T>::getHelper(const ColumnConst 
 }
 
 static Field FIELD_NULL = toField(Null{});
-static Field FIELD_INT8_1 = toField(Int8(1));
-static Field FIELD_INT8_0 = toField(Int8(0));
+static Field FIELD_INT8_1 = toField(static_cast<Int8>(1));
+static Field FIELD_INT8_0 = toField(static_cast<Int8>(0));
 
 } // namespace DB

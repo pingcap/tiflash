@@ -34,6 +34,7 @@
 #include <Flash/Mpp/MppVersion.h>
 #include <Flash/Mpp/Utils.h>
 #include <Flash/ServiceUtils.h>
+#include <Functions/FunctionHelpers.h>
 #include <IO/Buffer/MemoryReadWriteBuffer.h>
 #include <IO/IOThreadPools.h>
 #include <Interpreters/Context.h>
@@ -1209,6 +1210,7 @@ grpc::Status FlashService::GetDisaggConfig(
     const disaggregated::GetDisaggConfigRequest *,
     disaggregated::GetDisaggConfigResponse * response)
 {
+<<<<<<< HEAD
     if (!context->getSharedContextDisagg()->isDisaggregatedStorageMode())
     {
         return grpc::Status(
@@ -1216,6 +1218,46 @@ grpc::Status FlashService::GetDisaggConfig(
             fmt::format(
                 "can not handle GetDisaggConfig with mode={}",
                 magic_enum::enum_name(context->getSharedContextDisagg()->disaggregated_mode)));
+=======
+    return grpc::Status(
+        grpc::StatusCode::UNIMPLEMENTED,
+        "GetDisaggConfig is no longer supported; S3 settings come from the local config");
+}
+
+void ensureSystemTableIdentifier(const ASTIdentifier & identifier)
+{
+    // Unqualified names use the current database, which is not system.
+    const auto * database
+        = identifier.children.size() == 2 ? typeid_cast<const ASTIdentifier *>(identifier.children[0].get()) : nullptr;
+    if (!database || database->name != "system")
+        throw Exception("GetTiFlashSystemTable only allows SELECT from system", ErrorCodes::READONLY);
+}
+
+void ensureSelectFromSystemDatabase(const IAST & node)
+{
+    if (const auto * table_expression = typeid_cast<const ASTTableExpression *>(&node))
+    {
+        if (table_expression->table_function)
+            throw Exception("GetTiFlashSystemTable only allows SELECT from system", ErrorCodes::READONLY);
+
+        if (const auto * identifier
+            = typeid_cast<const ASTIdentifier *>(table_expression->database_and_table_name.get()))
+            ensureSystemTableIdentifier(*identifier);
+    }
+    else if (const auto * function = typeid_cast<const ASTFunction *>(&node))
+    {
+        // Arguments are strings, then execution calls getTable on the global context.
+        if (Poco::icompare(function->name, "hasColumnInTable") == 0)
+            throw Exception("GetTiFlashSystemTable only allows SELECT from system", ErrorCodes::READONLY);
+
+        // `x IN other_db.t` is an identifier, not a table expression. Execution rewrites it to SELECT FROM that table.
+        if (functionIsInOrGlobalInOperator(function->name) && function->arguments
+            && function->arguments->children.size() >= 2)
+        {
+            if (const auto * identifier = typeid_cast<const ASTIdentifier *>(function->arguments->children[1].get()))
+                ensureSystemTableIdentifier(*identifier);
+        }
+>>>>>>> b180edf929 (flash: block tidbIn/tidbNotIn table references in GetTiFlashSystemTable (#11465))
     }
 
     CPUAffinityManager::getInstance().bindSelfGrpcThread();
