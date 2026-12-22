@@ -424,6 +424,8 @@ bool DAGContext::canThrowOnDivisionByZero() const
 
 void DAGContext::handleTruncateErrorInternal(const String & msg)
 {
+    if (hasFlag(TiDBSQLFlags::IGNORE_TRUNCATE))
+        return;
     if (canThrowOnTruncate())
         throw TiFlashException(msg, Errors::Types::Truncated);
     appendWarning(msg);

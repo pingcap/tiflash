@@ -211,7 +211,7 @@ TEST(DAGContextTest, RemoteReadPreservesSQLSettings)
 TEST(DAGContextTest, ConversionErrorsFollowStatementFlags)
 {
     using namespace TiDBSQLFlags;
-    const auto check = [](UInt64 flags, std::optional<UInt64> mode, bool should_throw) {
+    const auto check = [](UInt64 flags, std::optional<UInt64> mode, bool should_throw, UInt64 warnings) {
         SCOPED_TRACE(flags);
         SCOPED_TRACE(mode.value_or(0));
         auto request = makeDecimalRequest(flags, mode);
@@ -221,16 +221,11 @@ TEST(DAGContextTest, ConversionErrorsFollowStatementFlags)
 
         const auto check_error = [&](auto && evaluate) {
             if (should_throw)
-            {
                 EXPECT_THROW(evaluate(), TiFlashException);
-                EXPECT_EQ(context.getWarningCount(), 0);
-            }
             else
-            {
                 EXPECT_NO_THROW(evaluate());
-                EXPECT_EQ(context.getWarningCount(), 1);
-                context.clearWarnings();
-            }
+            EXPECT_EQ(context.getWarningCount(), warnings);
+            context.clearWarnings();
         };
         check_error([&] { context.handleTruncateError("truncated"); });
         check_error([&] { context.handleOverflowError("overflow"); });
@@ -240,13 +235,14 @@ TEST(DAGContextTest, ConversionErrorsFollowStatementFlags)
         EXPECT_EQ(context.getWarningCount(), 0);
     };
 
-    check(IN_INSERT_STMT, std::nullopt, true);
-    check(IN_INSERT_STMT, strict_mode, true);
-    check(IN_UPDATE_OR_DELETE_STMT, strict_mode, true);
-    check(IN_INSERT_STMT | TRUNCATE_AS_WARNING, loose_mode, false);
-    check(IN_INSERT_STMT | TRUNCATE_AS_WARNING, strict_mode, false); // INSERT IGNORE
-    check(IN_SELECT_STMT | TRUNCATE_AS_WARNING, strict_mode, false);
-    check(IN_INSERT_STMT | IGNORE_TRUNCATE, strict_mode, false);
+    check(IN_INSERT_STMT, std::nullopt, true, 0);
+    check(IN_INSERT_STMT, strict_mode, true, 0);
+    check(IN_UPDATE_OR_DELETE_STMT, strict_mode, true, 0);
+    check(IN_INSERT_STMT | TRUNCATE_AS_WARNING, loose_mode, false, 1);
+    check(IN_INSERT_STMT | TRUNCATE_AS_WARNING, strict_mode, false, 1); // INSERT IGNORE
+    check(IN_SELECT_STMT | TRUNCATE_AS_WARNING, strict_mode, false, 1);
+    check(IN_INSERT_STMT | IGNORE_TRUNCATE, strict_mode, false, 0);
+    check(IN_INSERT_STMT | IGNORE_TRUNCATE | TRUNCATE_AS_WARNING, strict_mode, false, 0);
 }
 
 TEST(DAGContextTest, DivisionByZeroPolicy)
