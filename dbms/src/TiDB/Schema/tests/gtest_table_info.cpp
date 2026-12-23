@@ -185,8 +185,9 @@ CATCH
 
 TEST(TiDBTableInfoTest, NGramBloomColumns)
 {
-    static_assert(static_cast<UInt8>(SchemaActionType::ModifyTiFlashNgramBloom) == 201);
-    static_assert(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM == 4096);
+    static_assert(static_cast<Int8>(SchemaActionType::ModifyTiFlashNgramBloom) == 97);
+    static_assert(SchemaActionType::ModifyTiFlashNgramBloom < SchemaActionType::MaxRecognizedType);
+    static_assert(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM == 8192);
 
     // TiDB serializes these entries by column ID, independently of the column order.
     const String json = R"json({

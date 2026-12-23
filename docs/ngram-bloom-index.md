@@ -7,19 +7,18 @@ rows are distributed in handle order. For example, if 64 matches are clustered
 in one of 64 packs, the filter can exclude up to 63 packs. If each pack contains
 one match, it must retain all 64, even at the same row selectivity.
 
-## TiDB compatibility
+## Protocol
 
-The companion implementation in [TiDB #73969](https://github.com/pingcap/tidb/pull/73969)
-uses schema action 201 and sets DAG flag bit 12 to disable pruning. TiDB
-master also uses bit 12 for TiKV short-circuit evaluation. A TiDB port must
-keep these meanings separate when constructing TiFlash requests. Otherwise
-enabling short-circuit evaluation can disable pruning on configured tables.
-The original LIKE expression still determines the result.
+TiFlash reads schema action `97` (`ModifyTiFlashNgramBloom`) for SET, UNSET
+and gram size changes. DAG flag bit 13 (`8192`) disables N-gram Bloom pruning
+for a request. Bit 12 is independent and has no effect on pruning. The original
+LIKE expression still determines the result.
 
 ## Quick start
 
-Upgrade TiFlash and all TiDB nodes before using this feature. TiDB needs
-[column-level DDL support](https://github.com/pingcap/tidb/pull/73969).
+Upgrade TiFlash and all TiDB nodes before using this feature. The
+[companion TiDB change](https://github.com/pingcap/tidb/pull/75130) must use
+the same schema action and DAG flag.
 Use a quiet Classic test cluster with one TiFlash instance and the new
 collation protocol. Open a UTF-8 TiDB session and a native TiFlash client
 (`tiflash client` on the replica with its configured host and TCP port).

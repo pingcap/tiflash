@@ -1613,25 +1613,28 @@ try
                        "id\":0,\"affected_options\":null}";
     ASSERT_NO_THROW(diff.deserialize(data));
 
-    const auto assert_mv_action = [](const Int32 action, const SchemaActionType expected_action) {
-        SchemaDiff mv_diff;
-        const auto mv_data = fmt::format(
+    const auto assert_action = [](const Int32 action, const SchemaActionType expected_action) {
+        SchemaDiff action_diff;
+        const auto action_data = fmt::format(
             "{{\"version\":40,\"type\":{},\"schema_id\":69,\"table_id\":71,\"old_table_id\":70,\"old_schema_id\":0,"
             "\"affected_options\":null}}",
             action);
-        ASSERT_NO_THROW(mv_diff.deserialize(mv_data));
-        ASSERT_EQ(mv_diff.type, expected_action);
+        ASSERT_NO_THROW(action_diff.deserialize(action_data));
+        ASSERT_EQ(action_diff.type, expected_action);
     };
-    assert_mv_action(85, SchemaActionType::ActionCreateMaterializedViewLog);
-    assert_mv_action(86, SchemaActionType::ActionCreateMaterializedView);
-    assert_mv_action(87, SchemaActionType::ActionDropMaterializedViewLog);
-    assert_mv_action(88, SchemaActionType::ActionDropMaterializedView);
-    assert_mv_action(89, SchemaActionType::ActionAlterMaterializedViewRefresh);
-    assert_mv_action(90, SchemaActionType::ActionAlterMaterializedViewLogPurge);
-    assert_mv_action(91, SchemaActionType::ActionAlterMaterializedViewAttributes);
-    assert_mv_action(92, SchemaActionType::ActionMViewRefreshOutOfPlaceCutover);
-    assert_mv_action(93, SchemaActionType::ActionCreateMaterializedViewShadow);
-    assert_mv_action(94, SchemaActionType::ActionDropMaterializedViewShadow);
+    assert_action(85, SchemaActionType::ActionCreateMaterializedViewLog);
+    assert_action(86, SchemaActionType::ActionCreateMaterializedView);
+    assert_action(87, SchemaActionType::ActionDropMaterializedViewLog);
+    assert_action(88, SchemaActionType::ActionDropMaterializedView);
+    assert_action(89, SchemaActionType::ActionAlterMaterializedViewRefresh);
+    assert_action(90, SchemaActionType::ActionAlterMaterializedViewLogPurge);
+    assert_action(91, SchemaActionType::ActionAlterMaterializedViewAttributes);
+    assert_action(92, SchemaActionType::ActionMViewRefreshOutOfPlaceCutover);
+    assert_action(93, SchemaActionType::ActionCreateMaterializedViewShadow);
+    assert_action(94, SchemaActionType::ActionDropMaterializedViewShadow);
+    assert_action(95, SchemaActionType::ActionAlterTableAffinityPolicy);
+    assert_action(96, SchemaActionType::ActionRecalculateStorageClassInterval);
+    assert_action(97, SchemaActionType::ModifyTiFlashNgramBloom);
 }
 CATCH
 
@@ -3399,7 +3402,7 @@ TEST_F(SchemaSyncTest, NGramBloomConfigDDL)
 try
 {
     SchemaDiff change{};
-    change.deserialize(R"({"type":201,"version":1,"schema_id":1,"table_id":2,"old_schema_id":0,"old_table_id":0})");
+    change.deserialize(R"({"type":97,"version":1,"schema_id":1,"table_id":2,"old_schema_id":0,"old_table_id":0})");
     ASSERT_EQ(change.type, SchemaActionType::ModifyTiFlashNgramBloom);
     NGramBloomExchange tables(*this, global_ctx, false);
     auto & info = tables.table("pt");

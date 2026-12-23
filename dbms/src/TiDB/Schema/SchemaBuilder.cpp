@@ -461,6 +461,7 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         else
         {
             // >= SchemaActionType::MaxRecognizedType
+            // log down the Int8 value directly
             LOG_WARNING(log, "Unsupported change type: {}, diff_version={}", fmt::underlying(diff.type), diff.version);
         }
 

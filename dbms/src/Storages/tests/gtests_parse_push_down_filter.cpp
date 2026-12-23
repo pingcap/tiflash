@@ -149,9 +149,9 @@ try
                  "type":{"Tp":15,"Flag":1,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
         "index_info":[],"tiflash_ngram_bloom":[{"column_id":2,"gram_size":3}],
         "tiflash_replica":{"Count":1}})json";
-    for (bool disabled : {false, true})
-    {
-        const UInt64 flags = TiDBSQLFlags::IN_SELECT_STMT | (disabled ? TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM : 0);
+    const auto check = [&](UInt64 extra_flags, bool disabled) {
+        SCOPED_TRACE(extra_flags);
+        const UInt64 flags = TiDBSQLFlags::IN_SELECT_STMT | extra_flags;
         auto filter = generatePushDownExecutor(
             *ctx,
             table,
@@ -173,7 +173,13 @@ try
         EXPECT_EQ(matches.getUInt(0), 0);
         EXPECT_EQ(matches.getUInt(1), 0);
         EXPECT_EQ(matches.getUInt(2), 1);
-    }
+    };
+
+    constexpr UInt64 short_circuit = 1u << 12u;
+    check(0, false);
+    check(short_circuit, false);
+    check(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM, true);
+    check(short_circuit | TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM, true);
 }
 CATCH
 

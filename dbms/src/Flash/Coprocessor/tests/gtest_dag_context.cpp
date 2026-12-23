@@ -134,11 +134,16 @@ TEST(DAGContextTest, NGramBloomSwitchSurvivesRemoteRead)
     // The handle column is synthesized when building the retry schema.
     scan->mutable_columns(0)->set_column_id(MutSup::extra_handle_id);
     const auto log = Logger::get("DAGContextTest");
-    for (bool disabled : {false, true})
+    // Use the wire values independently of the TiFlash flag definitions.
+    constexpr UInt64 short_circuit = 1u << 12u;
+    constexpr UInt64 disable_bloom = 1u << 13u;
+    for (const auto bits : {UInt64{0}, short_circuit, disable_bloom, short_circuit | disable_bloom})
     {
-        const UInt64 flags = TiDBSQLFlags::IN_SELECT_STMT | (disabled ? TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM : 0);
+        SCOPED_TRACE(bits);
+        const auto flags = TiDBSQLFlags::IN_SELECT_STMT | bits;
         request.set_flags(flags);
         DAGContext dag_context(request, TablesRegionsInfo{}, NullspaceID, "", DAGRequestKind::Cop, "", 0, "", log);
+        EXPECT_EQ(dag_context.hasFlag(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM), (bits & disable_bloom) != 0);
         const TiDBTableScan table_scan(&request.root_executor(), "scan", dag_context);
         auto retry = RemoteRequest::build({}, dag_context, table_scan, table, {}, 0, "", log);
         EXPECT_EQ(retry.dag_request.flags(), flags);
