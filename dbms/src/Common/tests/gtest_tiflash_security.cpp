@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Common/Exception.h>
+#include <Common/RedactHelpers.h>
 #include <Common/TiFlashSecurity.h>
 #include <Poco/File.h>
 #include <Poco/FileStream.h>
@@ -198,6 +199,35 @@ TEST(TiFlashSecurityTest, RedactLogConfigInitialization)
         security_config.init(*config);
         EXPECT_EQ(security_config.redactInfoLog(), expect);
     }
+}
+
+TEST(TiFlashSecurityTest, RedactLogHotReloadAppliesProcessState)
+{
+    const auto log = Logger::get();
+    Redact::setRedactLog(RedactMode::Disable);
+
+    auto config = loadConfigFromString("[security]\nredact_info_log = false");
+    TiFlashSecurityConfig security_config(log);
+    security_config.init(*config);
+    ASSERT_FALSE(Redact::setRedactLog(security_config.redactInfoLog()));
+    ASSERT_EQ(Redact::stringToDebugString("user-key"), "user-key");
+
+    // Changing only redact_info_log does not count as a cert update, but the
+    // parsed mode must still be applied to the process-wide Redact state.
+    config = loadConfigFromString("[security]\nredact_info_log = true");
+    ASSERT_FALSE(security_config.update(*config));
+    ASSERT_EQ(security_config.redactInfoLog(), RedactMode::Enable);
+    ASSERT_TRUE(Redact::setRedactLog(security_config.redactInfoLog()));
+    EXPECT_EQ(Redact::stringToDebugString("user-key"), "?");
+    ASSERT_FALSE(Redact::setRedactLog(security_config.redactInfoLog()));
+
+    config = loadConfigFromString("[security]\nredact_info_log = \"marker\"");
+    ASSERT_FALSE(security_config.update(*config));
+    ASSERT_EQ(security_config.redactInfoLog(), RedactMode::Marker);
+    ASSERT_TRUE(Redact::setRedactLog(security_config.redactInfoLog()));
+    EXPECT_EQ(Redact::stringToDebugString("user-key"), "‹user-key›");
+
+    Redact::setRedactLog(RedactMode::Disable);
 }
 
 TEST(TiFlashSecurityTest, Update)
