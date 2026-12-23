@@ -109,7 +109,7 @@ void DMFilePackFilterResult::refineWithNGramBloom(
         if (!packs)
             continue;
         scan_context->ngram_covered_packs
-            += std::count_if(packs->begin(), packs->end(), [](const auto & entry) { return bool(entry); });
+            += std::count_if(packs->begin(), packs->end(), [](const auto & entry) { return entry != nullptr; });
         const auto & type = dmfile->getColumnStat(col_id).type;
         for (const auto * predicate : predicates)
         {

@@ -132,7 +132,7 @@ public:
         const String & table_name,
         const Context & context,
         UInt64 read_tso,
-        bool from_history = false)
+        bool from_history)
         = 0;
 
     /// Rename the table.

@@ -1465,7 +1465,7 @@ void StorageDeltaMerge::alterNGramBloomColumns(
         {
             // Complete the interrupted ALTER before persisting a changed configuration with its columns.
             auto pending = tidb_table_info;
-            alterSchemaChange(lock, pending, getDatabaseName(), getTableName(), context, 0);
+            alterSchemaChange(lock, pending, getDatabaseName(), getTableName(), context, 0, /*from_history=*/false);
         }
         auto next = tidb_table_info;
         next.tiflash_ngram_bloom = table_info.tiflash_ngram_bloom;

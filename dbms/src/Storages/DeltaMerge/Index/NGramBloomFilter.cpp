@@ -80,7 +80,7 @@ template <typename Visit>
 bool visitBits(UInt64 hash, NGramBloomParameters params, Visit visit)
 {
     const auto bit_mask = params.logical_bytes * 8 - 1;
-    UInt32 pos = static_cast<UInt32>(hash);
+    auto pos = static_cast<UInt32>(hash);
     const UInt32 stride = static_cast<UInt32>(hash >> 32) | 1;
     for (UInt32 i = 0; i < params.hash_count; ++i, pos += stride)
     {
@@ -92,7 +92,7 @@ bool visitBits(UInt64 hash, NGramBloomParameters params, Visit visit)
 
 UInt8 bitMask(UInt32 bit)
 {
-    return UInt8(1u << (bit % 8));
+    return static_cast<UInt8>(1u << (bit % 8));
 }
 
 template <typename TestBit>
@@ -230,7 +230,7 @@ NGramBloomPayload NGramBloomPayload::encode(const NGramBloomFilter & filter)
     // when halving. Keep the last accepted bitmap until the next size is tested.
     const UInt8 * data = filter.bits.data();
     UInt32 size = filter.bits.size();
-    std::array<UInt8, NGramBloomFilter::Bytes - 1> workspace;
+    std::array<UInt8, NGramBloomFilter::Bytes - 1> workspace{};
     UInt8 * next = workspace.data();
     // For one absent gram the estimated false-positive probability is density^k.
     // Cap folding at 1% estimated probability and at 50% density.

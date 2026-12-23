@@ -24,7 +24,7 @@ namespace
 template <typename Backend>
 void writeFrames(WriteBuffer & out, size_t frame_size, std::string_view data)
 {
-    ChecksumFrame<Backend> frame;
+    ChecksumFrame<Backend> frame{};
     // Padding is part of the on-disk header, as in FramedChecksumWriteBuffer.
     std::memset(&frame, 0, sizeof(frame));
     while (!data.empty())

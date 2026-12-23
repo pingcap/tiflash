@@ -348,7 +348,8 @@ TEST_F(SchemaSyncTest, SchemaReadWatermarkApplyAfterSchemaFailure)
                     storage->getDatabaseName(),
                     storage->getTableName(),
                     global_ctx,
-                    tso);
+                    tso,
+                    /*from_history=*/false);
             };
             apply_schema(old_info, 100);
             const auto old_snapshot = snapshot();
@@ -483,8 +484,14 @@ try
         const auto new_column_id = full_info.columns.back().id;
         auto apply_schema = [&](TiDB::TableInfo & info, UInt64 tso) {
             auto lock = storage->lockForAlter(getThreadNameAndID());
-            storage
-                ->alterSchemaChange(lock, info, storage->getDatabaseName(), storage->getTableName(), global_ctx, tso);
+            storage->alterSchemaChange(
+                lock,
+                info,
+                storage->getDatabaseName(),
+                storage->getTableName(),
+                global_ctx,
+                tso,
+                /*from_history=*/false);
         };
         auto snapshot = [&] {
             auto lock = storage->lockStructureForShare(getThreadNameAndID());
@@ -567,8 +574,14 @@ TEST_F(SchemaSyncTest, SchemaReadWatermarkCommittedApply)
     table_info.columns.back().id = 3;
     {
         auto lock = storage->lockForAlter(getThreadNameAndID());
-        storage
-            ->alterSchemaChange(lock, table_info, storage->getDatabaseName(), storage->getTableName(), global_ctx, 200);
+        storage->alterSchemaChange(
+            lock,
+            table_info,
+            storage->getDatabaseName(),
+            storage->getTableName(),
+            global_ctx,
+            200,
+            /*from_history=*/false);
     }
     auto write_info = table_info;
     auto old_column = table_info.columns.back();
@@ -628,7 +641,8 @@ TEST_F(SchemaSyncTest, SchemaReadWatermarkPreservedAcrossTableStateChanges)
                 storage->getDatabaseName(),
                 storage->getTableName(),
                 global_ctx,
-                tso);
+                tso,
+                /*from_history=*/false);
         };
         apply(100);
         const auto old_schema = snapshot();
@@ -3245,7 +3259,14 @@ try
         auto local = storage->getTableInfo();
         local.tiflash_ngram_bloom = {{local.columns.front().id, 3}};
         ++local.replica_info.count;
-        storage->alterSchemaChange(lock, local, storage->getDatabaseName(), storage->getTableName(), global_ctx, 0);
+        storage->alterSchemaChange(
+            lock,
+            local,
+            storage->getDatabaseName(),
+            storage->getTableName(),
+            global_ctx,
+            0,
+            /*from_history=*/false);
         EXPECT_EQ(storage->getTableInfo().replica_info.count, local.replica_info.count);
     }
     EXPECT_TRUE(storage->getTableInfo().tiflash_ngram_bloom.empty());

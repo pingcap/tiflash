@@ -1552,7 +1552,14 @@ protected:
         constexpr UInt64 base = 100000000;
         auto certify = [&](UInt64 tso) {
             auto lock = storage->lockForAlter(getThreadNameAndID());
-            storage->alterSchemaChange(lock, table_info, storage->getDatabaseName(), storage->getTableName(), ctx, tso);
+            storage->alterSchemaChange(
+                lock,
+                table_info,
+                storage->getDatabaseName(),
+                storage->getTableName(),
+                ctx,
+                tso,
+                /*from_history=*/false);
         };
         certify(base + 100);
         const RegionID region_id = 19;

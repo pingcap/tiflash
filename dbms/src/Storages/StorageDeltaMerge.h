@@ -175,7 +175,7 @@ public:
         const String & table_name,
         const Context & context,
         UInt64 read_tso,
-        bool from_history = false) override;
+        bool from_history) override;
 
     void setTableInfo(const TiDB::TableInfo & table_info_) override { tidb_table_info = table_info_; }
 

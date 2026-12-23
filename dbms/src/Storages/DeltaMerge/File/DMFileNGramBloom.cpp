@@ -232,8 +232,9 @@ std::shared_ptr<const NGramBloomPacks> readSummary(
     const auto directory_size = directorySize(stats.size());
     RUNTIME_CHECK(directory_size <= max_directory_bytes);
     const auto directory = reader.readMetadata(offset, directory_size);
-    auto contents = std::string_view(directory).substr(0, directory.size() - sizeof(UInt64));
-    auto trailer = std::string_view(directory).substr(contents.size());
+    const std::string_view directory_view = directory;
+    auto contents = directory_view.substr(0, directory_view.size() - sizeof(UInt64));
+    auto trailer = directory_view.substr(contents.size());
     RUNTIME_CHECK(takeLE<UInt64>(trailer) == directoryChecksum(header_bytes, contents));
 
     const auto & config = *file.getConfiguration();

@@ -611,7 +611,8 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
                     name_mapper.mapDatabaseName(database_id, keyspace_id),
                     name_mapper.mapTableName(local_table_info),
                     context,
-                    /*read_tso=*/0);
+                    /*read_tso=*/0,
+                    /*from_history=*/false);
             }
             LOG_INFO(
                 log,
@@ -639,7 +640,8 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
             name_mapper.mapDatabaseName(database_id, keyspace_id),
             name_mapper.mapTableName(local_logical_storage_table_info),
             context,
-            /*read_tso=*/0);
+            /*read_tso=*/0,
+            /*from_history=*/false);
     }
     LOG_INFO(
         log,
@@ -773,7 +775,8 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
         name_mapper.mapDatabaseName(database_id, keyspace_id),
         name_mapper.mapTableName(updated_table_info),
         context,
-        /*read_tso=*/0);
+        /*read_tso=*/0,
+        /*from_history=*/false);
 
     GET_METRIC(tiflash_schema_internal_ddl_count, type_apply_partition).Increment();
     LOG_INFO(
