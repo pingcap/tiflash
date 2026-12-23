@@ -199,7 +199,7 @@ template <typename ExpectedT, typename ActualT, typename ExpectedDisplayT, typen
     if (expected.type->isNullable() && actual.type->isNullable())
     {
         expected_type = removeNullable(expected.type);
-        actual_type = removeNullable(expected.type);
+        actual_type = removeNullable(actual.type);
     }
 
     return columnEqual(

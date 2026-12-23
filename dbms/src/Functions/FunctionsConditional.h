@@ -973,7 +973,15 @@ private:
         const DataTypePtr & result_type)
     {
         if (type->equals(*result_type))
+        {
+            /// A constant nullable column already matches the inferred nullable result type,
+            /// but downstream nullable handlers don't recognize ColumnConst(ColumnNullable),
+            /// so materialize it before dispatch.
+            if (const auto * const_column = typeid_cast<const ColumnConst *>(column.get());
+                const_column != nullptr && const_column->getDataColumn().isColumnNullable())
+                return {const_column->convertToFullColumnIfConst(), type};
             return {column, type};
+        }
 
         /// Promote a non-nullable branch to the nullable result type so that both branches
         /// have compatible types, e.g. String and Nullable(String) elements inside arrays.

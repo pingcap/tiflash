@@ -458,6 +458,29 @@ TEST_F(TestEnumFunctions, IfWithConstNullableEnumAndStringBranches)
             true));
 }
 
+TEST_F(TestEnumFunctions, IfWithConstNullableStringAndEnumBranch)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    auto string_data = ColumnString::create();
+    string_data->insertData("hello", 5);
+    ColumnPtr string_data_ptr = std::move(string_data);
+    ColumnPtr null_map = ColumnUInt8::create(1, 0);
+    ColumnPtr nullable_string = ColumnNullable::create(string_data_ptr, null_map);
+    ColumnPtr const_nullable_string = ColumnConst::create(nullable_string, 2);
+    /// The constant nullable String branch already matches the inferred Nullable(String)
+    /// type and must still be materialized for downstream nullable handlers.
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>({"hello", "y"}, {0, 0}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                {const_nullable_string, makeNullable(std::make_shared<DataTypeString>()), "str_col"},
+                createEnumColumn(enum_type, {1, 2})},
+            nullptr,
+            true));
+}
+
 TEST_F(TestEnumFunctions, IfWithNullableConditionAndEnumBranch)
 {
     const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
