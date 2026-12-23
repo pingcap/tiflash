@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use crate::{
     interfaces_ffi::{
         BaseBuffView, EngineStoreServerHelper, EngineStoreServerStatus, HttpRequestRes, MsgPBType,
-        RaftStoreProxyFFIHelper, RawCppStringPtr, RawVoidPtr, StoreStats,
+        RaftStoreProxyFFIHelper, RawCppPtrType, RawCppStringPtr, RawVoidPtr, StoreStats,
         RAFT_STORE_PROXY_MAGIC_NUMBER, RAFT_STORE_PROXY_VERSION,
     },
     UnwrapExternCFunc,
@@ -52,6 +52,7 @@ pub trait EngineStoreServerHelperExt {
     fn check_http_uri_available(&self, path: &str) -> bool;
     fn get_config(&self, full: bool) -> Option<Vec<u8>>;
     fn gen_cpp_string(&self, data: &[u8]) -> RawCppStringPtr;
+    fn gc_raw_cpp_ptr(&self, ptr: RawVoidPtr, type_: RawCppPtrType);
     fn set_pb_msg_by_bytes(&self, type_: MsgPBType, ptr: RawVoidPtr, buff: BaseBuffView);
 }
 
@@ -106,7 +107,20 @@ impl EngineStoreServerHelperExt for EngineStoreServerHelper {
     }
 
     fn gen_cpp_string(&self, data: &[u8]) -> RawCppStringPtr {
-        unsafe { self.fn_gen_cpp_string.into_inner()(data.into()).ptr.cast() }
+        // Transfer ownership to the C++ caller. `into_raw` prevents Drop from
+        // freeing the string while C++ still needs it.
+        unsafe {
+            self.fn_gen_cpp_string.into_inner()(data.into())
+                .into_raw()
+                .cast()
+        }
+    }
+
+    fn gc_raw_cpp_ptr(&self, ptr: RawVoidPtr, type_: RawCppPtrType) {
+        debug_assert!(self.fn_gc_raw_cpp_ptr.is_some());
+        unsafe {
+            self.fn_gc_raw_cpp_ptr.into_inner()(ptr, type_);
+        }
     }
 
     fn set_pb_msg_by_bytes(&self, type_: MsgPBType, ptr: RawVoidPtr, buff: BaseBuffView) {
