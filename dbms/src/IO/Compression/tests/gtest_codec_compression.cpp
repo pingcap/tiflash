@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/Exception.h>
 #include <Common/PODArray.h>
 #include <Common/config.h>
 #include <IO/Compression/tests/CodecTestSequence.h>
@@ -400,6 +401,40 @@ INSTANTIATE_TEST_CASE_P(
             generateSeq<UInt16>(G(RepeatGenerator<UInt16>(0))),
             generateSeq<UInt32>(G(RepeatGenerator<UInt32>(0))),
             generateSeq<UInt64>(G(RepeatGenerator<UInt64>(0))))));
+
+TEST(DeltaFORCodecTest, RejectTooSmallOrUnalignedDecompressedSize)
+try
+{
+    auto check_rejects_bad_size = [](CompressionDataType data_type, UInt32 elem_size) {
+        CompressionSetting setting(CompressionMethodByte::DeltaFOR);
+        setting.data_type = data_type;
+        const auto codec = CompressionCodecFactory::create(setting);
+
+        std::vector<char> source(elem_size * 4, 1);
+        PODArray<char> encoded(codec->getCompressedReserveSize(static_cast<UInt32>(source.size())));
+        const UInt32 encoded_size
+            = codec->compress(source.data(), static_cast<UInt32>(source.size()), encoded.data());
+
+        std::vector<char> dest(elem_size * 4);
+        for (UInt32 bad_size = 1; bad_size < elem_size; ++bad_size)
+        {
+            EXPECT_THROW(
+                codec->decompress(encoded.data(), encoded_size, dest.data(), bad_size),
+                Exception);
+        }
+        if (elem_size > 1)
+        {
+            EXPECT_THROW(
+                codec->decompress(encoded.data(), encoded_size, dest.data(), elem_size + 1),
+                Exception);
+        }
+    };
+
+    check_rejects_bad_size(CompressionDataType::Int16, sizeof(Int16));
+    check_rejects_bad_size(CompressionDataType::Int32, sizeof(Int32));
+    check_rejects_bad_size(CompressionDataType::Int64, sizeof(Int64));
+}
+CATCH
 
 // INSTANTIATE_TEST_CASE_P(
 //     RandomishInt,
