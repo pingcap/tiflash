@@ -418,11 +418,7 @@ try
 
     std::vector<char> oversized_dest(source.size() + 8);
     EXPECT_THROW(
-        codec->decompress(
-            encoded.data(),
-            encoded_size,
-            oversized_dest.data(),
-            static_cast<UInt32>(source.size() + 8)),
+        codec->decompress(encoded.data(), encoded_size, oversized_dest.data(), static_cast<UInt32>(source.size() + 8)),
         Exception);
 }
 CATCH
@@ -437,21 +433,16 @@ try
 
         std::vector<char> source(elem_size * 4, 1);
         PODArray<char> encoded(codec->getCompressedReserveSize(static_cast<UInt32>(source.size())));
-        const UInt32 encoded_size
-            = codec->compress(source.data(), static_cast<UInt32>(source.size()), encoded.data());
+        const UInt32 encoded_size = codec->compress(source.data(), static_cast<UInt32>(source.size()), encoded.data());
 
         std::vector<char> dest(elem_size * 4);
         for (UInt32 bad_size = 1; bad_size < elem_size; ++bad_size)
         {
-            EXPECT_THROW(
-                codec->decompress(encoded.data(), encoded_size, dest.data(), bad_size),
-                Exception);
+            EXPECT_THROW(codec->decompress(encoded.data(), encoded_size, dest.data(), bad_size), Exception);
         }
         if (elem_size > 1)
         {
-            EXPECT_THROW(
-                codec->decompress(encoded.data(), encoded_size, dest.data(), elem_size + 1),
-                Exception);
+            EXPECT_THROW(codec->decompress(encoded.data(), encoded_size, dest.data(), elem_size + 1), Exception);
         }
     };
 
