@@ -71,15 +71,6 @@ target_include_directories(tiflash-dttool-entry-object PUBLIC ${TiFlash_SOURCE_D
 
 add_executable (tiflash main.cpp)
 
-if (ENABLE_THINLTO AND NOT ENABLE_TESTS AND OS_LINUX AND ARCH_AMD64
-    AND COMPILER_CLANG AND LINKER_NAME MATCHES "(^|/)(ld[.])?lld(-[0-9]+)?$")
-    option (ENABLE_X86_JCC_MITIGATION "Align branches to mitigate the Intel JCC erratum" ON)
-    if (ENABLE_X86_JCC_MITIGATION)
-        # ThinLTO generates machine code in LLD, so pass the flag at link time.
-        target_link_options (tiflash PRIVATE "-mbranches-within-32B-boundaries")
-    endif ()
-endif ()
-
 if (USE_INTERNAL_TIFLASH_PROXY)
     get_target_property(TIFLASH_PROXY_LIB_PATH ${TIFLASH_PROXY_LIBRARY} IMPORTED_LOCATION)
     cmake_path(GET TIFLASH_PROXY_LIB_PATH PARENT_PATH TIFLASH_PROXY_LIB_DIR)
