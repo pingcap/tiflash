@@ -402,6 +402,31 @@ INSTANTIATE_TEST_CASE_P(
             generateSeq<UInt32>(G(RepeatGenerator<UInt32>(0))),
             generateSeq<UInt64>(G(RepeatGenerator<UInt64>(0))))));
 
+TEST(NoneCodecTest, RejectMismatchedDecompressedSize)
+try
+{
+    const auto codec = CompressionCodecFactory::create(CompressionSettings(CompressionMethod::NONE));
+    ASSERT_TRUE(codec != nullptr);
+
+    const std::string source = "none-codec-payload";
+    PODArray<char> encoded(codec->getCompressedReserveSize(static_cast<UInt32>(source.size())));
+    const UInt32 encoded_size = codec->compress(source.data(), static_cast<UInt32>(source.size()), encoded.data());
+
+    std::vector<char> decoded(source.size());
+    codec->decompress(encoded.data(), encoded_size, decoded.data(), static_cast<UInt32>(source.size()));
+    ASSERT_EQ(std::string(decoded.begin(), decoded.end()), source);
+
+    std::vector<char> oversized_dest(source.size() + 8);
+    EXPECT_THROW(
+        codec->decompress(
+            encoded.data(),
+            encoded_size,
+            oversized_dest.data(),
+            static_cast<UInt32>(source.size() + 8)),
+        Exception);
+}
+CATCH
+
 TEST(DeltaFORCodecTest, RejectTooSmallOrUnalignedDecompressedSize)
 try
 {
