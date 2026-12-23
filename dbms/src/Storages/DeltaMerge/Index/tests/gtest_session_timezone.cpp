@@ -15,12 +15,14 @@
 #include <Common/MyTime.h>
 #include <DataTypes/DataTypeMyDateTime.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
 #include <Flash/Coprocessor/DAGUtils.h>
 #include <IO/Buffer/ReadBufferFromString.h>
 #include <Storages/DeltaMerge/Filter/SessionTimezone.h>
 #include <Storages/DeltaMerge/FilterParser/FilterParser.h>
+#include <Storages/DeltaMerge/Index/MinMaxIndex.h>
 #include <TestUtils/TiFlashTestBasic.h>
 
 namespace DB::DM::tests
@@ -226,5 +228,44 @@ TEST(SessionTimezoneTest, RuntimeInPrunesSafeTimezoneBounds)
     target.mutable_field_type()->set_tp(TiDB::TypeDatetime);
     tz.resetByTimezoneName("America/New_York");
     check("2026-11-03 12:00:00");
+}
+
+TEST(SessionTimezoneTest, RejectTimestampFilterOnIntegerColumn)
+{
+    const Attr attr{"n", 1, std::make_shared<DataTypeInt32>()};
+    auto index = std::make_shared<MinMaxIndex>(*attr.type);
+    auto column = attr.type->createColumn();
+    column->insert(Field(static_cast<Int64>(1)));
+    column->insert(Field(static_cast<Int64>(9)));
+    index->addPack(*column, nullptr);
+    const RSCheckParam param{.indexes = {{attr.col_id, RSIndex(attr.type, index)}}};
+
+    TimezoneInfo tz;
+    tz.resetByTimezoneName("America/New_York");
+    SessionTimezone op(createEqual(attr, Field(static_cast<Int64>(1))), attr, tz);
+    EXPECT_EQ(op.roughCheck(0, 1, param), RSResults(1, RSResult::Some));
+
+    TiDB::ColumnInfos columns(1);
+    columns[0].id = 1;
+    google::protobuf::RepeatedPtrField<tipb::Expr> filters;
+    auto * expr = filters.Add();
+    expr->set_tp(tipb::ExprType::ScalarFunc);
+    expr->set_sig(tipb::ScalarFuncSig::EQTime);
+    auto * filter_column = expr->add_children();
+    filter_column->set_tp(tipb::ExprType::ColumnRef);
+    WriteBufferFromOwnString offset;
+    encodeDAGInt64(0, offset);
+    filter_column->set_val(offset.releaseStr());
+    filter_column->mutable_field_type()->set_tp(TiDB::TypeTimestamp);
+    auto * literal = expr->add_children();
+    *literal = constructDateTimeLiteralTiExpr(packed("2021-11-09 07:00:00"));
+    const tipb::ANNQueryInfo ann;
+    const tipb::FTSQueryInfo fts;
+    const google::protobuf::RepeatedPtrField<tipb::Expr> pushed;
+    const google::protobuf::RepeatedPtrField<tipb::ColumnarIndexInfo> indexes;
+    const std::vector<int> runtime_filters;
+    DAGQueryInfo dag(filters, ann, fts, pushed, indexes, columns, runtime_filters, 0, tz);
+    auto parsed = FilterParser::parseDAGQuery(dag, columns, {{1, attr}}, Logger::get());
+    EXPECT_EQ(parsed->roughCheck(0, 1, param), RSResults(1, RSResult::Some));
 }
 } // namespace DB::DM::tests

@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <DataTypes/DataTypeMyDateTime.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <Storages/DeltaMerge/Filter/RSOperator.h>
 
 namespace DB::DM
@@ -55,6 +57,9 @@ public:
         auto index = getRSIndex(param, attr);
         if (!index)
             return RSResults(pack_count, RSResult::SomeNull);
+        // Timezone projection is only valid for timestamp/datetime storage.
+        if (!attr.type || !typeid_cast<const DataTypeMyDateTime *>(removeNullable(attr.type).get()))
+            return RSResults(pack_count, RSResult::Some);
         std::vector<UInt8> converted;
         index->minmax = index->minmax->withTimezone(start_pack, pack_count, timezone, converted);
         RSCheckParam session_param;

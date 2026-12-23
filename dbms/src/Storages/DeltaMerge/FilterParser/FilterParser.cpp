@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <Common/TiFlashException.h>
+#include <DataTypes/DataTypeMyDateTime.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
 #include <Flash/Coprocessor/DAGUtils.h>
@@ -80,6 +82,11 @@ inline bool isRoughSetFilterSupportType(const Int32 field_type)
         return false;
     }
     return false;
+}
+
+bool isDateTimeAttr(const Attr & attr)
+{
+    return attr.type && typeid_cast<const DataTypeMyDateTime *>(removeNullable(attr.type).get());
 }
 
 ColumnID getColumnIDForColumnExpr(const tipb::Expr & expr, const TiDB::ColumnInfos & scan_column_infos)
@@ -230,6 +237,12 @@ inline RSOperatorPtr parseTiCompareExpr( //
     // For In type, the first child must be ColumnRef
     if (column_expr_child_idx != 0 && filter_type == FilterParser::RSFilterType::In)
         return createUnsupported("the first child of In expression must be ColumnRef");
+
+    // The request ColumnRef type decides whether to project timestamps, but the
+    // min/max index follows the schema type. Reject a timestamp declaration on a
+    // non-datetime column instead of reinterpreting the index as ColumnUInt64.
+    if (is_timestamp_column && !isDateTimeAttr(attr))
+        return createUnsupported("Timestamp filter declared on a non-datetime column");
 
     const auto wrap_timezone = [&](RSOperatorPtr op) -> RSOperatorPtr {
         if (is_timestamp_column && !timezone_info.is_utc_timezone)
@@ -425,6 +438,8 @@ RSOperatorPtr FilterParser::parseRFInExpr(
         auto op = createIn(attr, values);
         if (target_expr.field_type().tp() == TiDB::TypeTimestamp && !timezone_info.is_utc_timezone)
         {
+            if (!cop::isDateTimeAttr(attr))
+                return createUnsupported("Timestamp runtime filter declared on a non-datetime column");
             // Runtime values already use session time, which can map to two UTC
             // instants during a DST fold. Project pack bounds instead of values.
             return std::make_shared<SessionTimezone>(std::move(op), attr, timezone_info);

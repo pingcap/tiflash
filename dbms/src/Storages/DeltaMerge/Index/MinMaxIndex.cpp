@@ -36,6 +36,7 @@
 #include <Storages/DeltaMerge/Index/RoughCheck.h>
 
 #include <algorithm>
+#include <cassert>
 #include <string_view>
 
 namespace DB::DM
@@ -255,7 +256,11 @@ MinMaxIndexPtr MinMaxIndex::withTimezone(
 {
     auto column = minmaxes->cut(start_pack * 2, pack_count * 2)->assumeMutable();
     auto * nullable = typeid_cast<ColumnNullable *>(column.get());
-    auto & data = static_cast<ColumnUInt64 &>(nullable ? nullable->getNestedColumn() : *column).getData();
+    auto & nested = nullable ? nullable->getNestedColumn() : *column;
+    // SessionTimezone already gates on DataTypeMyDateTime. Keep a debug-only
+    // assert here so release builds do not pay for a second type check.
+    assert(typeid_cast<ColumnUInt64 *>(&nested));
+    auto & data = static_cast<ColumnUInt64 &>(nested).getData();
     const auto timezone_name = timezone.is_name_based ? std::string_view{timezone.timezone_name} : std::string_view{};
     PaddedPODArray<UInt8> nulls;
     PaddedPODArray<UInt8> values;
