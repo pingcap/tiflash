@@ -182,8 +182,6 @@ TEST(TiFlashSecurityTest, RedactLogConfig)
     }
 }
 
-<<<<<<< HEAD
-=======
 TEST(TiFlashSecurityTest, RedactLogConfigInitialization)
 {
     const auto log = Logger::get();
@@ -232,7 +230,6 @@ TEST(TiFlashSecurityTest, RedactLogHotReloadAppliesProcessState)
     Redact::setRedactLog(RedactMode::Disable);
 }
 
->>>>>>> d2d01f6273 (security: stop logging AliCloud IMDS secrets and apply redact_info_log on reload (#11481))
 TEST(TiFlashSecurityTest, Update)
 {
     String test =
