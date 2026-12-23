@@ -134,7 +134,10 @@ impl Default for HubLogFileConfig {
 struct HubLogConfig {
     level: String,
     txn_info_logging: bool,
-    format: LogFormat,
+    // Keep this optional so an explicit nested `format = "text"` can override
+    // the legacy top-level `log-format`.
+    #[serde(serialize_with = "serialize_optional_log_format")]
+    format: Option<LogFormat>,
     enable_timestamp: bool,
     file: HubLogFileConfig,
 }
@@ -144,7 +147,7 @@ impl Default for HubLogConfig {
         Self {
             level: "info".to_owned(),
             txn_info_logging: true,
-            format: LogFormat::Text,
+            format: None,
             enable_timestamp: true,
             file: HubLogFileConfig::default(),
         }
@@ -430,6 +433,16 @@ fn overwrite_config_with_cmd_args(config: &mut ConfigFile, matches: &clap::ArgMa
     matches.is_present("init-only")
 }
 
+fn serialize_optional_log_format<S>(
+    format: &Option<LogFormat>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    format.unwrap_or(LogFormat::Text).serialize(serializer)
+}
+
 fn resolve_hub_log_config(config: &ConfigFile) -> ResolvedHubLogConfig {
     let default_log = HubLogConfig::default();
     let default_log_file = HubLogFileConfig::default();
@@ -446,11 +459,11 @@ fn resolve_hub_log_config(config: &ConfigFile) -> ResolvedHubLogConfig {
         config.log.file.filename.clone()
     };
 
-    let format = if matches!(config.log.format, LogFormat::Text) {
-        config.log_format.unwrap_or(LogFormat::Text)
-    } else {
-        config.log.format
-    };
+    let format = config
+        .log
+        .format
+        .or(config.log_format)
+        .unwrap_or(LogFormat::Text);
 
     let max_size = if config.log.file.max_size == default_log_file.max_size
         && config.log_rotation_size.0 > 0
@@ -1706,6 +1719,19 @@ log-level = "debug"
         assert_eq!(resolved.filename, "/tmp/tiflash-proxy.log");
         assert_eq!(resolved.level, slog::Level::Debug);
         assert_eq!(resolved.format, LogFormat::Text);
+    }
+
+    #[test]
+    fn test_resolve_hub_log_config_uses_legacy_format() {
+        let config: ConfigFile = toml::from_str(
+            r#"
+log-format = "json"
+"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_hub_log_config(&config);
+        assert_eq!(resolved.format, LogFormat::Json);
     }
 
     #[test]
