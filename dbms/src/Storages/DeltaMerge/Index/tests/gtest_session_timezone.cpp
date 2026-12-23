@@ -243,7 +243,7 @@ TEST(SessionTimezoneTest, RejectTimestampFilterOnIntegerColumn)
     TimezoneInfo tz;
     tz.resetByTimezoneName("America/New_York");
     SessionTimezone op(createEqual(attr, Field(static_cast<Int64>(1))), attr, tz);
-    EXPECT_EQ(op.roughCheck(0, 1, param), RSResults(1, RSResult::Some));
+    EXPECT_EQ(op.roughCheck(0, 1, param), RSResults(1, RSResult::SomeNull));
 
     TiDB::ColumnInfos columns(1);
     columns[0].id = 1;

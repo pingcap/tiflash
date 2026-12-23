@@ -54,12 +54,13 @@ public:
     }
     RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) override
     {
+        // Timezone projection is only valid for timestamp/datetime storage.
+        // Check this before getRSIndex, which dereferences attr.type.
+        if (!attr.type || !typeid_cast<const DataTypeMyDateTime *>(removeNullable(attr.type).get()))
+            return RSResults(pack_count, RSResult::SomeNull);
         auto index = getRSIndex(param, attr);
         if (!index)
             return RSResults(pack_count, RSResult::SomeNull);
-        // Timezone projection is only valid for timestamp/datetime storage.
-        if (!attr.type || !typeid_cast<const DataTypeMyDateTime *>(removeNullable(attr.type).get()))
-            return RSResults(pack_count, RSResult::Some);
         std::vector<UInt8> converted;
         index->minmax = index->minmax->withTimezone(start_pack, pack_count, timezone, converted);
         RSCheckParam session_param;
