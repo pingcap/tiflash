@@ -243,11 +243,11 @@ Block DMFileReader::read()
 Block DMFileReader::readImpl(const ReadBlockInfo & read_info)
 {
     Stopwatch watch;
-    SCOPE_EXIT(scan_context->total_dmfile_read_time_ns += watch.elapsed(););
+    SCOPE_EXIT(scan_context->addDMFileReadTime(watch.elapsed(), read_tag););
 
     /// 1. Update next_pack_id and add scanned rows
     const auto & [start_pack_id, pack_count, rs_result, read_rows] = read_info;
-    if (read_tag == ReadTag::Query && rs_result.allMatch())
+    if (isQueryRoughSetStatsOwner(read_tag) && rs_result.allMatch())
         scan_context->rs_dmfile_read_with_all += pack_count;
 
     next_pack_id = start_pack_id + pack_count;
@@ -700,38 +700,12 @@ ColumnPtr DMFileReader::getColumnFromCache(
 
 void DMFileReader::addScannedRows(UInt64 rows)
 {
-    switch (read_tag)
-    {
-    case ReadTag::Query:
-        scan_context->dmfile_data_scanned_rows += rows;
-        break;
-    case ReadTag::MVCC:
-        scan_context->dmfile_mvcc_scanned_rows += rows;
-        break;
-    case ReadTag::LMFilter:
-        scan_context->dmfile_lm_filter_scanned_rows += rows;
-        break;
-    default:
-        break;
-    }
+    scan_context->addDMFileScannedRows(rows, read_tag);
 }
 
 void DMFileReader::addSkippedRows(UInt64 rows)
 {
-    switch (read_tag)
-    {
-    case ReadTag::Query:
-        scan_context->dmfile_data_skipped_rows += rows;
-        break;
-    case ReadTag::MVCC:
-        scan_context->dmfile_mvcc_skipped_rows += rows;
-        break;
-    case ReadTag::LMFilter:
-        scan_context->dmfile_lm_filter_skipped_rows += rows;
-        break;
-    default:
-        break;
-    }
+    scan_context->addDMFileSkippedRows(rows, read_tag);
 }
 
 std::vector<ReadBlockInfo> DMFileReader::splitReadBlockInfos(

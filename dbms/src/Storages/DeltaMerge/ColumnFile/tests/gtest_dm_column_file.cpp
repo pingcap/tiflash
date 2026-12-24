@@ -26,6 +26,7 @@
 #include <Storages/DeltaMerge/File/DMFileBlockOutputStream.h>
 #include <Storages/DeltaMerge/File/DMFileWriter.h>
 #include <Storages/DeltaMerge/RowKeyRange.h>
+#include <Storages/DeltaMerge/ScanContext.h>
 #include <Storages/DeltaMerge/StoragePool/StoragePool.h>
 #include <Storages/DeltaMerge/WriteBatchesImpl.h>
 #include <Storages/DeltaMerge/tests/DMTestEnv.h>
@@ -57,6 +58,7 @@ public:
         bool is_keyspace_encrypted = std::get<1>(GetParam());
         KeyManagerPtr key_manager = std::make_shared<MockKeyManager>(is_encrypted);
         auto file_provider = std::make_shared<FileProvider>(key_manager, is_encrypted, is_keyspace_encrypted);
+        original_file_provider = db_context->getFileProvider();
         db_context->setFileProvider(file_provider);
         KeyspaceID keyspace_id = 0x12345678;
 
@@ -78,11 +80,20 @@ public:
             db_context->getSettingsRef());
     }
 
+    void TearDown() override
+    {
+        // FileProvider is shared across test contexts, including legacy DMFile readers.
+        if (original_file_provider)
+            db_context->setFileProvider(original_file_provider);
+        TiFlashStorageTestBasic::TearDown();
+    }
+
     DMContext & dmContext() { return *dm_context; }
 
     Context & dbContext() { return *db_context; }
 
 private:
+    FileProviderPtr original_file_provider;
     std::unique_ptr<DMContext> dm_context;
     /// all these var live as ref in dm_context
     std::shared_ptr<StoragePathPool> path_pool;
@@ -119,6 +130,20 @@ try
 
     // test read
     ColumnFileBig column_file_big(dmContext(), dm_file, RowKeyRange::newAll(false, 1));
+    // Narrow MSLM projections must skip blocks without populating the PK/version cache.
+    for (const auto & projection :
+         {ColumnDefines{getVersionColumnDefine()},
+          ColumnDefines{getExtraHandleColumnDefine(false), getTagColumnDefine()}})
+    {
+        auto reader = column_file_big.getReader(
+            dmContext(),
+            nullptr,
+            std::make_shared<ColumnDefines>(projection),
+            ReadTag::MSLMCandidate);
+        ASSERT_GT(reader->skipNextBlock(), 0);
+        ASSERT_EQ(dmContext().scan_context->mslm_candidate_read.dmfile_scanned_rows.load(), 0);
+    }
+
     ColumnDefinesPtr column_defines = std::make_shared<ColumnDefines>();
     column_defines->emplace_back(getExtraHandleColumnDefine(/*is_common_handle=*/false));
     column_defines->emplace_back(getVersionColumnDefine());

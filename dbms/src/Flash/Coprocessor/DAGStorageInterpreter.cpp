@@ -40,9 +40,11 @@
 #include <Operators/CoprocessorReaderSourceOp.h>
 #include <Operators/ExpressionTransformOp.h>
 #include <Operators/NullSourceOp.h>
+#include <Operators/OperatorProfileInfo.h>
 #include <Operators/UnorderedSourceOp.h>
 #include <Parsers/makeDummyQuery.h>
 #include <Storages/DeltaMerge/Index/VectorIndex/Stream/Ctx.h>
+#include <Storages/DeltaMerge/MultiStageLateMaterializationRuntimeStats.h>
 #include <Storages/DeltaMerge/Remote/DisaggSnapshot.h>
 #include <Storages/DeltaMerge/Remote/WNDisaggSnapshotManager.h>
 #include <Storages/DeltaMerge/ScanContext.h>
@@ -69,6 +71,7 @@
 #include <Storages/DeltaMerge/Index/FullTextIndex/Stream/Ctx.h>
 #endif
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -384,11 +387,13 @@ DAGStorageInterpreter::DAGStorageInterpreter(
     Context & context_,
     const TiDBTableScan & table_scan_,
     const FilterConditions & filter_conditions_,
-    size_t max_streams_)
+    size_t max_streams_,
+    const DM::MultiStageLateMaterializationTopNDescriptionPtr & multi_stage_late_materialization_topn_)
     : context(context_)
     , table_scan(table_scan_)
     , filter_conditions(filter_conditions_)
     , max_streams(max_streams_)
+    , multi_stage_late_materialization_topn(multi_stage_late_materialization_topn_)
     , log(Logger::get(context.getDAGContext()->log ? context.getDAGContext()->log->identifier() : ""))
     , logical_table_id(table_scan.getLogicalTableID())
     , tmt(context.getTMTContext())
@@ -407,12 +412,23 @@ DAGStorageInterpreter::~DAGStorageInterpreter() = default;
 void DAGStorageInterpreter::execute(DAGPipeline & pipeline)
 {
     prepare(); // learner read
+    enable_multi_stage_late_materialization = false;
 
     executeImpl(pipeline);
 }
 
 void DAGStorageInterpreter::execute(PipelineExecutorContext & exec_context, PipelineExecGroupBuilder & group_builder)
 {
+    // `prepare` builds `may_need_add_cast_column` for TableScan post casts. Compute the multi-stage flag before
+    // that so pushed-down filter columns are not skipped when multi-stage late materialization outputs raw columns.
+    enable_multi_stage_late_materialization = shouldEnableMultiStageLateMaterialization(
+        context,
+        table_scan.keepOrder(),
+        table_scan.isFastScan(),
+        filter_conditions,
+        table_scan.getPushedDownFilters(),
+        table_scan.getColumns(),
+        log);
     prepare(); // learner read
 
     return executeImpl(exec_context, group_builder);
@@ -451,7 +467,15 @@ void DAGStorageInterpreter::executeImpl(
             /// handle filter conditions for local table scan.
             /// If force_push_down_all_filters_to_scan is set, we will build all filter conditions in scan.
             /// TODO add runtime filter in Filter input stream.
-            if (filter_conditions.hasValue() && likely(!context.getSettingsRef().force_push_down_all_filters_to_scan))
+            if (filter_conditions.hasValue() && enable_multi_stage_late_materialization)
+            {
+                dag_context.addOperatorProfileInfos(
+                    filter_conditions.executor_id,
+                    group_builder.getCurProfileInfos(),
+                    /*is_append=*/true);
+            }
+            else if (
+                filter_conditions.hasValue() && likely(!context.getSettingsRef().force_push_down_all_filters_to_scan))
             {
                 ::DB::executePushedDownFilter(exec_context, group_builder, filter_conditions, analyzer, log);
                 dag_context.addOperatorProfileInfos(
@@ -502,15 +526,22 @@ void DAGStorageInterpreter::executeImpl(
                 table_scan.getTableScanExecutorID(),
                 remote_builder.getCurIOProfileInfos(),
                 /*is_append=*/true);
+            auto remote_profile_infos = remote_builder.getCurProfileInfos();
+            dag_context.addProfileInfosToExecutorRowsOverride(
+                table_scan.getTableScanExecutorID(),
+                remote_profile_infos);
             dag_context.addOperatorProfileInfos(
                 table_scan.getTableScanExecutorID(),
-                remote_builder.getCurProfileInfos(),
+                OperatorProfileInfos(remote_profile_infos),
                 /*is_append=*/true);
             if (filter_conditions.hasValue())
+            {
+                dag_context.addProfileInfosToExecutorRowsOverride(filter_conditions.executor_id, remote_profile_infos);
                 dag_context.addOperatorProfileInfos(
                     filter_conditions.executor_id,
-                    remote_builder.getCurProfileInfos(),
+                    std::move(remote_profile_infos),
                     /*is_append=*/true);
+            }
             group_builder.merge(std::move(remote_builder));
         }
     }
@@ -1034,6 +1065,32 @@ LearnerReadSnapshot DAGStorageInterpreter::doBatchCopLearnerRead()
 std::unordered_map<TableID, SelectQueryInfo> DAGStorageInterpreter::generateSelectQueryInfos()
 {
     std::unordered_map<TableID, SelectQueryInfo> ret;
+    DM::MultiStageLateMaterializationRuntimeStatsPtr multi_stage_late_materialization_runtime_stats;
+    if (enable_multi_stage_late_materialization)
+    {
+        multi_stage_late_materialization_runtime_stats
+            = std::make_shared<DM::MultiStageLateMaterializationRuntimeStats>(
+                fmt::format("{} table_scan_executor_id={}", log->identifier(), table_scan.getTableScanExecutorID()));
+        dagContext().setExecutorRowsOverride(
+            table_scan.getTableScanExecutorID(),
+            std::shared_ptr<std::atomic<UInt64>>(
+                multi_stage_late_materialization_runtime_stats,
+                &multi_stage_late_materialization_runtime_stats->stage0_output_rows));
+        // Selection reports the rows emitted after local TopN pruning. ScanContext also tracks
+        // residual_filter_selected_rows separately for the predicate-only count.
+        dagContext().setExecutorRowsOverride(
+            filter_conditions.executor_id,
+            std::shared_ptr<std::atomic<UInt64>>(
+                multi_stage_late_materialization_runtime_stats,
+                &multi_stage_late_materialization_runtime_stats->final_rest_input_rows));
+        if (auto scan_context_it = dagContext().scan_context_map.find(table_scan.getTableScanExecutorID());
+            scan_context_it != dagContext().scan_context_map.end() && scan_context_it->second != nullptr)
+        {
+            scan_context_it->second->setMultiStageLateMaterializationRuntimeStats(
+                multi_stage_late_materialization_runtime_stats);
+        }
+    }
+
     auto create_query_info = [&](Int64 table_id) -> SelectQueryInfo {
         SelectQueryInfo query_info;
         /// to avoid null point exception
@@ -1051,6 +1108,9 @@ std::unordered_map<TableID, SelectQueryInfo> DAGStorageInterpreter::generateSele
         query_info.req_id = fmt::format("{} table_id={}", log->identifier(), table_id);
         query_info.keep_order = table_scan.keepOrder();
         query_info.is_fast_scan = table_scan.isFastScan();
+        query_info.enable_multi_stage_late_materialization = enable_multi_stage_late_materialization;
+        query_info.multi_stage_late_materialization_runtime_stats = multi_stage_late_materialization_runtime_stats;
+        query_info.multi_stage_late_materialization_topn = multi_stage_late_materialization_topn;
         return query_info;
     };
     RUNTIME_CHECK_MSG(mvcc_query_info->scan_context != nullptr, "Unexpected null scan_context");
@@ -1747,22 +1807,12 @@ std::pair<Names, std::vector<UInt8>> DAGStorageInterpreter::getColumnsForTableSc
         required_columns_tmp.emplace_back(std::move(name));
     }
 
-    // Get the columns that may need to add extra cast.
-    std::unordered_set<ColumnID> filter_col_id_set;
-    for (const auto & expr : table_scan.getPushedDownFilters())
-        getColumnIDsFromExpr(expr, table_scan.getColumns(), filter_col_id_set);
-    if (unlikely(context.getSettingsRef().force_push_down_all_filters_to_scan))
-    {
-        for (const auto & expr : filter_conditions.conditions)
-            getColumnIDsFromExpr(expr, table_scan.getColumns(), filter_col_id_set);
-    }
-    std::vector<UInt8> may_need_add_cast_column_tmp;
-    may_need_add_cast_column_tmp.reserve(table_scan.getColumnSize());
-    // If the column is not generated column, not in the filter columns and column id is not -1, then it may need cast.
-    for (const auto & col : table_scan.getColumns())
-        may_need_add_cast_column_tmp.push_back(
-            !col.hasGeneratedColumnFlag() && !filter_col_id_set.contains(col.id) && col.id != -1);
-
+    auto may_need_add_cast_column_tmp = getMayNeedAddCastColumnAfterTableScan(
+        table_scan.getColumns(),
+        table_scan.getPushedDownFilters(),
+        &filter_conditions,
+        context,
+        enable_multi_stage_late_materialization);
     return {required_columns_tmp, may_need_add_cast_column_tmp};
 }
 
