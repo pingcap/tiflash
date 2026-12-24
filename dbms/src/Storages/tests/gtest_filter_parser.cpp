@@ -233,13 +233,13 @@ try
         return expr;
     };
 
-    DM::NGramBloomPacks packs;
+    std::vector<DM::NGramBloomPayload> packs;
     // Unicode LOWER can produce an ASCII 'k' from the Kelvin sign.
     for (const auto & value : Strings{"ID:key-42", "absent", "Key"})
     {
         DM::NGramBloomFilter filter(3);
         filter.add(value);
-        packs.emplace_back(std::make_shared<DM::NGramBloomPayload>(DM::NGramBloomPayload::encode(filter)));
+        packs.emplace_back(DM::NGramBloomPayload::encode(filter));
     }
     DataTypePtr summary_type = type;
     const auto ngram_columns = [&](const tipb::Expr & expr, bool enabled = true) {
@@ -256,9 +256,16 @@ try
         auto results = op->roughCheck(start, count, {});
         DM::NGramPredicates groups;
         op->collectNGramPredicates(groups, {{columns[0].id, 3}});
+        if (start > packs.size() || count > packs.size() - start)
+            return results;
         for (const auto & group : groups)
-            for (const auto * predicate : group.predicates)
-                predicate->refineCandidates(start, results, summary_type, packs, group.gram_size);
+        {
+            DM::NGramBloomProbe probe(group, summary_type);
+            for (size_t i = 0; i < count; ++i)
+                if (results[i].isUse())
+                    probe(i, packs[start + i]);
+            probe.apply(results);
+        }
         return results;
     };
     const auto some = DM::RSResult::SomeNull;

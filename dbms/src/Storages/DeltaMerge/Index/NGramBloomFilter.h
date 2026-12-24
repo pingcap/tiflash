@@ -17,7 +17,7 @@
 #include <Core/Types.h>
 
 #include <array>
-#include <memory>
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -73,7 +73,7 @@ struct NGramBloomPayload
     bool mayMatch(const std::vector<UInt64> & grams) const;
 };
 
-/// A null entry means that the pack has no loaded summary.
-using NGramBloomPacks = std::vector<std::shared_ptr<const NGramBloomPayload>>;
+/// The reader reuses the payload immediately after this call.
+using NGramBloomPackVisitor = std::function<void(size_t, const NGramBloomPayload &)>;
 
 } // namespace DB::DM

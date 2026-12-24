@@ -4478,9 +4478,15 @@ try
         {
             const auto & files = segment->getStable()->getDMFiles();
             ASSERT_EQ(files.size(), 1);
-            const auto packs = files.front()->loadNGramBloomFilter(label.id, 2, db_context->getFileProvider(), nullptr);
-            ASSERT_TRUE(packs && !packs->empty() && packs->front());
-            EXPECT_EQ(packs->front()->params.hash_count, segment == left ? 7u : 3u);
+            std::optional<UInt32> first_hash_count;
+            const auto inspect = [&](size_t index, const NGramBloomPayload & payload) {
+                if (index == 0)
+                    first_hash_count = payload.params.hash_count;
+            };
+            ASSERT_TRUE(
+                files.front()->readNGramBloomFilter(label.id, 2, db_context->getFileProvider(), nullptr, inspect));
+            ASSERT_TRUE(first_hash_count);
+            EXPECT_EQ(*first_hash_count, segment == left ? 7u : 3u);
         }
     }
     EXPECT_EQ(scan(10, true), (std::vector<Int64>{0, 17}));

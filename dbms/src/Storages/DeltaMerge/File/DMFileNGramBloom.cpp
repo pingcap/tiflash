@@ -44,8 +44,8 @@ constexpr UInt8 city_hash_double_hashing = 1;
 // UnicodeLowerMappingForNormalizationId1 pins the lowercase mapping used on disk.
 constexpr UInt8 tidb_unicode_lower = 1;
 constexpr size_t header_size = 35;
-// Pack count is a wire limit. Separate byte budgets bound the resident bitmaps,
-// the directory and the materialized (checksum-framed) subfile.
+// Pack count is a wire limit. Separate budgets bound the total bitmap bytes
+// in the column, the directory and the checksum-framed subfile.
 constexpr size_t max_packs = std::numeric_limits<UInt16>::max();
 constexpr size_t max_directory_bytes = 1024 * 1024;
 constexpr size_t max_payload_bytes = 16 * 1024 * 1024;
@@ -215,19 +215,20 @@ struct SelectedPack
     size_t physical_size;
 };
 
-std::shared_ptr<const NGramBloomPacks> readSummary(
+bool readSummary(
     const DMFile & file,
     ColId column,
     const SummaryReader & reader,
     size_t file_size,
     const RSResults * candidates,
-    UInt8 expected_gram_size)
+    UInt8 expected_gram_size,
+    const NGramBloomPackVisitor & visit)
 {
     size_t offset = 0;
     const auto header_bytes = reader.readMetadata(offset, header_size);
     // A DROP/ADD can change the gram size while immutable files still hold the previous definition.
     if (checkHeader(header_bytes, file, column) != expected_gram_size)
-        return {};
+        return false;
     const auto & stats = file.getPackStats();
     const auto directory_size = directorySize(stats.size());
     RUNTIME_CHECK(directory_size <= max_directory_bytes);
@@ -240,6 +241,7 @@ std::shared_ptr<const NGramBloomPacks> readSummary(
     const auto & config = *file.getConfiguration();
     size_t payload_bytes = 0;
     std::vector<SelectedPack> selected;
+    UInt32 max_bitmap_size = 0;
     for (size_t i = 0; i < stats.size(); ++i)
     {
         RUNTIME_CHECK(takeLE<UInt32>(contents) == stats[i].rows);
@@ -256,14 +258,20 @@ std::shared_ptr<const NGramBloomPacks> readSummary(
         const auto size = framedSize(params->logical_bytes, config);
         RUNTIME_CHECK(offset <= file_size && size <= file_size - offset);
         if (!candidates || (*candidates)[i].isUse())
+        {
             selected.push_back({i, *params, checksum, offset, size});
+            max_bitmap_size = std::max(max_bitmap_size, params->logical_bytes);
+        }
         offset += size;
     }
     RUNTIME_CHECK(contents.empty() && offset == file_size);
     if (selected.empty())
-        return {};
+        return false;
 
-    auto packs = std::make_shared<NGramBloomPacks>(stats.size());
+    // Reserve once so growing from a folded bitmap never needs a second allocation.
+    NGramBloomPayload payload;
+    payload.bytes.reserve(max_bitmap_size);
+
     // Coalesce only contiguous physical ranges belonging to surviving packs.
     for (size_t i = 0; i < selected.size();)
     {
@@ -277,18 +285,17 @@ std::shared_ptr<const NGramBloomPacks> readSummary(
         for (; i < end; ++i)
         {
             const auto & entry = selected[i];
-            auto payload = std::make_shared<NGramBloomPayload>();
-            payload->params = entry.params;
-            payload->bytes.resize(entry.params.logical_bytes);
+            payload.params = entry.params;
+            payload.bytes.resize(entry.params.logical_bytes);
             reader.unframe(
                 range.substr(entry.offset - start_offset, entry.physical_size),
-                reinterpret_cast<char *>(payload->bytes.data()),
-                payload->bytes.size());
-            RUNTIME_CHECK(payloadChecksum(*payload) == entry.checksum && payload->isValid());
-            (*packs)[entry.index] = std::move(payload);
+                reinterpret_cast<char *>(payload.bytes.data()),
+                payload.bytes.size());
+            RUNTIME_CHECK(payloadChecksum(payload) == entry.checksum && payload.isValid());
+            visit(entry.index, payload);
         }
     }
-    return packs;
+    return true;
 }
 } // namespace
 
@@ -392,11 +399,12 @@ void DMFileWriter::writeNGramBloomFilters()
     }
 }
 
-std::shared_ptr<const NGramBloomPacks> DMFile::loadNGramBloomFilter(
+bool DMFile::readNGramBloomFilter(
     ColId col_id,
     UInt8 expected_gram_size,
     const FileProviderPtr & file_provider,
     const ReadLimiterPtr & read_limiter,
+    const NGramBloomPackVisitor & visit,
     const RSResults * candidates,
     UInt64 * bytes_read,
     bool * skipped_for_cost) const
@@ -410,18 +418,16 @@ std::shared_ptr<const NGramBloomPacks> DMFile::loadNGramBloomFilter(
         || config->getChecksumAlgorithm() == ChecksumAlgo::None || config->getChecksumFrameLength() == 0
         || !isColumnExist(col_id) || S3::S3FilenameView::fromKeyWithPrefix(parentPath()).isValid()
         || getPacks() > max_packs)
-        return {};
+        return false;
     if (candidates
         && (candidates->size() != getPacks()
             || std::none_of(candidates->begin(), candidates->end(), [](const auto & pack) { return pack.isUse(); })))
-        return {};
+        return false;
     const auto & file_meta = static_cast<const DMFileMetaV2 &>(*meta);
     const auto it = file_meta.merged_sub_file_infos.find(indexFileName(col_id));
     if (it == file_meta.merged_sub_file_infos.end())
-        return {};
+        return false;
 
-    // Readers publish the pack map only after all requested entries are verified.
-    // Damage or transient I/O errors leave this query on the ordinary read path.
     try
     {
         // Compare the unavoidable index I/O with one average compressed data pack.
@@ -434,7 +440,7 @@ std::shared_ptr<const NGramBloomPacks> DMFile::loadNGramBloomFilter(
             if (data_bytes > 0 && metadata_bytes * static_cast<UInt64>(getPacks()) >= data_bytes)
             {
                 *skipped_for_cost = true;
-                return {};
+                return false;
             }
         }
         const auto & info = it->second;
@@ -443,12 +449,12 @@ std::shared_ptr<const NGramBloomPacks> DMFile::loadNGramBloomFilter(
             file_meta.encryptionMergedPath(info.number),
             read_limiter);
         SummaryReader reader(std::move(file), info, *config, bytes_read);
-        return readSummary(*this, col_id, reader, info.size, candidates, expected_gram_size);
+        return readSummary(*this, col_id, reader, info.size, candidates, expected_gram_size, visit);
     }
     catch (...)
     {
         tryLogCurrentException(log, fmt::format("Ignoring ngram Bloom filter for file {} column {}", fileId(), col_id));
-        return {};
+        return false;
     }
 }
 } // namespace DB::DM

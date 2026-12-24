@@ -21,6 +21,7 @@
 #include <Core/ColumnWithTypeAndName.h>
 #include <IO/BaseFile/PosixRandomAccessFile.h>
 #include <IO/BaseFile/PosixWritableFile.h>
+#include <IO/BaseFile/RateLimiter.h>
 #include <IO/Endian.h>
 #include <Interpreters/Context.h>
 #include <Poco/DirectoryIterator.h>
@@ -2149,6 +2150,29 @@ CATCH
 
 namespace
 {
+// Only format tests need to retain decoded bitmaps for inspection.
+std::optional<std::vector<std::optional<NGramBloomPayload>>> loadNGramPacks(
+    const DMFilePtr & file,
+    ColId col_id,
+    UInt8 gram_size,
+    const FileProviderPtr & provider,
+    const RSResults * candidates = nullptr,
+    UInt64 * bytes_read = nullptr)
+{
+    std::vector<std::optional<NGramBloomPayload>> packs(file->getPacks());
+    const UInt8 * scratch = nullptr;
+    const auto collect = [&](size_t index, const NGramBloomPayload & payload) {
+        if (!scratch)
+            scratch = payload.bytes.data();
+        EXPECT_EQ(payload.bytes.data(), scratch);
+        EXPECT_LE(payload.bytes.capacity(), NGramBloomFilter::Bytes);
+        packs[index] = payload;
+    };
+    if (!file->readNGramBloomFilter(col_id, gram_size, provider, nullptr, collect, candidates, bytes_read))
+        return std::nullopt;
+    return packs;
+}
+
 std::unique_ptr<DMFileWriter> ngramWriter(
     const DMFilePtr & file,
     const ColumnDefines & columns,
@@ -2207,7 +2231,7 @@ try
     writer->finalize();
     auto empty = restoreDMFile();
     ASSERT_FALSE(empty->getConfiguration());
-    EXPECT_FALSE(empty->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr));
+    EXPECT_FALSE(loadNGramPacks(empty, label.id, 3, dbContext().getFileProvider()));
     EXPECT_EQ(static_cast<const DMFileMetaV2 &>(*empty->getMeta()).merged_sub_file_infos.count("2.ngb"), 0);
 
     const DMChecksumConfig config({}, 32, ChecksumAlgo::CRC32);
@@ -2217,7 +2241,7 @@ try
     writeNGramPack(*writer, label, 1, {"ordinary"});
     writer->finalize();
     auto restored = restoreDMFile();
-    auto packs = restored->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr);
+    auto packs = loadNGramPacks(restored, label.id, 3, dbContext().getFileProvider());
     ASSERT_TRUE(packs);
     ASSERT_EQ(packs->size(), 2);
     ASSERT_TRUE((*packs)[0]);
@@ -2245,7 +2269,7 @@ try
     writer->finalize();
     // Include ordinary column finalization and metadata writes in the batching bound.
     EXPECT_LT(ProfileEvents::get(ProfileEvents::WriteBufferFromFileDescriptorWrite) - before, packs / 2);
-    const auto restored = restoreDMFile()->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr);
+    const auto restored = loadNGramPacks(restoreDMFile(), label.id, 3, dbContext().getFileProvider());
     ASSERT_TRUE(restored);
     ASSERT_EQ(restored->size(), packs);
     for (const auto & payload : *restored)
@@ -2288,8 +2312,8 @@ try
     }
     writer.finalize();
     auto restored = restoreDMFile();
-    ASSERT_FALSE(restored->loadNGramBloomFilter(MutSup::extra_handle_id, 3, provider, nullptr));
-    auto packs = restored->loadNGramBloomFilter(label.id, 3, provider, nullptr);
+    ASSERT_FALSE(loadNGramPacks(restored, MutSup::extra_handle_id, 3, provider));
+    auto packs = loadNGramPacks(restored, label.id, 3, provider);
     if (GetParam() != DMFileMode::DirectoryMetaV2)
     {
         ASSERT_FALSE(packs);
@@ -2329,7 +2353,7 @@ try
     EXPECT_EQ(meta.merged_sub_file_infos.count(fmt::format("{}.ngb", label.id)), 0);
     const auto before = ProfileEvents::get(ProfileEvents::DMFileNGramBloomReadBytes);
     for (size_t i = 0; i < 3; ++i)
-        EXPECT_FALSE(restored->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr));
+        EXPECT_FALSE(loadNGramPacks(restored, label.id, 3, dbContext().getFileProvider()));
     EXPECT_EQ(ProfileEvents::get(ProfileEvents::DMFileNGramBloomReadBytes), before);
 }
 CATCH
@@ -2360,7 +2384,7 @@ try
     writer->finalize();
 
     auto restored = restoreDMFile();
-    auto packs = restored->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr);
+    auto packs = loadNGramPacks(restored, label.id, 3, dbContext().getFileProvider());
     ASSERT_TRUE(packs);
     ASSERT_EQ(packs->size(), 4);
     ASSERT_TRUE((*packs)[0]);
@@ -2375,12 +2399,10 @@ try
     ASSERT_EQ(groups.size(), 1);
     ASSERT_EQ(groups.front().predicates.size(), 1);
     const auto before_probes = ProfileEvents::get(ProfileEvents::DMFileNGramBloomPackProbes);
-    EXPECT_EQ(
-        groups.front()
-            .predicates.front()
-            ->refineCandidates(0, results, label.type, *packs, groups.front().gram_size)
-            .misses,
-        2);
+    NGramBloomProbe probe(groups.front(), label.type);
+    ASSERT_TRUE(restored->readNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr, std::ref(probe)));
+    probe.apply(results);
+    EXPECT_EQ(probe.misses.size(), 2);
     EXPECT_EQ(results, (RSResults{RSResult::NoneNull, RSResult::SomeNull, RSResult::SomeNull, RSResult::NoneNull}));
     EXPECT_EQ(ProfileEvents::get(ProfileEvents::DMFileNGramBloomPackProbes) - before_probes, 3);
 }
@@ -2404,7 +2426,8 @@ NGramFilterObservation observeNGramFilter(
     const RowKeyRanges & ranges = {},
     const IdSetPtr & read_packs = {},
     ReadTag tag = ReadTag::Query,
-    const ScanContextPtr & stats = std::make_shared<ScanContext>())
+    const ScanContextPtr & stats = std::make_shared<ScanContext>(),
+    const ReadLimiterPtr & limiter = nullptr)
 {
     NGramBloomColumnSizes indexed_columns;
     for (const auto & [id, _] : file->getColumnStats())
@@ -2418,7 +2441,7 @@ NGramFilterObservation observeNGramFilter(
     const auto result = DMFilePackFilter::loadFrom(
         nullptr,
         context.getFileProvider(),
-        nullptr,
+        limiter,
         stats,
         file,
         false,
@@ -2445,6 +2468,88 @@ NGramFilterObservation observeNGramFilter(
     return observation;
 }
 } // namespace
+
+TEST_F(DMFileMetaV2Test, NGramBloomStreamingProbe)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+    const ColumnDefine label(2, "label", typeFromString("String"));
+    cols->push_back(label);
+    reload(cols);
+    auto writer = ngramWriter(dm_file, *cols, dbContext(), {{label.id, 3}});
+    std::mt19937_64 random(11390);
+    String text(10000, 'a');
+    for (auto & c : text)
+        c = "0123456789abcdefghijklmnopqrstuvwxyz"[random() % 36];
+
+    // Sixteen full bitmaps span two batches. The unselected one-byte bitmap
+    // separates them from the two folded bitmaps in the last batch.
+    auto selected = std::make_shared<IdSet>();
+    for (size_t i = 0; i < 16; ++i)
+    {
+        writeNGramPack(*writer, label, i, {text});
+        selected->insert(i);
+    }
+    writeNGramPack(*writer, label, 16, {""});
+    writeNGramPack(*writer, label, 17, {text.substr(0, 5000) + "!alpha!"});
+    writeNGramPack(*writer, label, 18, {"!alpha!bravo!"});
+    selected->insert(17);
+    selected->insert(18);
+    writer->finalize();
+    const auto file = restoreDMFile();
+    const auto & meta = static_cast<const DMFileMetaV2 &>(*file->getMeta());
+    const auto & info = meta.merged_sub_file_infos.at("2.ngb");
+    const auto frame = file->getConfiguration()->getChecksumHeaderLength();
+    const auto bytes = info.size - (frame + 1);
+    const Attr attr{label.name, label.id, label.type};
+    const auto filter
+        = createAnd({createLike(attr, Field(String("%!alpha!%"))), createLike(attr, Field(String("%!bravo!%")))});
+
+    // The local file requests its byte allowance immediately before each pread.
+    struct CountReads : ReadLimiter
+    {
+        CountReads()
+            : ReadLimiter([] { return Int64{0}; }, 1 << 20, LimiterType::FG_READ)
+        {}
+        void consumeBytes(Int64 size) override { reads.push_back(size); }
+        std::vector<size_t> reads;
+    };
+    const auto check = [&](bool corrupted) {
+        const auto limiter = std::make_shared<CountReads>();
+        const auto stats = std::make_shared<ScanContext>();
+        const auto result
+            = observeNGramFilter(dbContext(), file, filter, 3, {}, selected, ReadTag::LMFilter, stats, limiter);
+        const auto full = NGramBloomFilter::Bytes + frame;
+        const auto header = 35 + frame;
+        const auto directory = 19 * 13 + sizeof(UInt64) + frame;
+        const auto folded = bytes - header - directory - 16 * full;
+        EXPECT_EQ(limiter->reads, (std::vector<size_t>{header, directory, 15 * full, full, folded}));
+        EXPECT_EQ(stats->ngram_candidate_packs.load(), 18);
+        EXPECT_EQ(stats->ngram_covered_packs.load(), corrupted ? 0 : 18);
+        if (corrupted)
+        {
+            const std::vector<size_t> all(selected->begin(), selected->end());
+            EXPECT_EQ(result, (NGramFilterObservation{all, bytes, 0, 0, 0}));
+        }
+        else
+        {
+            // Only packs 17 and 18 reach the second LIKE.
+            EXPECT_EQ(result, (NGramFilterObservation{{18}, bytes, 20, 17, 0}));
+        }
+    };
+    check(false);
+
+    // The last frame fails after earlier batches have already produced misses.
+    const auto path = meta.mergedPath(info.number);
+    const auto last = info.offset + info.size - 1;
+    char byte = 0;
+    ASSERT_EQ(PosixRandomAccessFile::create(path)->pread(&byte, 1, last), 1);
+    byte ^= 1;
+    PosixWritableFile dst(path, false, -1, 0666);
+    ASSERT_EQ(dst.pwrite(&byte, 1, last), 1);
+    check(true);
+}
+CATCH
 
 TEST_F(DMFileMetaV2Test, NGramBloomMultiColumnCandidates)
 try
@@ -2495,7 +2600,7 @@ try
     writer->finalize();
 
     auto file = restoreDMFile();
-    const auto packs = file->loadNGramBloomFilter(label.id, 3, dbContext().getFileProvider(), nullptr);
+    const auto packs = loadNGramPacks(file, label.id, 3, dbContext().getFileProvider());
     ASSERT_TRUE(packs);
     ASSERT_EQ(packs->size(), 3);
     EXPECT_TRUE((*packs)[0]);
@@ -2535,7 +2640,7 @@ try
     writer.writeSuffix();
 
     const auto file = restoreDMFile();
-    const auto packs = file->loadNGramBloomFilter(label.id, 3, context.getFileProvider(), nullptr);
+    const auto packs = loadNGramPacks(file, label.id, 3, context.getFileProvider());
     ASSERT_TRUE(packs);
     ASSERT_EQ(packs->size(), 4);
     ASSERT_TRUE((*packs)[0]);
@@ -2628,7 +2733,7 @@ try
     writer.reset();
     auto file = restoreDMFile();
     const auto provider = dbContext().getFileProvider();
-    const auto packs = file->loadNGramBloomFilter(label.id, 3, provider, nullptr);
+    const auto packs = loadNGramPacks(file, label.id, 3, provider);
     ASSERT_TRUE(packs);
     ASSERT_EQ(packs->size(), large_packs + 3);
     ASSERT_TRUE(packs->front());
@@ -2650,7 +2755,7 @@ try
     RSResults selected(packs->size(), RSResult::None);
     selected[large_packs + 1] = RSResult::Some;
     UInt64 read_bytes = 0;
-    const auto partial = file->loadNGramBloomFilter(label.id, 3, provider, nullptr, &selected, &read_bytes);
+    const auto partial = loadNGramPacks(file, label.id, 3, provider, &selected, &read_bytes);
     ASSERT_TRUE(partial);
     EXPECT_FALSE((*partial)[0]);
     ASSERT_TRUE((*partial)[large_packs + 1]);
@@ -2820,7 +2925,7 @@ try
     EXPECT_EQ(
         observeNGramFilter(dbContext(), file, createAnd({common_like, needle}), 3),
         (NGramFilterObservation{{15}, common_bytes + rare_bytes, 32, 15, 0}));
-    // The second predicate can use the already-loaded column for its one surviving pack.
+    // Only the one pack that passes the first predicate needs the second probe.
     EXPECT_EQ(
         observeNGramFilter(dbContext(), file, createAnd({needle, absent, common_like}), 3),
         (NGramFilterObservation{{}, rare_bytes, 17, 16, 0}));
@@ -2864,7 +2969,7 @@ try
     const auto & info = meta.merged_sub_file_infos.at("2.ngb");
     const auto path = meta.mergedPath(info.number);
     ASSERT_EQ(file->getConfiguration()->getChecksumAlgorithm(), ChecksumAlgo::XXH3);
-    auto packs = file->loadNGramBloomFilter(label.id, 3, provider, nullptr);
+    auto packs = loadNGramPacks(file, label.id, 3, provider);
     ASSERT_TRUE(packs);
     ASSERT_EQ(packs->size(), 3);
     ASSERT_TRUE((*packs)[0]);
@@ -2885,9 +2990,13 @@ try
     const size_t payload_bytes = encoded + frame_size;
     ASSERT_EQ(info.size, metadata_bytes + 3 * payload_bytes);
 
-    RSResults selected{RSResult::Some, RSResult::None, RSResult::None};
     UInt64 bytes_read = 0;
-    auto partial = file->loadNGramBloomFilter(label.id, 3, provider, nullptr, &selected, &bytes_read);
+    const RSResults wrong_size{RSResult::Some};
+    EXPECT_FALSE(loadNGramPacks(file, label.id, 3, provider, &wrong_size, &bytes_read));
+    EXPECT_EQ(bytes_read, 0);
+
+    RSResults selected{RSResult::Some, RSResult::None, RSResult::None};
+    auto partial = loadNGramPacks(file, label.id, 3, provider, &selected, &bytes_read);
     ASSERT_TRUE(partial);
     ASSERT_EQ(partial->size(), 3);
     EXPECT_TRUE((*partial)[0]);
@@ -2946,7 +3055,7 @@ try
     dir = directory;
     dir[2 * pack_record + sizeof(UInt32)] = static_cast<char>(0xff); // Unsupported size on unselected pack 2.
     install(reconstructed(header, dir));
-    EXPECT_FALSE(restoreDMFile()->loadNGramBloomFilter(label.id, 3, provider, nullptr, &selected));
+    EXPECT_FALSE(loadNGramPacks(restoreDMFile(), label.id, 3, provider, &selected));
     auto hdr = header;
     EXPECT_EQ(static_cast<UInt8>(hdr[8]), 1);
     EXPECT_EQ(static_cast<UInt8>(hdr[9]), 0);
@@ -2997,7 +3106,7 @@ try
     ASSERT_LT(image.size(), original.size());
     image.resize(original.size(), '\0');
     install(image);
-    const auto adjusted = adjusted_file->loadNGramBloomFilter(label.id, 3, provider, nullptr);
+    const auto adjusted = loadNGramPacks(adjusted_file, label.id, 3, provider);
     ASSERT_TRUE(adjusted);
     ASSERT_TRUE((*adjusted)[0]);
     ASSERT_TRUE((*adjusted)[1]);
@@ -3018,14 +3127,14 @@ try
     auto & truncated_meta = static_cast<DMFileMetaV2 &>(*truncated->getMeta());
     --truncated_meta.merged_sub_file_infos.at("2.ngb").size;
     bytes_read = 0;
-    EXPECT_FALSE(truncated->loadNGramBloomFilter(label.id, 3, provider, nullptr, &selected, &bytes_read));
+    EXPECT_FALSE(loadNGramPacks(truncated, label.id, 3, provider, &selected, &bytes_read));
     EXPECT_EQ(bytes_read, metadata_bytes);
 
     auto oversized = restoreDMFile();
     auto & oversized_meta = static_cast<DMFileMetaV2 &>(*oversized->getMeta());
     oversized_meta.merged_sub_file_infos.at("2.ngb").size = 32 * 1024 * 1024 + 1;
     bytes_read = 0;
-    EXPECT_FALSE(oversized->loadNGramBloomFilter(label.id, 3, provider, nullptr, &selected, &bytes_read));
+    EXPECT_FALSE(loadNGramPacks(oversized, label.id, 3, provider, &selected, &bytes_read));
     EXPECT_EQ(bytes_read, 0);
 
     // Each payload carries a complete valid DMFile frame, but the directory

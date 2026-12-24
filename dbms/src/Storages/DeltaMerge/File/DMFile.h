@@ -206,13 +206,14 @@ public:
         return results;
     }
 
-    // Read verified payloads only for surviving packs. For a single plain-LIKE candidate,
-    // passing a flag enables the directory cost check and reports whether it bypassed the read.
-    std::shared_ptr<const NGramBloomPacks> loadNGramBloomFilter(
+    // Visit verified candidate packs in order. Discard all results if a later pack fails.
+    // Passing skipped_for_cost enables the single-candidate directory cost check.
+    [[nodiscard]] bool readNGramBloomFilter(
         ColId col_id,
         UInt8 expected_gram_size,
         const FileProviderPtr & file_provider,
         const ReadLimiterPtr & read_limiter,
+        const NGramBloomPackVisitor & visit,
         const RSResults * candidates = nullptr,
         UInt64 * bytes_read = nullptr,
         bool * skipped_for_cost = nullptr) const;

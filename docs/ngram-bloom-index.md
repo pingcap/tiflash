@@ -295,7 +295,29 @@ A miss can reduce the candidate set for the next column. When all candidates
 pass, a query pays for the header, directory and framed bitmap of each covered
 candidate pack it probes, then scans the candidate data. For example, probing
 16 packs with 16 KiB bitmaps reads 256 KiB of bitmap payload plus metadata
-and checksum frames. The TiFlash profile events below count this work.
+and checksum frames.
+
+### Memory and I/O during a scan
+
+The reader [streams the bitmaps](ngram-bloom-format.md#bounds-and-failure-handling)
+through one decoded buffer per active file-column read. It tests the LIKE
+conjuncts for a pack in order and stops at the first miss. If any selected
+bitmap fails validation, the scan keeps the candidates it had before reading
+that column. Only the bytes read count toward the Bloom events for that
+failed read.
+
+A local DMFile comparison used 1,024 packs with 16 KiB bitmaps and two
+LIKE predicates on the same column. The sparse selection covered pack IDs
+0–16, 31–49 and 1023. Both readers returned the same pack IDs and issued
+the same reads in each case.
+
+| Candidates | Peak decoded bytes before | Peak decoded bytes streaming | Summary bytes read | `pread` calls |
+| --- | ---: | ---: | ---: | ---: |
+| All 1,024 | 16,777,216 | 16,384 | 16,806,987 | 71 |
+| Sparse 37 | 606,208 | 16,384 | 620,187 | 7 |
+
+Peak decoded bytes measure the combined capacity of live bitmap vectors.
+Coalesced reads, checksum buffers and pack metadata use additional memory.
 
 ## Rewrite existing data
 

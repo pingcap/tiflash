@@ -128,9 +128,21 @@ subsequent packs in the column.
 
 The reader verifies the file identity, parameters, pack rows and entire
 directory. It derives every physical range and checks the 16 MiB cumulative
-bitmap limit before allocating payloads. It reads only bitmaps of surviving
-candidates. Adjacent physical ranges can be read together up to 256 KiB per
-request. A single larger framed bitmap is read on its own. Damage in metadata
-or any selected bitmap leaves all of this column's candidates on the ordinary
-scan path for that read. Unselected bitmaps remain unread. These decisions
-affect Stable payload pruning after the MVCC visibility scan.
+bitmap limit before reading payloads. It selects covered packs that survive
+the preceding filters and coalesces physically adjacent ranges up to 256 KiB
+per request. A single larger framed bitmap is read on its own. The reader
+never bridges a gap containing an unselected bitmap.
+
+For each column the reader reserves one decoded bitmap buffer sized to the
+largest selected pack (at most 16 KiB). The directory, selected ranges,
+framed I/O and checksum buffers, and pending pack IDs are separate. The
+reader checks each pack's frames, digest and bitmap before probing the
+column's LIKE predicates in order. The first miss rules out the pack. The
+next pack reuses the same buffer even when its folding size differs.
+
+Only after the last selected bitmap passes validation does the reader apply
+the pending misses and report coverage, probes and misses. A read or
+validation failure discards this column's decisions and counts. Bytes
+already read still count. Earlier columns' decisions remain in effect.
+Pruning affects only Stable payload reads after MVCC visibility is known.
+Late materialization uses the same pack decisions for both streams.

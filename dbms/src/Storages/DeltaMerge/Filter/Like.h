@@ -67,43 +67,14 @@ public:
         return UnsupportedColumnRange::create();
     }
 
-    // A positive LIKE can only disprove a remaining candidate. Keep NULL
-    // information already accumulated by the ordinary rough-set predicates.
-    struct ProbeResult
-    {
-        size_t probes = 0;
-        size_t misses = 0;
-    };
-
     bool hasLowerUTF8Input() const { return has_lower_utf8_input; }
 
-    ProbeResult refineCandidates(
-        size_t start_pack,
-        RSResults & results,
-        const DataTypePtr & type,
-        const NGramBloomPacks & packs,
-        UInt8 gram_size) const
+    const std::vector<UInt64> * getNGramPattern(const DataTypePtr & type, UInt8 gram_size) const
     {
+        if (!attr.type || !type || !type->equals(*attr.type))
+            return nullptr;
         const auto & grams = gramsFor(gram_size);
-        if (grams.empty() || !attr.type || !type || !type->equals(*attr.type) || start_pack > packs.size()
-            || results.size() > packs.size() - start_pack)
-            return {};
-        ProbeResult count;
-        for (size_t i = 0; i < results.size(); ++i)
-        {
-            const auto & bloom = packs[start_pack + i];
-            if (!results[i].isUse() || !bloom)
-                continue;
-            ++count.probes;
-            if (!bloom->mayMatch(grams))
-            {
-                ++count.misses;
-                results[i] = results[i] && RSResult::None;
-            }
-        }
-        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackProbes, count.probes);
-        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackMisses, count.misses);
-        return count;
+        return grams.empty() ? nullptr : &grams;
     }
 
 private:
@@ -125,6 +96,48 @@ private:
         });
         return pattern.grams;
     }
+};
+
+// Accumulate one column's decisions without publishing any of them until the
+// entire read succeeds. The LIKE nodes own the compiled patterns.
+struct NGramBloomProbe
+{
+    NGramBloomProbe(const NGramColumnPredicates & group, const DataTypePtr & type)
+    {
+        for (const auto * predicate : group.predicates)
+            if (const auto * grams = predicate->getNGramPattern(type, group.gram_size))
+                patterns.push_back(grams);
+    }
+
+    void operator()(size_t pack, const NGramBloomPayload & payload)
+    {
+        ++covered;
+        for (const auto * grams : patterns)
+        {
+            ++probes;
+            if (!payload.mayMatch(*grams))
+            {
+                misses.push_back(pack);
+                break;
+            }
+        }
+    }
+
+    void apply(RSResults & results) const
+    {
+        // Retain NULL information from the ordinary rough-set predicates.
+        for (auto pack : misses)
+            results[pack] = results[pack] && RSResult::None;
+        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackProbes, probes);
+        ProfileEvents::increment(ProfileEvents::DMFileNGramBloomPackMisses, misses.size());
+    }
+
+    size_t covered = 0;
+    size_t probes = 0;
+    std::vector<size_t> misses;
+
+private:
+    std::vector<const std::vector<UInt64> *> patterns;
 };
 
 } // namespace DB::DM
