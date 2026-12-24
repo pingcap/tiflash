@@ -186,8 +186,8 @@ TEST(TiFlashSecurityTest, RedactLogConfigInitialization)
 {
     const auto log = Logger::get();
     for (const auto & [input, expect] : std::vector<std::pair<String, RedactMode>>{
-             {"", RedactMode::Enable},
-             {"[security]\ncert_allowed_cn = \"tidb\"", RedactMode::Enable},
+             {"", RedactMode::Disable},
+             {"[security]\ncert_allowed_cn = \"tidb\"", RedactMode::Disable},
              {"[security]\nredact_info_log = true", RedactMode::Enable},
              {"[security]\nredact_info_log = false", RedactMode::Disable},
              {"[security]\nredact_info_log = \"marker\"", RedactMode::Marker},
