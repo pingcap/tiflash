@@ -23,6 +23,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/MemoryAllocTrace.h>
+#include <Common/MemoryTracker.h>
 #include <Common/RedactHelpers.h>
 #include <Common/SpillLimiter.h>
 #include <Common/StringUtils/StringUtils.h>
@@ -629,11 +630,6 @@ try
     {
         storage_config.s3_config.enable(/*check_requirements*/ true, log);
     }
-    else if (disagg_opt.mode == DisaggregatedMode::Compute && disagg_opt.use_autoscaler)
-    {
-        // compute node with auto scaler, the requirements will be initted later.
-        storage_config.s3_config.enable(/*check_requirements*/ false, log);
-    }
 
     if (storage_config.format_version != 0)
     {
@@ -673,6 +669,17 @@ try
             LOG_ERROR(log, message);
             throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER, message);
         }
+    }
+    // Prevent tiflash-compute from starting without a proper S3 configuration.
+    // flash.use_columnar reads S3 through tiflash-columnar-hub, so it does not use
+    // TiFlash's storage.s3 config and is exempt from this check.
+    if (disagg_opt.mode == DisaggregatedMode::Compute && !disagg_opt.use_columnar
+        && !storage_config.s3_config.isS3Enabled())
+    {
+        const String message = "'storage.s3.bucket', 'storage.s3.endpoint' and 'storage.s3.root' must be set "
+                               "when 'flash.disaggregated_mode' is 'tiflash_compute'!";
+        LOG_ERROR(log, message);
+        throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER, message);
     }
 
     // Safe point v2 is deprecated and replaced by keyspace-based safe point.
@@ -795,7 +802,11 @@ try
 
     /// ===== Paths related configuration initialized end ===== ///
     global_context->setSecurityConfig(config(), log);
-    Redact::setRedactLog(global_context->getSecurityConfig()->redactInfoLog());
+    {
+        auto redact_mode = global_context->getSecurityConfig()->redactInfoLog();
+        if (Redact::setRedactLog(redact_mode))
+            LOG_INFO(log, "redact_info_log is set to {}", magic_enum::enum_name(redact_mode));
+    }
 
     // Create directories for 'path' and for default database, if not exist.
     for (const String & candidate_path : all_normal_path)
@@ -869,9 +880,11 @@ try
     auto & blockable_bg_pool = global_context->initializeBlockableBackgroundPool(settings.background_pool_size);
     // adjust the thread pool size according to settings and logical cores num
     adjustThreadPoolSize(settings, server_info.cpu_info.logical_cores);
-    initStorageMemoryTracker(
-        settings.max_memory_usage_for_all_queries.getActualBytes(server_info.memory_info.capacity),
-        settings.bytes_that_rss_larger_than_limit);
+    const auto query_memory_limit
+        = settings.max_memory_usage_for_all_queries.getActualBytes(server_info.memory_info.capacity);
+    initStorageMemoryTracker(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
+    if (is_disagg_compute_mode && disagg_opt.use_columnar)
+        columnar_rss_admission.configure(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
 
     if (is_disagg_compute_mode)
     {
@@ -1000,7 +1013,13 @@ try
             }
             {
                 // update TiFlashSecurity and related config in client for ssl certificate reload.
-                if (bool updated = global_context->getSecurityConfig()->update(*config); updated)
+                // `update` returns whether cert files changed. `redact_info_log` can change independently,
+                // so always push the parsed mode into the process-wide Redact state.
+                bool cert_updated = global_context->getSecurityConfig()->update(*config);
+                auto redact_mode = global_context->getSecurityConfig()->redactInfoLog();
+                if (Redact::setRedactLog(redact_mode))
+                    LOG_INFO(log, "redact_info_log changed to {}", magic_enum::enum_name(redact_mode));
+                if (cert_updated)
                 {
                     auto raft_config = TiFlashRaftConfig::parseSettings(*config, log);
                     auto cluster_config
@@ -1059,12 +1078,6 @@ try
         proxy_machine.initKVStore(global_context->getTMTContext(), store_ident, kvs_watermark);
 
         global_context->getTMTContext().reloadConfig(config());
-        // setup the kv cluster for disagg compute node fetching config
-        if (S3::ClientFactory::instance().isEnabled())
-        {
-            auto & tmt = global_context->getTMTContext();
-            S3::ClientFactory::instance().setKVCluster(tmt.getKVCluster());
-        }
     }
     LOG_INFO(log, "Init S3 GC Manager");
     global_context->getTMTContext().initS3GCManager(proxy_machine.getProxyHelper());

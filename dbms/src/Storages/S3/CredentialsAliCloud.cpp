@@ -369,8 +369,7 @@ std::optional<Aws::String> ECSRAMRoleCredentialsProvider::getRoleName()
     {
         LOG_ERROR(
             log,
-            "Failed to get IMDSv2 token from IMDS, token={} code={}",
-            token,
+            "Failed to get role name from Alibaba Cloud IMDS, code={}",
             magic_enum::enum_integer(response->GetResponseCode()));
         return std::nullopt;
     }
@@ -467,10 +466,9 @@ void ECSRAMRoleCredentialsProvider::Reload()
     {
         LOG_ERROR(
             log,
-            "Failed to get valid credentials from Alibaba Cloud IMDS, role_name={} err={} body={}",
+            "Failed to get valid credentials from Alibaba Cloud IMDS, role_name={} err={}",
             role_name,
-            err_msg,
-            body);
+            err_msg);
         return;
     }
 

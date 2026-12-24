@@ -39,6 +39,11 @@ class Context;
 using ContextPtr = std::shared_ptr<Context>;
 using MockMPPServerInfo = tests::MockMPPServerInfo;
 
+/// Force `readonly = 1` and accept only a SELECT, or UNION ALL of SELECTs.
+/// `SELECT ... INTO OUTFILE` is rejected here. `SELECT ... SETTINGS` stays a SELECT;
+/// the readonly setting makes InterpreterSetQuery reject it when the query runs.
+void restrictTiFlashSystemTableQuery(Context & context, const std::string & sql);
+
 namespace Management
 {
 class ManualCompactManager;
@@ -125,6 +130,8 @@ public:
         const disaggregated::FetchDisaggPagesRequest * request,
         grpc::ServerWriter<disaggregated::PagesPacket> * sync_writer) override;
 
+    // Obsolete. Compute nodes used to learn S3 settings from a write node through
+    // this RPC when joining a cluster. S3 settings now come only from the local config.
     grpc::Status GetDisaggConfig(
         grpc::ServerContext * grpc_context,
         const disaggregated::GetDisaggConfigRequest * request,

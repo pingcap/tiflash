@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -29,6 +30,7 @@ struct ProcessMetricsInfo
     uint64_t rss_file;
     uint64_t rss_shared;
     int64_t start_time;
+    bool has_rss_file;
 };
 
 ProcessMetricsInfo get_process_metrics();

@@ -103,43 +103,11 @@ struct RestoreConfig
     size_t restore_partition_id;
 };
 
-enum class ProbePhaseState
-{
-    Active,
-    // All probe inputs are consumed, but the Join may still be scanning unmatched build rows or restoring data.
-    NormallyFinished,
-    // Post-probe processing is terminated early, for example by LIMIT, cancellation, or error cleanup.
-    Stopped,
-};
+class TaskStopSource;
+using TaskStopSourcePtr = std::shared_ptr<TaskStopSource>;
 
 class OneTimeNotifyFuture;
 using OneTimeNotifyFuturePtr = std::shared_ptr<OneTimeNotifyFuture>;
-
-class SharedQueue;
-using SharedQueuePtr = std::shared_ptr<SharedQueue>;
-
-// Shared by an original Join and all of its restore descendants. It only coordinates early stop; each Join keeps its
-// own build/probe completion counters and build_finished state.
-class ProbeStopContext
-{
-public:
-    bool isStopped() const { return stopped.load(std::memory_order_acquire); }
-
-private:
-    friend class Join;
-
-    void registerJoinWaitFutures(
-        const OneTimeNotifyFuturePtr & build_finished_future,
-        const OneTimeNotifyFuturePtr & probe_finished_future);
-    void addRestoreProbeQueue(const SharedQueuePtr & queue);
-    void stop();
-
-    std::atomic_bool stopped{false};
-    std::mutex mutex;
-    std::vector<OneTimeNotifyFuturePtr> wait_futures;
-    std::vector<SharedQueuePtr> restore_probe_queues;
-};
-using ProbeStopContextPtr = std::shared_ptr<ProbeStopContext>;
 
 /** Data structure for implementation of JOIN.
   * It is just a hash table: keys -> rows of joined ("right") table.
@@ -221,7 +189,7 @@ public:
         size_t probe_cache_column_threshold_,
         bool is_test,
         const std::vector<RuntimeFilterPtr> & runtime_filter_list_ = dummy_runtime_filter_list,
-        const ProbeStopContextPtr & probe_stop_context_ = nullptr);
+        const TaskStopSourcePtr & probe_stop_source_ = nullptr);
 
     RestoreConfig restore_config;
 
@@ -294,11 +262,17 @@ public:
 
     /// Inner/Semi cannot produce rows without build entries. RightSemi has no matched build rows to output.
     /// This is available after finalizeBuild and can be used to avoid reading the probe side.
+    /// `local_probe_source` is set by the planner during pipeline building: when the probe input
+    /// comes from an exchange receiver, skipping the probe would fail the remote senders that
+    /// are still transmitting data, so the skip-probe optimization only applies to local sources.
+    /// It defaults to false so that any execution path not setting it explicitly stays on the safe side.
+    void setLocalProbeSource(bool isLocal) { local_probe_source = isLocal; }
+
     bool shouldSkipProbe() const
     {
         const bool can_skip_probe = kind == ASTTableJoin::Kind::Inner || kind == ASTTableJoin::Kind::Semi
             || kind == ASTTableJoin::Kind::RightSemi;
-        return can_skip_probe && build_finished.load(std::memory_order_acquire)
+        return local_probe_source && can_skip_probe && build_finished.load(std::memory_order_acquire)
             && build_side_empty.load(std::memory_order_acquire);
     }
 
@@ -321,7 +295,7 @@ public:
         std::unique_lock lock(build_probe_mutex);
         probe_concurrency = concurrency;
         pending_probe_streams = probe_concurrency;
-        probe_phase_state.store(ProbePhaseState::Active, std::memory_order_release);
+        probe_finished.store(false, std::memory_order_release);
     }
 
     void wakeUpAllWaitingThreads();
@@ -335,8 +309,7 @@ public:
     bool finishOneProbe(size_t stream_index);
     // Stop the shared probe phase without counting this stream as a normal input completion.
     void stopProbePhase();
-    // Register a restore-probe queue. A queue registered after the probe phase has stopped is cancelled immediately.
-    void addRestoreProbeQueue(const SharedQueuePtr & queue);
+    const TaskStopSourcePtr & getProbeStopSource() const { return probe_stop_source; }
     void finalizeProbe();
     void waitUntilAllProbeFinished() const;
     bool isProbeFinishedForPipeline() const;
@@ -390,6 +363,10 @@ public:
     JoinProfileInfoPtr profile_info = std::make_shared<JoinProfileInfo>();
     /// Keep this flag per Join object so every completed restore hash table is merged exactly once.
     bool hash_table_stats_finalized = false;
+    /// Total number of (probe row, build row) pairs matched by the equi-join keys, accumulated by all
+    /// concurrent probe streams of this join and reported via profile_info when the last stream
+    /// finishes. Restore joins count their own re-probing and merge into the same profile.
+    mutable std::atomic<UInt64> joined_rows{0};
     HashJoinSpillContextPtr hash_join_spill_context;
     const Block & getOutputBlock() const { return finalized ? output_block_after_finalize : output_block; }
     const Names & getRequiredColumns() const { return required_columns; }
@@ -426,10 +403,11 @@ private:
     size_t probe_concurrency;
     // Streams that have not finished probe input normally.
     size_t pending_probe_streams;
-    // Probe input completion is separate from Join completion: `NormallyFinished` may still be followed by post-probe
-    // work. `Stopped` overrides it when a pipeline task terminates before that work is done.
-    std::atomic<ProbePhaseState> probe_phase_state{ProbePhaseState::Active};
-    const ProbeStopContextPtr probe_stop_context;
+    // Normal input completion may be followed by unmatched-row scanning or restore work.
+    // Early stop never decrements pending_probe_streams or marks normal completion.
+    std::atomic_bool probe_finished{false};
+    // Shared by the original Join and its restore descendants, including their auxiliary tasks.
+    const TaskStopSourcePtr probe_stop_source;
 
     bool skip_wait = false;
     bool meet_error = false;
@@ -509,6 +487,8 @@ private:
 
     std::atomic<size_t> total_input_build_rows{0};
     std::atomic_bool build_side_empty{false};
+    /// Set once by the planner during query building, then read-only at runtime.
+    bool local_probe_source = false;
 
     /** Protect state for concurrent use in insertFromBlock and joinBlock.
       * Note that these methods could be called simultaneously only while use of StorageJoin,

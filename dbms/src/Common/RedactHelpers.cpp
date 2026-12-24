@@ -19,23 +19,40 @@
 #include <common/types.h>
 #include <pingcap/RedactHelpers.h>
 
-#include <iomanip>
 #include <string>
 
 std::atomic<RedactMode> Redact::REDACT_LOG = RedactMode::Disable;
 
-void Redact::setRedactLog(RedactMode v)
+bool Redact::setRedactLog(RedactMode v)
 {
     switch (v)
     {
     case RedactMode::Enable:
         pingcap::Redact::setRedactLog(pingcap::RedactMode::Enable);
+        break;
     case RedactMode::Disable:
         pingcap::Redact::setRedactLog(pingcap::RedactMode::Disable);
+        break;
     case RedactMode::Marker:
         pingcap::Redact::setRedactLog(pingcap::RedactMode::Marker);
+        break;
     }
-    Redact::REDACT_LOG.store(v, std::memory_order_relaxed);
+    // Only return the process wide RedactMode is changed, ignoring the pingcap::Redact::setRedactLog return value.
+    return Redact::REDACT_LOG.exchange(v, std::memory_order_relaxed) != v;
+}
+
+std::string Redact::stringToDebugString(std::string_view raw)
+{
+    const auto v = Redact::REDACT_LOG.load(std::memory_order_relaxed);
+    switch (v)
+    {
+    case RedactMode::Enable:
+        return "?";
+    case RedactMode::Disable:
+        return std::string(raw);
+    case RedactMode::Marker:
+        return toMarkerString(std::string(raw));
+    }
 }
 
 std::string Redact::toMarkerString(const std::string & raw, bool ignore_escape)

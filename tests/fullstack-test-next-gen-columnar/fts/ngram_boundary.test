@@ -1,0 +1,158 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Index identical text with character and word tokenization to distinguish boundary behavior.
+mysql> drop table if exists test.fts_ci_boundary;
+mysql> create table test.fts_ci_boundary (
+    id int primary key, chars text, words text, mixed text,
+    fulltext index ft_chars(chars) with parser ngram(min_gram=2,max_gram=2,granularity='char'),
+    fulltext index ft_words(words) with parser ngram(min_gram=2,max_gram=5,granularity='word'),
+    fulltext index ft_mixed(mixed) with parser ngram(min_gram=3,max_gram=3,lower_case=false));
+
+func> wait_table test fts_ci_boundary
+func> fts_state pause fts_ci_boundary
+mysql> insert into test.fts_ci_boundary values (1,'abc-def','abc-def','DataBase'), (2,'hello world','hello world','database'), (3,'🙂数据🙂','🙂数据🙂',NULL), (4,'abcdef','abcdef',NULL);
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_boundary "id=1" chars words mixed
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('c-d', chars);
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_boundary where fts_match_word('c-d', words);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('o w', chars);
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_boundary where fts_match_word('o w', words);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('🙂数', chars);
++----+
+| id |
++----+
+| 3  |
++----+
+
+# Check the minimum and maximum word gram sizes and a shorter query.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('ab', words);
++----+
+| id |
++----+
+| 1  |
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('abcde', words);
++----+
+| id |
++----+
+| 4  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_boundary where fts_match_word('a', words);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+# Preserve case when lower_case is disabled.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('aBa', mixed);
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('aba', mixed);
++----+
+| id |
++----+
+| 2  |
++----+
+
+func> fts_state check {phase} fts_ci_boundary "id=1" chars words mixed
+endfor>
+func> fts_state resume
+
+# Require every bigram of abcd. Partial matches must not enter the ranking.
+mysql> insert into test.fts_ci_boundary (id, chars) values
+    (5,'abxx'), (6,'xxcd'), (7,'abcd abcd abcd'), (8,'abxcd');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('abcd', chars);
++----+
+| id |
++----+
+| 4  |
+| 7  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('abcd', chars) order by fts_match_word('abcd', chars) desc limit 1;
++----+
+| id |
++----+
+| 7  |
++----+
+
+# Repeated trigrams must not duplicate a hit. Preserve leading spaces in character grams.
+mysql> insert into test.fts_ci_boundary (id, chars, mixed) values (9,'  edge  case  ','aaaaa'), (10,'edge','aabaa');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('aaaaa', mixed);
++----+
+| id |
++----+
+| 9  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word(' ed', chars);
++----+
+| id |
++----+
+| 9  |
++----+
+
+# Drop two indexes in one DDL and verify the remaining index still serves reads and writes.
+mysql> alter table test.fts_ci_boundary drop index ft_words, drop index ft_mixed;
+mysql> insert into test.fts_ci_boundary (id, chars) values (11,'new-edge');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_boundary where fts_match_word('edge', chars);
++----+
+| id |
++----+
+| 9  |
+| 10 |
+| 11 |
++----+
+
+mysql> drop table test.fts_ci_boundary;

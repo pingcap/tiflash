@@ -1,0 +1,44 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Fetch non-indexed columns with different physical representations on FTS hits.
+mysql> drop table if exists test.fts_ci_projection;
+mysql> create table test.fts_ci_projection (
+    id int primary key, body text, doc json, raw_data blob, tags set('red','green','blue'), flags bit(9),
+    embedding vector(3), fulltext index ft(body));
+
+func> wait_table test fts_ci_projection
+func> fts_state pause fts_ci_projection
+mysql> insert into test.fts_ci_projection values
+    (1,'needle',json_object('city','杭州'),x'00FF4100','blue,red',b'100000001','[1,2,3]'),
+    (2,'other',json_object('city','北京'),x'42','green',b'1','[4,5,6]'),
+    (3,'needle',null,null,null,null,null),
+    (4,'needle',json_object('city',''),x'','',b'0','[0,0,0]');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_projection "id=3" body
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id, hex(json_unquote(json_extract(doc,'$.city'))) as city, hex(raw_data) as bytes_hex,
+    tags+0 as mask, flags+0 as bits, vec_as_text(embedding) as vec from test.fts_ci_projection where fts_match_word('needle', body) order by id;
+{#REGEXP}^id\tcity\tbytes_hex\tmask\tbits\tvec$
+{#REGEXP}^1\tE69DADE5B79E\t00FF4100\t5\t257\t\[1,2,3\]$
+{#REGEXP}^3\tNULL\tNULL\tNULL\tNULL\tNULL$
+{#REGEXP}^4\t\t\t0\t0\t\[0,0,0\]$
+
+func> fts_state check {phase} fts_ci_projection "id=3" body
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_projection;

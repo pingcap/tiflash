@@ -19,11 +19,14 @@
 #include <Common/MyTime.h>
 #include <Common/RedactHelpers.h>
 #include <Common/Stopwatch.h>
+#include <Common/SyncPoint/SyncPoint.h>
+#include <Common/TiFlashException.h>
 #include <Core/NamesAndTypes.h>
 #include <DataStreams/AddExtraTableIDColumnTransformAction.h>
 #include <DataStreams/FilterTransformAction.h>
 #include <DataStreams/IBlockInputStream.h>
 #include <DataTypes/DataTypeFactory.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/IDataType.h>
 #include <Flash/Coprocessor/CodecUtils.h>
 #include <Flash/Coprocessor/ColumnarScanContext.h>
@@ -37,6 +40,7 @@
 #include <Flash/Coprocessor/GenSchemaAndColumn.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Coprocessor/RequestUtils.h>
+#include <Flash/Executor/PipelineExecutorContext.h>
 #include <IO/Buffer/ReadBufferFromMemory.h>
 #include <IO/Buffer/WriteBufferFromString.h>
 #include <IO/IOThreadPools.h>
@@ -73,6 +77,60 @@ namespace ErrorCodes
 extern const int COLUMNAR_SNAPSHOT_ERROR;
 } // namespace ErrorCodes
 
+tipb::TableInfo genTableInfoForColumnarRead(const TiDBTableScan & table_scan)
+{
+    tipb::TableInfo table_info;
+    bool needs_version = false;
+    bool has_handle = false;
+    const auto & columns = table_scan.isPartitionTableScan()
+        ? table_scan.getTableScanPB()->partition_table_scan().columns()
+        : table_scan.getTableScanPB()->tbl_scan().columns();
+    for (int i = 0; i < columns.size(); ++i)
+    {
+        const auto & column = columns[i];
+        if (table_scan.getColumns()[i].hasGeneratedColumnFlag() || column.column_id() == MutSup::extra_table_id_col_id)
+            continue;
+        if (column.column_id() == MutSup::extra_commit_ts_col_id)
+        {
+            needs_version = true;
+            continue;
+        }
+        *table_info.add_columns() = column;
+        has_handle |= column.column_id() == MutSup::extra_handle_id || column.pk_handle();
+    }
+    if (needs_version && !has_handle)
+    {
+        // CSE pack clean reads synthesize dummy handles AND versions when neither
+        // is requested. Request the handle to require real MVCC buffers. CSE uses
+        // the stored handle schema (including common handles) for this system ID;
+        // this dependency is not added to the TiFlash output columns.
+        auto * handle = table_info.add_columns();
+        handle->set_column_id(MutSup::extra_handle_id);
+        handle->set_tp(TiDB::TypeLongLong);
+        handle->set_flag(TiDB::ColumnFlagNotNull);
+    }
+    return table_info;
+}
+
+std::tuple<DM::ColumnDefinesPtr, int> genColumnDefinesForDisaggregatedReadThroughColumnar(
+    const TiDBTableScan & table_scan)
+{
+    auto [column_defines, extra_table_id_index, generated_column_infos]
+        = genColumnDefinesForDisaggregatedRead(table_scan, /*support_commit_ts=*/true);
+    for (auto & column : *column_defines)
+    {
+        if (column.id != MutSup::extra_commit_ts_col_id)
+        {
+            // Columnar only support the legacy string format for now, so convert the data type to legacy one.
+            // We can remove this when columnar supports the new string data type.
+            const auto & converted_type = CodecUtils::convertDataType(*column.type);
+            if (&converted_type != column.type.get())
+                column.type = DataTypeFactory::instance().getOrSet(converted_type.getName());
+        }
+    }
+    return {std::move(column_defines), extra_table_id_index};
+}
+
 struct RNColumnarReaderSharedContext
 {
     using ClearSharedSnapAccessByStartTsFn = void (*)(uint64_t, RaftStoreProxyPtr);
@@ -91,7 +149,7 @@ struct RNColumnarReaderSharedContext
 
         void registerStartTs(UInt64 start_ts)
         {
-            if (start_ts == 0)
+            if (start_ts == 0 || start_ts == std::numeric_limits<UInt64>::max())
                 return;
             auto guard = std::lock_guard(mutex);
             ++ref_counts[start_ts];
@@ -99,7 +157,7 @@ struct RNColumnarReaderSharedContext
 
         UnregisterResult unregisterStartTs(UInt64 start_ts)
         {
-            if (start_ts == 0)
+            if (start_ts == 0 || start_ts == std::numeric_limits<UInt64>::max())
                 return UnregisterResult::NotRegistered;
 
             auto guard = std::lock_guard(mutex);
@@ -122,6 +180,12 @@ struct RNColumnarReaderSharedContext
     }
 
     LoggerPtr log;
+    ColumnarCancellationPtr cancellation;
+    PipelineExecutorContext * exec_context = nullptr;
+    ColumnarRssAdmission * rss_admission = &columnar_rss_admission;
+#ifdef DBMS_PUBLIC_GTEST
+    std::function<ColumnarReaderPtr()> create_reader_for_test;
+#endif
     const Context * context = nullptr;
     UInt64 start_ts = 0;
     DM::ColumnDefinesPtr column_defines;
@@ -209,18 +273,29 @@ void checkRustStrWithView(const RustStrWithView & value, const char * function_n
 
 void remapColumnRefsForLateMaterialization(
     tipb::Expr & expr,
-    const std::vector<TiDB::ColumnInfo> & scan_columns,
-    const std::unordered_map<ColumnID, size_t> & early_column_indexes)
+    size_t scan_column_count,
+    const std::unordered_map<String, size_t> & early_column_indexes)
 {
     if (expr.tp() == tipb::ExprType::ColumnRef)
     {
-        const auto column_id = getColumnIDForColumnExpr(expr, scan_columns);
-        const auto it = early_column_indexes.find(column_id);
+        const auto scan_offset = decodeDAGInt64(expr.val());
+        if (scan_offset < 0 || scan_offset >= static_cast<Int64>(scan_column_count))
+            throw TiFlashException(
+                Errors::Coprocessor::BadRequest,
+                "Column index out of bound, expr: {}, size of input columns: {}",
+                expr.DebugString(),
+                scan_column_count);
+        // The early block is an ExchangeReceiver-like projection. Use the same
+        // offset-based names as genColumnDefinesForDisaggregatedRead, so filters
+        // remain addressable after columns are reordered or omitted.
+        const auto column_name = genNameForExchangeReceiver(static_cast<Int32>(scan_offset));
+        const auto it = early_column_indexes.find(column_name);
         if (it == early_column_indexes.end())
             throw Exception(
                 ErrorCodes::LOGICAL_ERROR,
-                "Late-materialization predicate column {} is absent from the early projection",
-                column_id);
+                "Late-materialization predicate column {} at scan offset {} is absent from the early projection",
+                column_name,
+                scan_offset);
 
         WriteBufferFromOwnString buffer;
         encodeDAGInt64(static_cast<Int64>(it->second), buffer);
@@ -228,10 +303,8 @@ void remapColumnRefsForLateMaterialization(
     }
 
     for (int i = 0; i < expr.children_size(); ++i)
-        remapColumnRefsForLateMaterialization(*expr.mutable_children(i), scan_columns, early_column_indexes);
+        remapColumnRefsForLateMaterialization(*expr.mutable_children(i), scan_column_count, early_column_indexes);
 }
-
-void normalizeTimestampCompareDateTimeLiteralToUTC(tipb::Expr & expr, const TimezoneInfo & timezone_info);
 
 struct BucketSplitResult
 {
@@ -333,7 +406,8 @@ std::vector<String> getRegionBucketKeysFromColumnar(const Context & context, Reg
 std::vector<RegionReaderPlan> buildRegionReaderPlansFromPhysicalTableRanges(
     const LoggerPtr & log,
     const Context & context,
-    const ColumnarPhysicalTableRanges & physical_table_ranges)
+    const ColumnarPhysicalTableRanges & physical_table_ranges,
+    const ColumnarCancellationPtr & cancellation)
 {
     std::vector<RegionReaderPlan> region_reader_plans;
     if (physical_table_ranges.empty())
@@ -348,9 +422,11 @@ std::vector<RegionReaderPlan> buildRegionReaderPlansFromPhysicalTableRanges(
 
     for (const auto & [physical_table_id, ranges] : physical_table_ranges)
     {
+        cancellation->check();
         const auto locations = pingcap::coprocessor::details::splitKeyRangesByLocations(region_cache, bo, ranges);
         for (const auto & location : locations)
         {
+            cancellation->check();
             const auto & region = location.location.region;
             auto it = plan_index_by_region_id.find(region.id);
             if (it == plan_index_by_region_id.end())
@@ -423,29 +499,6 @@ std::vector<std::tuple<UInt64, String, DataTypePtr>> genGeneratedColumnInfosForD
     return generated_column_infos;
 }
 
-std::tuple<DM::ColumnDefinesPtr, int> genColumnDefinesForDisaggregatedReadThroughColumnar(
-    const TiDBTableScan & table_scan)
-{
-    DM::ColumnDefinesPtr column_defines;
-    int extra_table_id_index;
-    std::vector<std::tuple<UInt64, String, DataTypePtr>> generated_column_infos;
-    std::tie(column_defines, extra_table_id_index, generated_column_infos)
-        = genColumnDefinesForDisaggregatedRead(table_scan);
-
-    // Columnar only support the legacy string format for now, so convert the data type to legacy one.
-    // We can remove this when columnar supports the new string data type.
-    for (auto & cd : *column_defines)
-    {
-        const auto & converted_type = CodecUtils::convertDataType(*cd.type);
-        if (&converted_type != cd.type.get())
-            cd.type = DataTypeFactory::instance().getOrSet(converted_type.getName());
-    }
-
-    // genColumnDefinesForDisaggregatedRead already skips generated columns.
-    // executeGeneratedColumnPlaceholder fills virtual columns later in the pipeline.
-    return {std::move(column_defines), extra_table_id_index};
-}
-
 std::shared_ptr<RNColumnarReaderSharedContext> buildColumnarReaderSharedContext(
     const LoggerPtr & log,
     const Context & context,
@@ -473,193 +526,30 @@ std::shared_ptr<RNColumnarReaderSharedContext> buildColumnarReaderSharedContext(
         = genColumnDefinesForDisaggregatedReadThroughColumnar(table_scan);
     shared_context->scan_columns = table_scan.getColumns();
 
-    auto table_scan_pb = *table_scan.getTableScanPB();
-    const auto & timezone_info = context.getTimezoneInfo();
-    if (table_scan_pb.tp() == tipb::TypePartitionTableScan)
-    {
-        auto * pushed_down_filters
-            = table_scan_pb.mutable_partition_table_scan()->mutable_pushed_down_filter_conditions();
-        for (int i = 0; i < pushed_down_filters->size(); ++i)
-            normalizeTimestampCompareDateTimeLiteralToUTC(*pushed_down_filters->Mutable(i), timezone_info);
-    }
-    else
-    {
-        auto * pushed_down_filters = table_scan_pb.mutable_tbl_scan()->mutable_pushed_down_filter_conditions();
-        for (int i = 0; i < pushed_down_filters->size(); ++i)
-            normalizeTimestampCompareDateTimeLiteralToUTC(*pushed_down_filters->Mutable(i), timezone_info);
-    }
+    const auto & table_scan_pb = *table_scan.getTableScanPB();
     shared_context->table_scan_data = table_scan_pb.SerializeAsString();
 
-    auto conditions = filter_conditions.conditions;
-    for (int i = 0; i < conditions.size(); ++i)
-        normalizeTimestampCompareDateTimeLiteralToUTC(*conditions.Mutable(i), timezone_info);
-    for (const auto & condition : conditions)
+    for (const auto & condition : filter_conditions.conditions)
     {
         auto data = condition.SerializeAsString();
         uint32_t len = data.size();
         shared_context->filter_conditions_data.append(reinterpret_cast<const char *>(&len), sizeof(len));
         shared_context->filter_conditions_data.append(data.data(), data.size());
     }
-    shared_context->exact_filter_conditions = conditions;
+    shared_context->exact_filter_conditions = filter_conditions.conditions;
     const auto & pushed_down_filters = table_scan_pb.tp() == tipb::TypePartitionTableScan
         ? table_scan_pb.partition_table_scan().pushed_down_filter_conditions()
         : table_scan_pb.tbl_scan().pushed_down_filter_conditions();
     shared_context->has_pushed_down_filter_conditions = !pushed_down_filters.empty();
     shared_context->exact_filter_conditions.MergeFrom(pushed_down_filters);
 
-    tipb::TableInfo table_info;
-    bool is_partition_scan = table_scan.isPartitionTableScan();
-    const auto & tidb_columns = table_scan.getColumns();
-    const auto should_skip_column_for_columnar_table_info = [&](ColumnID column_id) {
-        if (column_id == MutSup::extra_table_id_col_id)
-            return true;
-        for (const auto & ci : tidb_columns)
-        {
-            if (ci.id == column_id && ci.hasGeneratedColumnFlag())
-                return true;
-        }
-        return false;
-    };
-    if (is_partition_scan)
-    {
-        for (const auto & column : table_scan_pb.partition_table_scan().columns())
-        {
-            if (should_skip_column_for_columnar_table_info(column.column_id()))
-                continue;
-            *table_info.add_columns() = column;
-        }
-    }
-    else
-    {
-        for (const auto & column : table_scan_pb.tbl_scan().columns())
-        {
-            if (should_skip_column_for_columnar_table_info(column.column_id()))
-                continue;
-            *table_info.add_columns() = column;
-        }
-    }
+    const auto table_info = genTableInfoForColumnarRead(table_scan);
     shared_context->table_info_data = table_info.SerializeAsString();
     shared_context->ann_query_info_data = table_scan.getANNQueryInfo().SerializeAsString();
     shared_context->fts_query_info_data = table_scan.getFTSQueryInfo().SerializeAsString();
     return shared_context;
 }
 
-bool isColumnarFilterComparableExpr(tipb::ScalarFuncSig sig)
-{
-    // Keep this aligned with kvengine columnar filter supported signatures:
-    // `components/kvengine/src/table/columnar/filter.rs`.
-    switch (sig)
-    {
-    case tipb::ScalarFuncSig::LTInt:
-    case tipb::ScalarFuncSig::LTReal:
-    case tipb::ScalarFuncSig::LTString:
-    case tipb::ScalarFuncSig::LTDecimal:
-    case tipb::ScalarFuncSig::LTTime:
-    case tipb::ScalarFuncSig::LTDuration:
-    case tipb::ScalarFuncSig::LTJson:
-    case tipb::ScalarFuncSig::LEInt:
-    case tipb::ScalarFuncSig::LEReal:
-    case tipb::ScalarFuncSig::LEString:
-    case tipb::ScalarFuncSig::LEDecimal:
-    case tipb::ScalarFuncSig::LETime:
-    case tipb::ScalarFuncSig::LEDuration:
-    case tipb::ScalarFuncSig::LEJson:
-    case tipb::ScalarFuncSig::GTInt:
-    case tipb::ScalarFuncSig::GTReal:
-    case tipb::ScalarFuncSig::GTString:
-    case tipb::ScalarFuncSig::GTDecimal:
-    case tipb::ScalarFuncSig::GTTime:
-    case tipb::ScalarFuncSig::GTDuration:
-    case tipb::ScalarFuncSig::GTJson:
-    case tipb::ScalarFuncSig::GEInt:
-    case tipb::ScalarFuncSig::GEReal:
-    case tipb::ScalarFuncSig::GEString:
-    case tipb::ScalarFuncSig::GEDecimal:
-    case tipb::ScalarFuncSig::GETime:
-    case tipb::ScalarFuncSig::GEDuration:
-    case tipb::ScalarFuncSig::GEJson:
-    case tipb::ScalarFuncSig::EQInt:
-    case tipb::ScalarFuncSig::EQReal:
-    case tipb::ScalarFuncSig::EQString:
-    case tipb::ScalarFuncSig::EQDecimal:
-    case tipb::ScalarFuncSig::EQTime:
-    case tipb::ScalarFuncSig::EQDuration:
-    case tipb::ScalarFuncSig::EQJson:
-    case tipb::ScalarFuncSig::NEInt:
-    case tipb::ScalarFuncSig::NEReal:
-    case tipb::ScalarFuncSig::NEString:
-    case tipb::ScalarFuncSig::NEDecimal:
-    case tipb::ScalarFuncSig::NETime:
-    case tipb::ScalarFuncSig::NEDuration:
-    case tipb::ScalarFuncSig::NEJson:
-    case tipb::ScalarFuncSig::InInt:
-    case tipb::ScalarFuncSig::InReal:
-    case tipb::ScalarFuncSig::InString:
-    case tipb::ScalarFuncSig::InDecimal:
-    case tipb::ScalarFuncSig::InTime:
-    case tipb::ScalarFuncSig::InDuration:
-        return true;
-    default:
-        return false;
-    }
-}
-
-void normalizeTimestampCompareDateTimeLiteralToUTC(tipb::Expr & expr, const TimezoneInfo & timezone_info)
-{
-    if (timezone_info.is_utc_timezone)
-        return;
-    if (!isFunctionExpr(expr))
-        return;
-
-    // Only normalize for comparison expressions that columnar filter supports.
-    // Keep recursion so nested comparisons under AND/OR/NOT still work.
-    if (isScalarFunctionExpr(expr) && isColumnarFilterComparableExpr(expr.sig()))
-    {
-        bool has_timestamp_column = false;
-        bool only_column_or_literal = true;
-        size_t column_ref_count = 0;
-        for (const auto & child : expr.children())
-        {
-            if (isColumnExpr(child))
-            {
-                ++column_ref_count;
-                has_timestamp_column = has_timestamp_column
-                    || (child.has_field_type() && child.field_type().tp() == TiDB::TypeTimestamp);
-            }
-            else if (!isLiteralExpr(child))
-            {
-                only_column_or_literal = false;
-            }
-        }
-
-        // Columnar filter parser only supports simple column-literal expressions.
-        // If a timestamp column is compared with a datetime literal, normalize the
-        // datetime literal from session timezone to UTC before passing to columnar.
-        if (has_timestamp_column && only_column_or_literal && column_ref_count == 1)
-        {
-            static const auto & time_zone_utc = DateLUT::instance("UTC");
-            for (int i = 0; i < expr.children_size(); ++i)
-            {
-                auto * child = expr.mutable_children(i);
-                if (!isLiteralExpr(*child) || !child->has_field_type())
-                    continue;
-                if (child->tp() != tipb::ExprType::MysqlTime || child->field_type().tp() != TiDB::TypeDatetime)
-                    continue;
-
-                UInt64 from_time = decodeLiteral(*child).get<UInt64>();
-                UInt64 result_time = from_time;
-                if (timezone_info.is_name_based)
-                    convertTimeZone(from_time, result_time, *timezone_info.timezone, time_zone_utc);
-                else if (timezone_info.timezone_offset != 0)
-                    convertTimeZoneByOffset(from_time, result_time, false, timezone_info.timezone_offset);
-                child->set_val(constructDateTimeLiteralTiExpr(result_time).val());
-            }
-        }
-    }
-
-    for (int i = 0; i < expr.children_size(); ++i)
-        normalizeTimestampCompareDateTimeLiteralToUTC(*expr.mutable_children(i), timezone_info);
-}
 } // namespace
 
 void StorageDisaggregated::filterConditionsWithPushedDownFilters(
@@ -698,6 +588,7 @@ void StorageDisaggregated::filterConditionsWithPushedDownFilters(
 
 BlockInputStreams StorageDisaggregated::readThroughColumnar(const Context & context, unsigned num_streams)
 {
+    columnar_rss_admission.check("columnar range planning");
     DAGPipeline pipeline;
     const UInt64 start_ts = sender_target_mpp_task_id.gather_id.query_id.start_ts;
     auto [remote_table_ranges, region_num] = buildRemoteTableRanges();
@@ -742,6 +633,7 @@ void StorageDisaggregated::readThroughColumnar(
     const Context & context,
     unsigned num_streams)
 {
+    columnar_rss_admission.check("columnar range planning");
     const UInt64 start_ts = sender_target_mpp_task_id.gather_id.query_id.start_ts;
     auto [remote_table_ranges, region_num] = buildRemoteTableRanges();
     auto read_columnar_tasks = RNColumnarReadTask::buildColumnarReadTaskWithBackoff(
@@ -751,7 +643,8 @@ void StorageDisaggregated::readThroughColumnar(
         table_scan,
         filter_conditions,
         remote_table_ranges,
-        num_streams);
+        num_streams,
+        &exec_context);
     const auto generated_column_infos = genGeneratedColumnInfosForDisaggregatedRead(table_scan);
     if (!read_columnar_tasks.empty())
     {
@@ -788,8 +681,11 @@ void StorageDisaggregated::readThroughColumnar(
 
 ColumnarReaderPtr createColumnarReader(
     const RNColumnarReaderSharedContext & shared_context,
-    const RNColumnarReaderPlan & reader_plan)
+    const RNColumnarReaderPlan & reader_plan,
+    const ColumnarCancellationPtr & cancellation)
 {
+    cancellation->check();
+    ColumnarCancellation::Scope cancellation_scope(*cancellation);
     const auto & log = shared_context.log;
     const auto & context = *shared_context.context;
     String tables_range_data;
@@ -825,6 +721,18 @@ ColumnarReaderPtr createColumnarReader(
     auto * cluster = global_ctx.getTMTContext().getKVCluster();
     const TiFlashRaftProxyHelper * proxy_helper = global_ctx.getSharedContextDisagg()->getColumnarProxyHelper();
     RUNTIME_CHECK_MSG(proxy_helper != nullptr, "columnar proxy helper is not initialized");
+    // TiDB sends DATETIME literals in session time and TIMESTAMP literals in UTC.
+    // Forward these literals unchanged and pass the session timezone separately.
+    // The reader converts TIMESTAMP literals and pack bounds from UTC to session time
+    // through the callback so rough filtering agrees with TiFlash's row conversion.
+    tipb::DAGRequest timezone_request;
+    const auto & timezone_info = context.getTimezoneInfo();
+    if (timezone_info.is_name_based)
+        timezone_request.set_time_zone_name(timezone_info.timezone_name);
+    else
+        timezone_request.set_time_zone_offset(timezone_info.timezone_offset);
+    const auto timezone_data = timezone_request.SerializeAsString();
+    auto timezone_view = BaseBuffView{timezone_data.data(), timezone_data.size()};
     ColumnarReaderPtr columnar_reader = proxy_helper->cloud_storage_engine_interfaces.fn_get_columnar_reader(
         reader_plan.region_id,
         reader_plan.region_ver,
@@ -835,6 +743,8 @@ ColumnarReaderPtr createColumnarReader(
         std::move(filter_conditions_view),
         std::move(ann_query_info_view),
         std::move(fts_query_info_view),
+        timezone_view,
+        projectTimestampRange,
         proxy_helper->proxy_ptr);
     bool reader_returned = false;
     SCOPE_EXIT({
@@ -846,6 +756,7 @@ ColumnarReaderPtr createColumnarReader(
             && columnar_reader.error.inner.ptr != nullptr)
             RustGcHelper::instance().gcRustPtr(columnar_reader.error.inner.ptr, columnar_reader.error.inner.type);
     });
+    cancellation->check();
     if (columnar_reader.error_type == ColumnarReaderErrorType::RegionError)
     {
         auto error_msg = String(columnar_reader.error.buff.data, columnar_reader.error.buff.len);
@@ -955,6 +866,7 @@ RNColumnarReadTask::RNColumnarReadTask(
     std::shared_ptr<RNColumnarReaderSharedContext> shared_reader_context_)
     : reader_count(reader_plans.size())
     , source_num(source_num_)
+    , remaining_sources(source_num_)
     , has_multi_table_reader_plan(std::any_of(
           reader_plans.begin(),
           reader_plans.end(),
@@ -1007,30 +919,41 @@ const String & RNColumnarReadTask::getExecutorID() const
     return shared_reader_context->executor_id;
 }
 
-google::protobuf::RepeatedPtrField<tipb::Expr> RNColumnarReadTask::getLateMaterializationFilterConditions(
-    const Block & early_block) const
+// Map original scan offsets to early-projection offsets using names generated by
+// genNameForExchangeReceiver(scan_offset). The early projection must preserve these names;
+// storage column IDs (which may be changed by aliases or casts) are not used.
+google::protobuf::RepeatedPtrField<tipb::Expr> remapColumnarFilterConditions(
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & filter_conditions,
+    size_t scan_column_count,
+    const Block & early_block)
 {
-    std::unordered_map<ColumnID, size_t> early_column_indexes;
+    std::unordered_map<String, size_t> early_column_indexes;
     early_column_indexes.reserve(early_block.columns());
     for (size_t index = 0; index < early_block.columns(); ++index)
     {
-        const auto [it, inserted] = early_column_indexes.emplace(early_block.getByPosition(index).column_id, index);
+        const auto [it, inserted] = early_column_indexes.emplace(early_block.getByPosition(index).name, index);
         if (!inserted)
             throw Exception(
                 ErrorCodes::LOGICAL_ERROR,
-                "Late-materialization early projection contains duplicate column ID {} at indexes {} and {}",
+                "Late-materialization early projection contains duplicate column name {} at indexes {} and {}",
                 it->first,
                 it->second,
                 index);
     }
 
-    auto conditions = shared_reader_context->exact_filter_conditions;
+    auto conditions = filter_conditions;
     for (int i = 0; i < conditions.size(); ++i)
-        remapColumnRefsForLateMaterialization(
-            *conditions.Mutable(i),
-            shared_reader_context->scan_columns,
-            early_column_indexes);
+        remapColumnRefsForLateMaterialization(*conditions.Mutable(i), scan_column_count, early_column_indexes);
     return conditions;
+}
+
+google::protobuf::RepeatedPtrField<tipb::Expr> RNColumnarReadTask::getLateMaterializationFilterConditions(
+    const Block & early_block) const
+{
+    return remapColumnarFilterConditions(
+        shared_reader_context->exact_filter_conditions,
+        shared_reader_context->scan_columns.size(),
+        early_block);
 }
 
 std::unordered_set<ColumnID> RNColumnarReadTask::getExactFilterColumnIDs() const
@@ -1044,8 +967,11 @@ std::unordered_set<ColumnID> RNColumnarReadTask::getExactFilterColumnIDs() const
 std::unordered_set<ColumnID> RNColumnarReadTask::getLateMaterializationEarlyColumnIDs() const
 {
     auto column_ids = getExactFilterColumnIDs();
+
+    // CSE resolves the logical commit-ts ID to its internal version column.
+    // Always request the handle and version required by MVCC filtering.
     column_ids.insert(MutSup::extra_handle_id);
-    column_ids.insert(MutSup::version_col_id);
+    column_ids.insert(MutSup::extra_commit_ts_col_id);
     for (const auto & column : shared_reader_context->scan_columns)
     {
         if (column.hasPriKeyFlag())
@@ -1168,6 +1094,25 @@ void RNColumnarReadTask::replaceReaderWork(
 }
 
 #ifdef DBMS_PUBLIC_GTEST
+RNColumnarReadTaskPtr RNColumnarReadTask::createForCancellationTest(
+    ColumnarCancellationPtr cancellation,
+    PipelineExecutorContext * exec_context,
+    ColumnarRssAdmission * rss_admission,
+    std::function<ColumnarReaderPtr()> create_reader)
+{
+    auto shared = std::make_shared<RNColumnarReaderSharedContext>();
+    shared->log = Logger::get("columnar_cancel_test");
+    shared->cancellation = std::move(cancellation);
+    shared->exec_context = exec_context;
+    if (rss_admission)
+        shared->rss_admission = rss_admission;
+    shared->create_reader_for_test = std::move(create_reader);
+    return std::make_shared<RNColumnarReadTask>(
+        std::vector<RNColumnarReaderPlan>{{1, 1, 1, {}}, {2, 1, 1, {}}},
+        1,
+        shared);
+}
+
 void RNColumnarReadTask::replaceReaderWorkForTest(
     const RNColumnarReaderWorkPtr & reader_work,
     std::vector<RNColumnarReaderPlan> replanned_reader_plans)
@@ -1176,27 +1121,62 @@ void RNColumnarReadTask::replaceReaderWorkForTest(
 }
 #endif
 
-ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(const RNColumnarReaderWorkPtr & reader_work)
+const ColumnarCancellationPtr & RNColumnarReadTask::getCancellation() const
 {
+    return shared_reader_context->cancellation;
+}
+
+ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(
+    const RNColumnarReaderWorkPtr & reader_work,
+    const ColumnarCancellationPtr & cancellation_)
+{
+    return tryCreateColumnarReaderWithBackoff(reader_work, cancellation_, false).value();
+}
+
+std::optional<ColumnarReaderPtr> RNColumnarReadTask::tryCreateColumnarReaderWithBackoff(
+    const RNColumnarReaderWorkPtr & reader_work,
+    const ColumnarCancellationPtr & cancellation_,
+    bool speculative)
+{
+    const auto & cancellation = cancellation_ ? cancellation_ : getCancellation();
     RUNTIME_CHECK(reader_work != nullptr);
     pingcap::kv::Backoffer bo(pingcap::kv::copNextMaxBackoff);
+    const auto admit = [&](const char * operation) {
+        if (speculative)
+            return !shared_reader_context->rss_admission->isBlocked();
+        shared_reader_context->rss_admission->check(operation);
+        return true;
+    };
     while (true)
     {
+        SYNC_FOR("columnar_reader_create");
+        cancellation->check();
+        // Check at each attempt, including after region backoff. Speculative pressure is
+        // deferral, not a cached failure; on-demand work must report its own rejection.
+        if (!admit("columnar reader creation"))
+            return std::nullopt;
         try
         {
+#ifdef DBMS_PUBLIC_GTEST
+            if (shared_reader_context->create_reader_for_test)
+                return shared_reader_context->create_reader_for_test();
+#endif
             const auto & reader_plan = reader_work->plan;
             LOG_INFO(
                 getLog(),
                 "materialize columnar reader for tables in region, region_id={}, table_num={}",
                 reader_plan.region_id,
                 reader_plan.physical_table_ranges.size());
-            return createColumnarReader(*shared_reader_context, reader_plan);
+            return createColumnarReader(*shared_reader_context, reader_plan, cancellation);
         }
         catch (RegionException & e)
         {
+            cancellation->check();
             if (e.status == RegionException::RegionReadStatus::EPOCH_NOT_MATCH
                 || e.status == RegionException::RegionReadStatus::NOT_FOUND)
             {
+                if (!admit("columnar reader replanning"))
+                    return std::nullopt;
                 try
                 {
                     // Replan only the key ranges owned by this failed work. Dropping the stale
@@ -1205,7 +1185,8 @@ ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(const RNCo
                     auto replanned_region_reader_plans = buildRegionReaderPlansFromPhysicalTableRanges(
                         getLog(),
                         getContext(),
-                        reader_work->plan.physical_table_ranges);
+                        reader_work->plan.physical_table_ranges,
+                        cancellation);
                     auto replanned_reader_plans = buildReaderPlansFromRegionReaderPlans(replanned_region_reader_plans);
                     const auto replanned_reader_plan_count = replanned_reader_plans.size();
                     replaceReaderWork(reader_work, std::move(replanned_reader_plans));
@@ -1223,6 +1204,7 @@ ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(const RNCo
                 }
             }
             LOG_WARNING(getLog(), "create columnar reader failed, backoff and retry, {}", e.message());
+            cancellation->check();
             bo.backoff(pingcap::kv::boRegionMiss, pingcap::Exception(e.message(), e.code()));
         }
         catch (Exception & e)
@@ -1230,18 +1212,23 @@ ColumnarReaderPtr RNColumnarReadTask::createColumnarReaderWithBackoff(const RNCo
             if (e.code() != ErrorCodes::COLUMNAR_SNAPSHOT_ERROR)
                 throw;
             LOG_WARNING(getLog(), "create proxy reader failed, backoff and retry, {}", e.message());
+            cancellation->check();
             bo.backoff(pingcap::kv::boRegionMiss, pingcap::Exception(e.message(), e.code()));
         }
     }
 }
 
-ColumnarReaderPtr RNColumnarReadTask::getOrCreateReader(const RNColumnarReaderWorkPtr & reader_work)
+ColumnarReaderPtr RNColumnarReadTask::getOrCreateReader(
+    const RNColumnarReaderWorkPtr & reader_work,
+    const ColumnarCancellationPtr & cancellation_)
 {
+    const auto & cancellation = cancellation_ ? cancellation_ : getCancellation();
     RUNTIME_CHECK(reader_work != nullptr);
 
     bool should_create_inline = false;
     while (true)
     {
+        cancellation->check();
         {
             std::unique_lock lock(reader_work->mutex);
             switch (reader_work->state)
@@ -1262,8 +1249,10 @@ ColumnarReaderPtr RNColumnarReadTask::getOrCreateReader(const RNColumnarReaderWo
                     "columnar reader work for region {} is already consumed",
                     reader_work->plan.region_id);
             case RNColumnarReaderMaterializeState::Creating:
-                reader_work->cv.wait(lock, [&] {
-                    return reader_work->state != RNColumnarReaderMaterializeState::Creating;
+                SYNC_FOR("columnar_reader_wait");
+                reader_work->cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
+                    return cancellation->isCancelled()
+                        || reader_work->state != RNColumnarReaderMaterializeState::Creating;
                 });
                 continue;
             case RNColumnarReaderMaterializeState::NotStarted:
@@ -1278,7 +1267,7 @@ ColumnarReaderPtr RNColumnarReadTask::getOrCreateReader(const RNColumnarReaderWo
     RUNTIME_CHECK(should_create_inline);
     try
     {
-        auto reader = createColumnarReaderWithBackoff(reader_work);
+        auto reader = createColumnarReaderWithBackoff(reader_work, cancellation);
         {
             auto guard = std::lock_guard(reader_work->mutex);
             reader_work->reader.reset();
@@ -1301,6 +1290,14 @@ ColumnarReaderPtr RNColumnarReadTask::getOrCreateReader(const RNColumnarReaderWo
     }
 }
 
+void RNColumnarReadTask::finishSource()
+{
+    // LIMIT can finish all sources without cancelling the executor. Unused
+    // prefetch must stop too, or its active reference would prevent drain.
+    if (remaining_sources.fetch_sub(1) == 1)
+        getCancellation()->cancel();
+}
+
 void RNColumnarReadTask::prefetchPendingWork()
 {
     RNColumnarReaderWorkPtr reader_work;
@@ -1317,26 +1314,57 @@ void RNColumnarReadTask::prefetchPendingWork()
 void RNColumnarReadTask::prefetchReaderWork(const RNColumnarReaderWorkPtr & reader_work)
 {
     RUNTIME_CHECK(reader_work != nullptr);
+    getCancellation()->check();
+    // The stream executor does not have an active-reference drain. Keep its
+    // materialization inline so no detached work can outlive Context.
+    if (!shared_reader_context->exec_context)
+        return;
+    if (shared_reader_context->rss_admission->isBlocked())
+        return;
 
-    {
-        auto guard = std::lock_guard(reader_work->mutex);
-        if (reader_work->state != RNColumnarReaderMaterializeState::NotStarted)
-            return;
-        reader_work->state = RNColumnarReaderMaterializeState::Creating;
-    }
+    std::lock_guard launch_guard(reader_work->mutex);
+    if (reader_work->state != RNColumnarReaderMaterializeState::NotStarted)
+        return;
 
     LOG_INFO(getLog(), "materialize columnar reader asynchronously, region_id={}", reader_work->plan.region_id);
-    newThreadManager()->scheduleThenDetach(true, "PrefetchRNColumnarReader", [self = shared_from_this(), reader_work] {
+    struct PrefetchLifetime
+    {
+        RNColumnarReadTaskPtr task;
+        RNColumnarReaderWorkPtr work;
+        PipelineExecutorContext & exec_context;
+        PrefetchLifetime(RNColumnarReadTaskPtr task_, RNColumnarReaderWorkPtr work_, PipelineExecutorContext & context_)
+            : task(std::move(task_))
+            , work(std::move(work_))
+            , exec_context(context_)
+        {
+            exec_context.incActiveRefCount();
+        }
+        ~PrefetchLifetime()
+        {
+            // Release Rust readers and Context users before allowing MPPTask to drain.
+            work.reset();
+            task.reset();
+            exec_context.decActiveRefCount();
+        }
+    };
+    auto lifetime
+        = std::make_shared<PrefetchLifetime>(shared_from_this(), reader_work, *shared_reader_context->exec_context);
+    newThreadManager()->scheduleThenDetach(true, "PrefetchRNColumnarReader", [lifetime] {
+        const auto & self = lifetime->task;
+        const auto & reader_work = lifetime->work;
         try
         {
-            auto reader = self->createColumnarReaderWithBackoff(reader_work);
+            auto reader = self->tryCreateColumnarReaderWithBackoff(reader_work, nullptr, true);
             {
                 auto guard = std::lock_guard(reader_work->mutex);
                 if (reader_work->state == RNColumnarReaderMaterializeState::Consumed)
                     return;
-                reader_work->reader.emplace(std::move(reader));
+                reader_work->reader.reset();
+                if (reader)
+                    reader_work->reader.emplace(std::move(reader.value()));
                 reader_work->exception = nullptr;
-                reader_work->state = RNColumnarReaderMaterializeState::Ready;
+                reader_work->state = reader_work->reader ? RNColumnarReaderMaterializeState::Ready
+                                                         : RNColumnarReaderMaterializeState::NotStarted;
             }
         }
         catch (...)
@@ -1352,10 +1380,12 @@ void RNColumnarReadTask::prefetchReaderWork(const RNColumnarReaderWorkPtr & read
         }
         reader_work->cv.notify_all();
     });
+    reader_work->state = RNColumnarReaderMaterializeState::Creating;
 }
 
 std::optional<RNColumnarReaderWorkPtr> RNColumnarReadTask::tryAcquireReaderWork()
 {
+    getCancellation()->check();
     RNColumnarReaderWorkPtr reader_work;
     {
         auto guard = std::lock_guard(pending_reader_works_mutex);
@@ -1404,14 +1434,27 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTaskWith
     const TiDBTableScan & table_scan,
     const FilterConditions & filter_conditions,
     const std::vector<RemoteTableRange> & remote_table_ranges,
-    unsigned num_streams)
+    unsigned num_streams,
+    PipelineExecutorContext * exec_context,
+    ColumnarCancellationPtr cancellation)
 {
+    if (!cancellation)
+        cancellation = std::make_shared<ColumnarCancellation>();
+    if (exec_context)
+        exec_context->addCancellationCallback([cancellation] { cancellation->cancel(); });
+    context.addCancellationCallback([cancellation] { cancellation->cancel(); });
+    SYNC_FOR("columnar_build_registered");
     std::vector<RNColumnarReadTaskPtr> tasks;
     pingcap::kv::Backoffer bo(pingcap::kv::copNextMaxBackoff);
     while (true)
     {
+        cancellation->check();
+        if (context.isCancelled())
+            cancellation->cancel();
+        cancellation->check();
         try
         {
+            columnar_rss_admission.check("columnar reader planning");
             tasks = RNColumnarReadTask::buildColumnarReadTask(
                 log,
                 context,
@@ -1419,12 +1462,15 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTaskWith
                 table_scan,
                 filter_conditions,
                 remote_table_ranges,
-                num_streams);
+                num_streams,
+                exec_context,
+                cancellation);
             break;
         }
         catch (RegionException & e)
         {
             LOG_WARNING(log, "buildColumnarReadTask failed, backoff and retry, {}", e.message());
+            cancellation->check();
             bo.backoff(pingcap::kv::boRegionMiss, pingcap::Exception(e.message(), e.code()));
         }
         catch (Exception & e)
@@ -1432,6 +1478,7 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTaskWith
             if (e.code() != ErrorCodes::COLUMNAR_SNAPSHOT_ERROR)
                 throw;
             LOG_WARNING(log, "buildColumnarReadTask failed, backoff and retry, {}", e.message());
+            cancellation->check();
             bo.backoff(pingcap::kv::boRegionMiss, pingcap::Exception(e.message(), e.code()));
         }
     }
@@ -1445,7 +1492,9 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTask(
     const TiDBTableScan & table_scan,
     const FilterConditions & filter_conditions,
     const std::vector<RemoteTableRange> & remote_table_ranges,
-    unsigned num_streams)
+    unsigned num_streams,
+    PipelineExecutorContext * exec_context,
+    ColumnarCancellationPtr cancellation)
 {
     auto * dag_context = context.getDAGContext();
     auto scan_context
@@ -1453,6 +1502,10 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTask(
     dag_context->scan_context_map[table_scan.getTableScanExecutorID()] = scan_context;
     auto shared_reader_context
         = buildColumnarReaderSharedContext(log, context, start_ts, table_scan, filter_conditions);
+    shared_reader_context->cancellation
+        = cancellation ? std::move(cancellation) : std::make_shared<ColumnarCancellation>();
+    shared_reader_context->exec_context = exec_context;
+    shared_reader_context->cancellation->check();
 
     std::vector<RNColumnarReadTaskPtr> tasks;
     ColumnarPhysicalTableRanges physical_table_ranges;
@@ -1460,16 +1513,28 @@ std::vector<RNColumnarReadTaskPtr> RNColumnarReadTask::buildColumnarReadTask(
     for (const auto & remote_table_range : remote_table_ranges)
         physical_table_ranges.emplace_back(remote_table_range.first, remote_table_range.second);
 
-    auto region_reader_plans = buildRegionReaderPlansFromPhysicalTableRanges(log, context, physical_table_ranges);
+    auto region_reader_plans = buildRegionReaderPlansFromPhysicalTableRanges(
+        log,
+        context,
+        physical_table_ranges,
+        shared_reader_context->cancellation);
     const auto region_num = static_cast<unsigned>(region_reader_plans.size());
     const auto physical_table_num = static_cast<unsigned>(physical_table_ranges.size());
-    const bool enable_bucket_parallel = !table_scan.keepOrder() && num_streams > region_num;
+    const bool is_fts_query = table_scan.getFTSQueryInfo().query_type() != tipb::FTSQueryType::FTSQueryTypeInvalid;
+    const bool is_ann_query = table_scan.getANNQueryInfo().query_type() != tipb::ANNQueryType::InvalidQueryType;
+    // Bucket readers can repeat FTS or ANN searches over the same index before filtering hits by handle range.
+    const bool enable_bucket_parallel
+        = !is_fts_query && !is_ann_query && !table_scan.keepOrder() && num_streams > region_num;
     size_t total_max_reader_num = region_num;
     for (auto & plan : region_reader_plans)
     {
+        shared_reader_context->cancellation->check();
         if (enable_bucket_parallel)
         {
+            ColumnarCancellation::Scope scope(*shared_reader_context->cancellation);
+            columnar_rss_admission.check("columnar bucket lookup");
             auto bucket_keys = getRegionBucketKeysFromColumnar(context, plan.region_id, plan.region_ver_id.ver);
+            shared_reader_context->cancellation->check();
             auto split_result = splitRangesByBucketKeys(plan.physical_table_ranges, bucket_keys);
             if (split_result.has_bucket_split && split_result.units.size() > 1)
             {
@@ -1546,6 +1611,14 @@ BlockInputStreams RNColumnarReadTask::getInputStreams()
 }
 
 // RNColumnarInputStream
+void RNColumnarInputStream::cancel(bool kill)
+{
+    // Publish soft/hard cancellation before waking an in-flight native read.
+    IProfilingBlockInputStream::cancel(kill);
+    if (cancellation)
+        cancellation->cancel();
+}
+
 bool RNColumnarInputStream::ensureReader()
 {
     if (reader.has_value())
@@ -1554,7 +1627,7 @@ bool RNColumnarInputStream::ensureReader()
     if (fixed_reader_work != nullptr)
     {
         current_reader_work = fixed_reader_work;
-        reader.emplace(task->getOrCreateReader(fixed_reader_work));
+        reader.emplace(task->getOrCreateReader(fixed_reader_work, cancellation));
         initializeLateMaterialization();
         return true;
     }
@@ -1564,7 +1637,7 @@ bool RNColumnarInputStream::ensureReader()
         return false;
 
     current_reader_work = next_reader_work.value();
-    reader.emplace(task->getOrCreateReader(next_reader_work.value()));
+    reader.emplace(task->getOrCreateReader(next_reader_work.value(), cancellation));
     initializeLateMaterialization();
     return true;
 }
@@ -1826,8 +1899,24 @@ Block RNColumnarInputStream::readImpl()
     return readImpl(filter_ignored, false);
 }
 
+double RNColumnarInputStream::getColumnAvgValueSizeHint(size_t column_index, const DataTypePtr & type) const
+{
+    const bool is_string = removeNullable(type)->getTypeId() == TypeIndex::String;
+    return is_string && avg_value_size_hints[column_index] > 0.0 ? avg_value_size_hints[column_index] : -1.0;
+}
+
+void RNColumnarInputStream::updateColumnAvgValueSizeHint(
+    size_t column_index,
+    const DataTypePtr & type,
+    const IColumn & column)
+{
+    if (removeNullable(type)->getTypeId() == TypeIndex::String)
+        IDataType::updateAvgValueSizeHint(column, avg_value_size_hints[column_index]);
+}
+
 Block RNColumnarInputStream::readLateMaterializedBlock()
 {
+    columnar_rss_admission.check("columnar early block read");
     Stopwatch w{CLOCK_MONOTONIC_COARSE};
     const auto early_column_ids = task->getLateMaterializationEarlyColumnIDs();
     const std::vector<Int64> encoded_ids(early_column_ids.begin(), early_column_ids.end());
@@ -1844,6 +1933,7 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
         if (pending_late_materialization)
             late_materialization_interfaces->fn_discard_late_materialization_batch(reader.value(), batch_id);
     });
+    cancellation->check();
     duration_read_sec += w.elapsedSecondsFromLastTime();
     LOG_DEBUG(log, "Read {} rows from columnar", rows);
     if (rows == std::numeric_limits<UInt64>::max())
@@ -1865,16 +1955,19 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
     Block header = getHeader();
     const ColumnsWithTypeAndName & col_type_and_name = header.getColumnsWithTypeAndName();
     Block early_block;
-    for (const auto & column : col_type_and_name)
+    for (size_t i = 0; i < col_type_and_name.size(); ++i)
     {
+        const auto & column = col_type_and_name[i];
         if (column.column_id == MutSup::extra_table_id_col_id
             || early_column_ids.find(column.column_id) == early_column_ids.end())
             continue;
         (void)w.elapsedSecondsFromLastTime();
+        columnar_rss_admission.check("columnar early column read");
         auto col_data
             = late_materialization_interfaces->fn_read_early_column(reader.value(), batch_id, column.column_id);
         duration_read_sec += w.elapsedSecondsFromLastTime();
         SCOPE_EXIT({ RustGcHelper::instance().gcRustPtr(col_data.inner.ptr, col_data.inner.type); });
+        cancellation->check();
         checkRustStrWithView(col_data, "fn_read_early_column");
         ReadBufferFromMemory buf(col_data.buff.data, static_cast<size_t>(col_data.buff.len));
         auto mutable_column = column.type->createColumn();
@@ -1882,9 +1975,10 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
             *mutable_column,
             [&](const IDataType::SubstreamPath &) { return &buf; },
             rows,
-            -1.0,
+            getColumnAvgValueSizeHint(i, column.type),
             true,
             {});
+        updateColumnAvgValueSizeHint(i, column.type, *mutable_column);
         duration_deserialize_sec += w.elapsedSecondsFromLastTime();
         early_block.insert(
             ColumnWithTypeAndName{std::move(mutable_column), column.type, column.name, column.column_id});
@@ -1930,11 +2024,14 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
         selection_data = reinterpret_cast<const char *>(selection->data());
         selection_size = selection->size();
     }
+    if (any_selected)
+        columnar_rss_admission.check("columnar late materialization");
     const auto selected_rows = late_materialization_interfaces->fn_materialize_selected(
         reader.value(),
         batch_id,
         selection_kind,
         BaseBuffView{selection_data, selection_size});
+    cancellation->check();
     if (selected_rows == std::numeric_limits<UInt64>::max())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "materialize selected rows for batch {} failed", batch_id);
 
@@ -2022,19 +2119,22 @@ Block RNColumnarInputStream::readLateMaterializedBlock()
         // serialization. Keep that work in read_cost; only the C++ decode below
         // belongs to deserialize_cost.
         (void)w.elapsedSecondsFromLastTime();
+        columnar_rss_admission.check("columnar late column read");
         auto col_data
             = late_materialization_interfaces->fn_read_late_column(reader.value(), batch_id, column.column_id);
         duration_read_sec += w.elapsedSecondsFromLastTime();
         SCOPE_EXIT({ RustGcHelper::instance().gcRustPtr(col_data.inner.ptr, col_data.inner.type); });
+        cancellation->check();
         checkRustStrWithView(col_data, "fn_read_late_column");
         ReadBufferFromMemory buf(col_data.buff.data, static_cast<size_t>(col_data.buff.len));
         column.type->deserializeBinaryBulkWithMultipleStreams(
             *columns[i],
             [&](const IDataType::SubstreamPath &) { return &buf; },
             selected_rows,
-            -1.0,
+            getColumnAvgValueSizeHint(i, column.type),
             true,
             {});
+        updateColumnAvgValueSizeHint(i, column.type, *columns[i]);
         duration_deserialize_sec += w.elapsedSecondsFromLastTime();
     }
     if (late_materialization_interfaces->fn_finish_materialized_block(reader.value(), batch_id) == 0)
@@ -2054,7 +2154,10 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
 {
     Stopwatch w{CLOCK_MONOTONIC_COARSE};
     TableID physical_table_id = -1;
+    cancellation->check();
+    columnar_rss_admission.check("columnar block read");
     const UInt64 rows = proxy_helper->cloud_storage_engine_interfaces.fn_read_block(reader.value(), batch_size);
+    cancellation->check();
     duration_read_sec += w.elapsedSecondsFromLastTime();
     LOG_DEBUG(log, "Read {} rows from columnar", rows);
     if (rows == std::numeric_limits<UInt64>::max())
@@ -2088,12 +2191,17 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
             col_type_and_name[i].type->getName());
         // Read column data from columnar
         Int64 col_id = col_type_and_name[i].column_id;
+        if (col_id == MutSup::extra_table_id_col_id)
+            continue;
+        columnar_rss_admission.check("columnar column read");
+        const double avg_value_size_hint = getColumnAvgValueSizeHint(i, col_type_and_name[i].type);
         if (col_id == MutSup::extra_handle_id)
         {
             (void)w.elapsedSecondsFromLastTime();
             RustStrWithView col_data = proxy_helper->cloud_storage_engine_interfaces.fn_read_handle(reader.value());
             duration_read_sec += w.elapsedSecondsFromLastTime();
             SCOPE_EXIT({ RustGcHelper::instance().gcRustPtr(col_data.inner.ptr, col_data.inner.type); });
+            cancellation->check();
             physical_table_id = proxy_helper->cloud_storage_engine_interfaces.fn_physical_table_id(reader.value());
             ReadBufferFromMemory buf(col_data.buff.data, static_cast<size_t>(col_data.buff.len));
             auto & col = *columns[i];
@@ -2101,22 +2209,23 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
                 col,
                 [&](const IDataType::SubstreamPath &) { return &buf; },
                 rows,
-                -1.0, // avg_value_size_hint set to -1 to indicate Decimal format from columnar
+                avg_value_size_hint, // Preserve -1.0 for Decimal256's columnar format.
                 true,
                 {});
+            updateColumnAvgValueSizeHint(i, col_type_and_name[i].type, col);
             duration_deserialize_sec += w.elapsedSecondsFromLastTime();
-        }
-        else if (col_id == MutSup::extra_table_id_col_id)
-        {
-            continue;
         }
         else
         {
             (void)w.elapsedSecondsFromLastTime();
-            RustStrWithView col_data
-                = proxy_helper->cloud_storage_engine_interfaces.fn_read_column(reader.value(), col_id);
+            // MVCC versions live in a separate buffer, not in the business columns.
+            const auto & interfaces = proxy_helper->cloud_storage_engine_interfaces;
+            RustStrWithView col_data = col_id == MutSup::extra_commit_ts_col_id
+                ? interfaces.fn_read_version(reader.value())
+                : interfaces.fn_read_column(reader.value(), col_id);
             duration_read_sec += w.elapsedSecondsFromLastTime();
             SCOPE_EXIT({ RustGcHelper::instance().gcRustPtr(col_data.inner.ptr, col_data.inner.type); });
+            cancellation->check();
             physical_table_id = proxy_helper->cloud_storage_engine_interfaces.fn_physical_table_id(reader.value());
             ReadBufferFromMemory buf(col_data.buff.data, static_cast<size_t>(col_data.buff.len));
             auto & col = *columns[i];
@@ -2124,9 +2233,10 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
                 col,
                 [&](const IDataType::SubstreamPath &) { return &buf; },
                 rows,
-                -1.0, // avg_value_size_hint set to -1 to indicate Decimal format from columnar
+                avg_value_size_hint, // Preserve -1.0 for Decimal256's columnar format.
                 true,
                 {});
+            updateColumnAvgValueSizeHint(i, col_type_and_name[i].type, col);
             duration_deserialize_sec += w.elapsedSecondsFromLastTime();
             LOG_DEBUG(log, "Read column data done, col size={}", col.size());
         }
@@ -2149,15 +2259,33 @@ Block RNColumnarInputStream::readLegacyBlock(const TiFlashRaftProxyHelper * prox
 }
 
 Block RNColumnarInputStream::readImpl([[maybe_unused]] FilterPtr & res_filter, [[maybe_unused]] bool return_filter)
+try
 {
+    // Query cancellation takes precedence over stream-local LIMIT/EOF.
+    task->getCancellation()->check();
+    if (context.isCancelled())
+    {
+        cancellation->cancel();
+        throw Exception("columnar query cancelled", ErrorCodes::QUERY_WAS_CANCELLED);
+    }
+    if (isCancelledOrThrowIfKilled())
+    {
+        res_filter = nullptr;
+        return {};
+    }
     if (done)
         return {};
+    cancellation->check();
+    ColumnarCancellation::Scope cancellation_scope(*cancellation);
+    SYNC_FOR("columnar_stream_read");
+    cancellation->check();
     const Context & global_ctx = context.getGlobalContext();
     const TiFlashRaftProxyHelper * proxy_helper = global_ctx.getSharedContextDisagg()->getColumnarProxyHelper();
     RUNTIME_CHECK_MSG(proxy_helper != nullptr, "columnar helper is not initialized");
 
     while (true)
     {
+        cancellation->check();
         if (!ensureReader())
         {
             done = true;
@@ -2167,15 +2295,28 @@ Block RNColumnarInputStream::readImpl([[maybe_unused]] FilterPtr & res_filter, [
         if (late_materialization_interfaces != nullptr)
         {
             Block block = readLateMaterializedBlock();
+            cancellation->check();
             if (block || done)
                 return block;
             continue;
         }
 
         Block block = readLegacyBlock(proxy_helper);
+        cancellation->check();
         if (block || done)
             return block;
     }
+}
+catch (const Exception & e)
+{
+    // A cancelled FFI read is also the wakeup mechanism for normal LIMIT.
+    // Only translate that specific exception; preserve unrelated read errors.
+    if (e.code() != ErrorCodes::QUERY_WAS_CANCELLED || !is_cancelled || is_killed || context.isCancelled()
+        || task->getCancellation()->isCancelled())
+        throw;
+    done = true;
+    res_filter = nullptr;
+    return {};
 }
 
 // RNColumnarSourceOp
@@ -2240,6 +2381,8 @@ OperatorStatus RNColumnarSourceOp::awaitImpl()
 
 OperatorStatus RNColumnarSourceOp::executeIOImpl()
 {
+    if (exec_context.isCancelled())
+        return OperatorStatus::CANCELLED;
     if (unlikely(done || t_block.has_value()))
     {
         return OperatorStatus::HAS_OUTPUT;

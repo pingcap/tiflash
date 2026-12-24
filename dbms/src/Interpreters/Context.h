@@ -181,9 +181,7 @@ private:
     TimezoneInfo timezone_info;
 
     DAGContext * dag_context = nullptr;
-    CancellationHook is_cancelled{[]() {
-        return false;
-    }};
+    std::shared_ptr<CancellationSource> cancellation_source;
     using DatabasePtr = std::shared_ptr<IDatabase>;
     using Databases = std::map<String, std::shared_ptr<IDatabase>>;
 
@@ -254,6 +252,7 @@ public:
     TiFlashSecurityConfigPtr getSecurityConfig();
 
     /// Must be called before getClientInfo.
+    /// `password` is kept for call-site / protocol compatibility; not passed to SecurityManager.
     void setUser(
         const String & name,
         const String & password,
@@ -277,18 +276,10 @@ public:
     bool isDatabaseExist(const String & database_name) const;
     void assertTableExists(const String & database_name, const String & table_name) const;
 
-    /** The parameter check_database_access_rights exists to not check the permissions of the database again,
-      * when assertTableDoesntExist or assertDatabaseExists is called inside another function that already
-      * made this check.
-      */
-    void assertTableDoesntExist(
-        const String & database_name,
-        const String & table_name,
-        bool check_database_access_rights = true) const;
-    void assertDatabaseExists(const String & database_name, bool check_database_access_rights = true) const;
+    void assertTableDoesntExist(const String & database_name, const String & table_name) const;
+    void assertDatabaseExists(const String & database_name) const;
 
     void assertDatabaseDoesntExist(const String & database_name) const;
-    void checkDatabaseAccessRights(const std::string & database_name) const;
 
     StoragePtr getTable(const String & database_name, const String & table_name) const;
     StoragePtr tryGetTable(const String & database_name, const String & table_name) const;
@@ -380,8 +371,13 @@ public:
     void setDAGContext(DAGContext * dag_context);
     DAGContext * getDAGContext() const;
 
-    bool isCancelled() const { return is_cancelled(); }
-    void setCancellationHook(CancellationHook cancellation_hook) { is_cancelled = cancellation_hook; }
+    bool isCancelled() const { return cancellation_source && cancellation_source->isCancelled(); }
+    void setCancellationSource(std::shared_ptr<CancellationSource> source) { cancellation_source = std::move(source); }
+    void addCancellationCallback(std::function<void()> callback) const
+    {
+        if (cancellation_source)
+            cancellation_source->addCallback(std::move(callback));
+    }
 
     /// List all queries.
     ProcessList & getProcessList();
@@ -545,12 +541,6 @@ public:
     const std::unordered_set<uint64_t> * getStoreIdBlockList() const;
 
 private:
-    /** Check if the current client has access to the specified database.
-      * If access is denied, throw an exception.
-      * NOTE: This method should always be called when the `shared->mutex` mutex is acquired.
-      */
-    void checkDatabaseAccessRightsImpl(const std::string & database_name) const;
-
     StoragePtr getTableImpl(const String & database_name, const String & table_name, Exception * exception) const;
 
     SessionKey getSessionKey(const String & session_id) const;

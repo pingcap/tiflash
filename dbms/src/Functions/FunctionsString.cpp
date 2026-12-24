@@ -44,6 +44,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
+extern const int BAD_ARGUMENTS;
 extern const int ILLEGAL_COLUMN;
 extern const int NUMBER_OF_ARGUMENTS_DOESNT_MATCH;
 extern const int ZERO_ARRAY_OR_TUPLE_INDEX;
@@ -3007,6 +3008,12 @@ private:
         case trim_trailing:
             executeTrim2Args(false, true, block, ColumnNumbers(arguments.begin(), arguments.end() - 1), result);
             break;
+        default:
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Invalid TRIM direction {} for function {}, expected a value between 0 and 3",
+                direction,
+                getName());
         }
     }
 
@@ -3656,9 +3663,9 @@ public:
             left = tmp_target_len - data_len;
             if constexpr (IsLeft)
             {
-                while (left > 0 && pad_len != 0)
+                while (left > 0 && padding_size > 1)
                 {
-                    pad_bytes = UTF8::seqLength(padding[per_pad_offset]);
+                    pad_bytes = std::min(UTF8::seqLength(padding[per_pad_offset]), padding_size - 1 - per_pad_offset);
                     copyResult(res, res_offset, padding, per_pad_offset, pad_bytes);
                     res_offset += pad_bytes;
                     per_pad_offset = (per_pad_offset + pad_bytes) % (padding_size - 1);
@@ -3673,9 +3680,9 @@ public:
                 copyResult(res, res_offset, data, 0, data_size - 1);
                 res_offset += data_size - 1;
 
-                while (left > 0 && pad_len != 0)
+                while (left > 0 && padding_size > 1)
                 {
-                    pad_bytes = UTF8::seqLength(padding[per_pad_offset]);
+                    pad_bytes = std::min(UTF8::seqLength(padding[per_pad_offset]), padding_size - 1 - per_pad_offset);
                     copyResult(res, res_offset, padding, per_pad_offset, pad_bytes);
                     res_offset += pad_bytes;
                     per_pad_offset = (per_pad_offset + pad_bytes) % (padding_size - 1);
@@ -3685,9 +3692,9 @@ public:
         }
         else
         {
-            while (left < tmp_target_len)
+            while (left < tmp_target_len && per_pad_offset < data_size - 1)
             {
-                pad_bytes = UTF8::seqLength(data[per_pad_offset]);
+                pad_bytes = std::min(UTF8::seqLength(data[per_pad_offset]), data_size - 1 - per_pad_offset);
 
                 copyResult(res, res_offset, data, per_pad_offset, pad_bytes);
                 res_offset += pad_bytes;
@@ -6596,7 +6603,7 @@ private:
         {
             const auto arg0 = arg0_vec[i];
 
-            if (col_arg0->isNullAt(i) || arg0 < 1 || static_cast<Int64>(arg0) >= static_cast<Int64>(narg))
+            if (col_arg0->isNullAt(i) || arg0 < 1 || static_cast<UInt64>(arg0) >= narg)
             {
                 res_null_map->getData()[i] = true;
                 res_chars.push_back(0);

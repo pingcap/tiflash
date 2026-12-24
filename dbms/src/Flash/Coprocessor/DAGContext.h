@@ -74,6 +74,10 @@ struct JoinProfileInfo
     bool is_spilled = false;
     /// Empty only for a cross join, which does not have a hash table.
     std::optional<HashTableStats> hash_table_stats;
+    /// Total number of row pairs enumerated by this join's probes before other conditions are
+    /// applied. Unlike the hash table stats above, it is not tied to any hash table, so cross
+    /// joins report it too. Present once the probe finishes (0 means the join matched nothing).
+    std::optional<UInt64> joined_rows;
 
     void setHashTableStats(const HashTableStats & stats)
     {
@@ -90,10 +94,26 @@ struct JoinProfileInfo
             hash_table_stats->merge(stats);
     }
 
+    /// Unlike the size/memory fields which are finalized at build finish, joined rows are only
+    /// known when each probe stream finishes, so they are accumulated here after the build stage
+    /// has already published its own stats. Each Join (including every restore join) reports the
+    /// pairs enumerated by its own probe streams exactly once.
+    void addJoinedRows(UInt64 rows)
+    {
+        std::lock_guard lock(hash_table_stats_mutex);
+        joined_rows = joined_rows.value_or(0) + rows;
+    }
+
     std::optional<HashTableStats> getHashTableStats() const
     {
         std::lock_guard lock(hash_table_stats_mutex);
         return hash_table_stats;
+    }
+
+    std::optional<UInt64> getJoinedRows() const
+    {
+        std::lock_guard lock(hash_table_stats_mutex);
+        return joined_rows;
     }
 
 private:
@@ -252,6 +272,11 @@ public:
         IOProfileInfos && io_profile_infos,
         bool is_append = false);
 
+    /// Side-effect-free checks for functions that may defer evaluation of throwing arguments.
+    /// Conversion overflow and recoverable invalid times use the same policy as truncation.
+    bool canThrowOnTruncate() const;
+    bool canThrowOnDivisionByZero() const;
+
     void handleTruncateError(const String & msg);
     void handleOverflowError(const String & msg);
     void handleDivisionByZero();
@@ -332,11 +357,19 @@ public:
     void delFlag(UInt64 f) { flags &= (~f); }
     bool hasFlag(UInt64 f) const { return (flags & f); }
 
-    UInt64 getSQLMode() const { return sql_mode; }
+    bool hasSQLMode() const { return sql_mode.has_value(); }
+    UInt64 getSQLMode() const { return sql_mode.value_or(0); }
     void setSQLMode(UInt64 f) { sql_mode = f; }
-    void addSQLMode(UInt64 f) { sql_mode |= f; }
-    void delSQLMode(UInt64 f) { sql_mode &= (~f); }
-    bool hasSQLMode(UInt64 f) const { return sql_mode & f; }
+    void addSQLMode(UInt64 f) { sql_mode = getSQLMode() | f; }
+    void delSQLMode(UInt64 f)
+    {
+        if (sql_mode)
+            *sql_mode &= ~f;
+    }
+    bool hasSQLMode(UInt64 f) const { return getSQLMode() & f; }
+
+    std::optional<UInt64> getMaxAllowedPacket() const { return max_allowed_packet; }
+    void fillSQLSettings(tipb::DAGRequest & request) const;
 
     Int32 getDivPrecisionIncrement() const { return div_precision_increment; }
     // for test usage only
@@ -528,6 +561,7 @@ public:
 
 private:
     void initExecutorIdToJoinIdMap();
+    void initSQLSettings();
     void initOutputInfo();
     tipb::EncodeType analyzeDAGEncodeType() const;
     void handleTruncateErrorInternal(const String & msg);
@@ -563,8 +597,9 @@ private:
     /// IOProfileInfos are from ExchangeReceiverSourceOp, CoprocessorSourceOp and local_read_source etc.
     std::unordered_map<String, IOProfileInfos> inbound_io_profile_infos_map;
 
-    UInt64 flags;
-    UInt64 sql_mode;
+    UInt64 flags = 0;
+    std::optional<UInt64> sql_mode;
+    std::optional<UInt64> max_allowed_packet;
     Int32 div_precision_increment = DEFAULT_DIV_PRECISION_INCREMENT;
     mpp::TaskMeta mpp_task_meta;
     const MPPTaskId mpp_task_id = MPPTaskId::unknown_mpp_task_id;

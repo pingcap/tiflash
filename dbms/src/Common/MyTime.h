@@ -104,6 +104,14 @@ struct MyTimeBase
     UInt64 toPackedUInt() const;
     UInt64 toCoreTime() const;
 
+    // Whether all fields unpacked from the packed value are within the valid
+    // ranges documented above. A legitimate packed value produced by TiDB's
+    // `toPackedUint` always satisfies this; violations can only come from
+    // untrusted input (e.g. a crafted coprocessor request) and would cause
+    // out-of-bounds reads in date formatting/serialization, so they must be
+    // rejected before use.
+    static bool isPackedValueInRange(UInt64 packed);
+
     // DateFormat returns a textual representation of the time value formatted
     // according to layout
     // See http://dev.mysql.com/doc/refman/5.7/en/date-and-time-functions.html#function_date-format
@@ -281,6 +289,19 @@ inline UInt8 getLastDay(UInt16 year, UInt8 month)
         last_day = 29;
     return last_day;
 }
+
+/// Shared UTC-to-session range projection for rough filtering, with a C ABI.
+/// The name is borrowed only for this call; an empty name selects a fixed offset.
+/// Returns 1 only when both inclusive packed bounds agree with the actual row
+/// evaluator. Failure, including exceptions, returns 0 and must retain the pack.
+extern "C" UInt8 projectTimestampRange(
+    const char * timezone_name,
+    UInt64 timezone_name_size,
+    Int64 timezone_offset,
+    UInt64 min,
+    UInt64 max,
+    UInt64 * session_min,
+    UInt64 * session_max) noexcept;
 
 UInt64 addSeconds(UInt64 t, Int64 delta);
 void addDays(MyDateTime & t, Int64 days);

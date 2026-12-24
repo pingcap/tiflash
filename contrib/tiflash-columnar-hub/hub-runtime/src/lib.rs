@@ -30,9 +30,16 @@ macro_rules! info {
     }};
 }
 
+macro_rules! debug {
+    ($($args:tt)+) => {{
+        ::slog::debug!(&**::slog_global::borrow_global(), $($args)+)
+    }};
+}
+
 mod basic_ffi_impls;
 mod cloud_helper;
 mod columnar_impls;
+mod context_impls;
 mod domain_impls;
 mod engine_store_helper;
 mod hub;
@@ -42,6 +49,7 @@ mod profile;
 mod run;
 mod server_info;
 mod status_server;
+mod timestamp_projection;
 
 pub use self::{
     basic_ffi_impls::*, cloud_helper::*, domain_impls::*, hub::*,

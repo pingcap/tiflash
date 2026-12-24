@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Common/FmtUtils.h>
+#include <Common/MyTime.h>
 #include <Common/ThresholdUtils.h>
 #include <Common/TiFlashException.h>
 #include <Core/Types.h>
@@ -467,6 +468,7 @@ const std::unordered_map<tipb::ScalarFuncSig, String> scalar_func_map({
     {tipb::ScalarFuncSig::RegexpInStrSig, "regexp_instr"},
     {tipb::ScalarFuncSig::RegexpReplaceSig, "regexp_replace"},
     {tipb::ScalarFuncSig::RegexpSubstrSig, "regexp_substr"},
+    {tipb::ScalarFuncSig::LocalMatchAgainstBoolean, "local_match_against_boolean"},
 
     {tipb::ScalarFuncSig::JsonExtractSig, "json_extract"},
     {tipb::ScalarFuncSig::JsonUnquoteSig, "json_unquote"},
@@ -1061,6 +1063,10 @@ String exprToString(const tipb::Expr & expr, const std::vector<NameAndTypePair> 
     // build function expr
     if (functionIsInOrGlobalInOperator(func_name))
     {
+        if (expr.children().empty())
+        {
+            throw TiFlashException("IN function requires a left operand", Errors::Coprocessor::BadRequest);
+        }
         // for in, we could not represent the function expr using func_name(param1, param2, ...)
         fmt_buf.fmtAppend("{} {} (", exprToString(expr.children(0), input_col), func_name);
         fmt_buf.joinStr(
@@ -1213,6 +1219,10 @@ Field decodeLiteral(const tipb::Expr & expr)
                 "MySQL Time literal without field_type" + expr.DebugString(),
                 Errors::Coprocessor::BadRequest);
         auto t = decodeDAGUInt64(expr.val());
+        if (unlikely(!MyTimeBase::isPackedValueInRange(t)))
+            throw TiFlashException(
+                "MySQL Time literal is out of range: " + std::to_string(t) + " " + expr.DebugString(),
+                Errors::Coprocessor::BadRequest);
         return TiDB::DatumFlat(t, static_cast<TiDB::TP>(expr.field_type().tp())).field();
     }
     case tipb::ExprType::MysqlDuration:

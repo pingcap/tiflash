@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Common/MemoryTracker.h>
+#include <Common/TiFlashException.h>
 #include <Common/TiFlashMetrics.h>
 #include <TestUtils/TiFlashTestBasic.h>
 
@@ -23,6 +24,93 @@ namespace
 class MemTrackerTest : public ::testing::Test
 {
 };
+
+TEST_F(MemTrackerTest, ColumnarRssAdmission)
+{
+    ColumnarRssAdmission admission;
+    admission.update(200, 0);
+    ASSERT_FALSE(admission.isBlocked());
+
+    admission.configure(100, 10);
+    admission.update(150, 40);
+    ASSERT_FALSE(admission.isBlocked());
+    admission.update(151, 40);
+    ASSERT_TRUE(admission.isBlocked());
+    try
+    {
+        admission.check("MPP preprocessing");
+        FAIL() << "expected memory limit error";
+    }
+    catch (const TiFlashException & error)
+    {
+        EXPECT_EQ(Errors::Coprocessor::MemoryLimitExceeded.standardName(), error.getError().standardName());
+        EXPECT_NE(String::npos, error.message().find("MPP preprocessing"));
+    }
+
+    admission.update(145, 40);
+    ASSERT_TRUE(admission.isBlocked());
+    admission.update(140, 40);
+    ASSERT_NO_THROW(admission.check("columnar block read"));
+    admission.update(20, 40);
+    ASSERT_FALSE(admission.isBlocked());
+}
+
+TEST_F(MemTrackerTest, ColumnarRssAdmissionReload)
+{
+    constexpr UInt64 GiB = 1024ULL * 1024 * 1024;
+    ColumnarRssAdmission admission;
+    admission.configure(40 * GiB, 1 * GiB);
+    admission.update(45 * GiB, 0);
+    ASSERT_TRUE(admission.isBlocked());
+    EXPECT_THROW(admission.check("MPP preprocessing"), TiFlashException);
+
+    // Raising the limit above steady effective RSS admits work on the next sample.
+    admission.configure(50 * GiB, 1 * GiB);
+    admission.update(45 * GiB, 0);
+    ASSERT_FALSE(admission.isBlocked());
+    EXPECT_NO_THROW(admission.check("MPP preprocessing"));
+
+    // Disabling admission clears an active block even while RSS stays constant.
+    admission.configure(40 * GiB, 1 * GiB);
+    admission.update(45 * GiB, 0);
+    ASSERT_TRUE(admission.isBlocked());
+    admission.configure(0, 1 * GiB);
+    ASSERT_FALSE(admission.isBlocked());
+    admission.update(45 * GiB, 0);
+    ASSERT_FALSE(admission.isBlocked());
+    EXPECT_NO_THROW(admission.check("MPP preprocessing"));
+
+    // Re-enabling admission enforces the new limit on the next sample.
+    admission.configure(40 * GiB, 1 * GiB);
+    admission.update(45 * GiB, 0);
+    ASSERT_TRUE(admission.isBlocked());
+    EXPECT_THROW(admission.check("MPP preprocessing"), TiFlashException);
+}
+
+TEST_F(MemTrackerTest, ColumnarRssAdmissionIncompleteSample)
+{
+    ColumnarRssAdmission admission;
+    admission.configure(100, 10);
+
+    // Positive total RSS with missing RssFile must not close admission.
+    admission.update(151, std::nullopt);
+    ASSERT_FALSE(admission.isBlocked());
+    EXPECT_NO_THROW(admission.check("MPP preprocessing"));
+
+    // The same total RSS with a measured zero RssFile closes admission.
+    admission.update(151, 0);
+    ASSERT_TRUE(admission.isBlocked());
+    EXPECT_THROW(admission.check("MPP preprocessing"), TiFlashException);
+
+    // Zero total RSS samples are ignored and do not falsely clear the block.
+    admission.update(0, 0);
+    ASSERT_TRUE(admission.isBlocked());
+
+    // A complete recovery sample re-opens admission.
+    admission.update(140, 40);
+    ASSERT_FALSE(admission.isBlocked());
+    EXPECT_NO_THROW(admission.check("MPP preprocessing"));
+}
 
 TEST_F(MemTrackerTest, testBasic)
 try

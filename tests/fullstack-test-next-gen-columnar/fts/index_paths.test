@@ -1,0 +1,75 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Keep all rows in one dedicated Region so that its FTS file stats cover only this index.
+mysql> drop table if exists test.fts_ci_paths;
+mysql> create table test.fts_ci_paths (id bigint primary key clustered, body text, fulltext index ft(body));
+mysql> split table test.fts_ci_paths by (1), (10001);
+{#REGEXP}^TOTAL_SPLIT_REGION\tSCATTER_FINISH_RATIO$
+{#REGEXP}^2\t[0-9.]+$
+func> wait_table test fts_ci_paths
+func> fts_state tracked
+
+# Force a flush while indexing is paused. SingleDocument still evaluates all rows.
+mysql> insert into test.fts_ci_paths values (1,'apple'), (2,'banana'), (3,'apple'), (4,'apple');
+func> fts_state unindexed
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_paths where fts_match_word('apple', body) order by id;
+id
+1
+3
+4
+# MVCC emits all four rows before SingleDocument filters out the non-match.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain analyze format='tidb_json' select id from test.fts_ci_paths where fts_match_word('apple', body) order by id;
+TiDB_JSON
+{#REGEXP}^(?=.*ftsIndex:).*columnar_scan:[^}]*mvcc_output_rows:4\b.*
+
+# Resume and index the already flushed rows, even with an empty MemTable.
+func> fts_state build
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_paths where fts_match_word('apple', body) order by id;
+id
+1
+3
+4
+# Only the three Tantivy hits reach MVCC now.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain analyze format='tidb_json' select id from test.fts_ci_paths where fts_match_word('apple', body) order by id;
+TiDB_JSON
+{#REGEXP}^(?=.*ftsIndex:).*columnar_scan:[^}]*mvcc_output_rows:3\b.*
+# Pause again before committing new versions.
+func> fts_state indexed
+
+# Keep one Tantivy hit (1), add one SingleDocument hit (5), and mask two old hits.
+mysql> begin;
+    insert into test.fts_ci_paths values (5,'apple'), (6,'banana');
+    update test.fts_ci_paths set body='orange' where id=3;
+    delete from test.fts_ci_paths where id=4;
+    commit;
+# Flush the new versions without adding them to the four indexed versions.
+func> fts_state mixed
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_paths where fts_match_word('apple', body) order by id;
+id
+1
+5
+# MVCC emits the surviving indexed hit (1) and all visible unindexed rows (3, 5, 6).
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain analyze format='tidb_json' select id from test.fts_ci_paths where fts_match_word('apple', body) order by id;
+TiDB_JSON
+{#REGEXP}^(?=.*ftsIndex:).*columnar_scan:[^}]*mvcc_output_rows:4\b.*
+func> fts_state resume
+
+mysql> drop table test.fts_ci_paths;

@@ -295,15 +295,28 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
         break;
     }
     case SchemaActionType::CreateTable:
-    // In TiDB metadata, CREATE MATERIALIZED VIEW/VIEW LOG creates physical TableInfo entries.
-    // So in TiFlash schema sync, these actions follow the same path as CreateTable.
-    case SchemaActionType::ActionCreateMaterializedViewLog:
-    case SchemaActionType::ActionCreateMaterializedView:
+    case SchemaActionType::ActionCreateMaterializedViewShadow:
     {
         /// Because we can't ensure set tiflash replica is earlier than insert,
         /// so we have to update table_id_map when create table.
         /// the table will not be created physically here.
         applyCreateTable(diff.schema_id, diff.table_id, magic_enum::enum_name(diff.type));
+        break;
+    }
+    case SchemaActionType::ActionCreateMaterializedViewLog:
+    case SchemaActionType::ActionCreateMaterializedView:
+    {
+        // TiDB encodes a rolled-back CREATE MV/MLog with table_id=0 and old_table_id
+        // set to the ID created in the earlier schema version. Other diffs, including
+        // the phase-2 metadata reload where table_id == old_table_id, are creates.
+        if (diff.table_id == 0 && diff.old_table_id != 0)
+        {
+            applyDropTable(diff.schema_id, diff.old_table_id, magic_enum::enum_name(diff.type));
+        }
+        else
+        {
+            applyCreateTable(diff.schema_id, diff.table_id, magic_enum::enum_name(diff.type));
+        }
         break;
     }
     case SchemaActionType::ActionAlterMaterializedViewRefresh:
@@ -323,8 +336,28 @@ void SchemaBuilder<Getter, NameMapper>::applyDiff(const SchemaDiff & diff)
     case SchemaActionType::DropView:
     case SchemaActionType::ActionDropMaterializedViewLog:
     case SchemaActionType::ActionDropMaterializedView:
+    case SchemaActionType::ActionDropMaterializedViewShadow:
     {
         applyDropTable(diff.schema_id, diff.table_id, magic_enum::enum_name(diff.type));
+        break;
+    }
+    case SchemaActionType::ActionMViewRefreshOutOfPlaceCutover:
+    {
+        // TiDB atomically replaces the old materialized view with the already-built shadow table.
+        // `old_table_id` is the old MV and `table_id` is the shadow table after it takes the MV name.
+        // Tombstone the old local storage and update the shadow storage's local display name.
+        applyDropTable(diff.schema_id, diff.old_table_id, magic_enum::enum_name(diff.type));
+        applyRenameTable(diff.schema_id, diff.table_id);
+
+        // Cutover may also replace the MV's output MLog. Other affected entries only
+        // update dependency metadata and retain their physical table IDs.
+        for (const auto & opt : diff.affected_opts)
+        {
+            if (opt.old_table_id == opt.table_id)
+                continue;
+            applyCreateTable(opt.schema_id, opt.table_id, magic_enum::enum_name(diff.type));
+            applyDropTable(opt.old_schema_id, opt.old_table_id, magic_enum::enum_name(diff.type));
+        }
         break;
     }
     case SchemaActionType::TruncateTable:
@@ -495,7 +528,8 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
                     local_table_info,
                     name_mapper.mapDatabaseName(database_id, keyspace_id),
                     name_mapper.mapTableName(local_table_info),
-                    context);
+                    context,
+                    /*read_tso=*/0);
             }
             LOG_INFO(
                 log,
@@ -521,7 +555,8 @@ void SchemaBuilder<Getter, NameMapper>::updateTiFlashReplicaNumOnStorage(
             local_logical_storage_table_info,
             name_mapper.mapDatabaseName(database_id, keyspace_id),
             name_mapper.mapTableName(local_logical_storage_table_info),
-            context);
+            context,
+            /*read_tso=*/0);
     }
     LOG_INFO(
         log,
@@ -650,7 +685,8 @@ void SchemaBuilder<Getter, NameMapper>::applyPartitionDiffOnLogicalTable(
         updated_table_info,
         name_mapper.mapDatabaseName(database_id, keyspace_id),
         name_mapper.mapTableName(updated_table_info),
-        context);
+        context,
+        /*read_tso=*/0);
 
     GET_METRIC(tiflash_schema_internal_ddl_count, type_apply_partition).Increment();
     LOG_INFO(
@@ -963,7 +999,6 @@ void SchemaBuilder<Getter, NameMapper>::applyCreateDatabaseByInfo(const TiDB::DB
     interpreter.setInternal(true);
     interpreter.setForceRestoreData(false);
     interpreter.execute();
-
     databases.addDatabaseInfo(db_info);
 
     LOG_INFO(log, "Create database {} end, database_id={}", name_mapper.debugDatabaseName(*db_info), db_info->id);
@@ -1738,7 +1773,8 @@ bool SchemaBuilder<Getter, NameMapper>::applyTable(
         *table_info,
         name_mapper.mapDatabaseName(database_id, keyspace_id),
         name_mapper.mapTableName(*table_info),
-        context);
+        context,
+        getter.read_tso);
 
     LOG_INFO(
         log,

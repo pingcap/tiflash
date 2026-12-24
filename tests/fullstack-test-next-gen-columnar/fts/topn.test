@@ -1,0 +1,166 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CSE #2699: each EXACT predicate must exclude a different row before score TopN.
+# EXACT compares raw bytes, so use a binary NO PAD collation to allow pushdown.
+mysql> drop table if exists test.fts_ci_topn;
+mysql> create table test.fts_ci_topn (
+    id int primary key, tenant varchar(16) collate utf8mb4_0900_bin,
+    status varchar(16) collate utf8mb4_0900_bin, region varchar(16) collate utf8mb4_0900_bin,
+    body text, category int, fulltext index ft(body with (standard), tenant with (exact), status with (exact), region with (exact)));
+
+func> wait_table test fts_ci_topn
+func> fts_state pause fts_ci_topn
+mysql> insert into test.fts_ci_topn values
+    (6,'a','active','east','needle needle filler filler',1),
+    (2,'a','active','west','needle filler filler filler',2),
+    (3,'b','active','east','needle filler filler filler',2),
+    (4,'a','inactive','east','needle filler filler filler',2),
+    (5,'a','active','east','other filler filler filler',2);
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_topn "id=2" body
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_topn where fts_match_word('needle', body with parser standard) and tenant='a' and status='active' and region='east' order by fts_match_word('needle', body with parser standard) desc limit 20;
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:top20\b(?=.*filter\([^()]*\.tenant\))(?=.*filter\([^()]*\.status\))(?=.*filter\([^()]*\.region\)).*_FTS_SCORE.*
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body with parser standard) and tenant='a' and status='active' and region='east' order by fts_match_word('needle', body with parser standard) desc limit 20;
++----+
+| id |
++----+
+| 6  |
++----+
+
+# Compare scores within one snapshot because BM25 statistics can change across phases.
+# In the mixed phase, id 2 uses SingleDocument and id 6 uses Tantivy.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id, fts_match_word('needle', body) as s from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active';
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:(?=.*filter\([^()]*\.tenant\))(?=.*filter\([^()]*\.status\)).*_FTS_SCORE.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    with baseline as (
+        select id, fts_match_word('needle', body) as s from test.fts_ci_topn where fts_match_word('needle', body)),
+    filtered as (
+        select id, fts_match_word('needle', body) as s from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active')
+    select f.id, b.s > 0 and abs(f.s - b.s) < 1e-6 as same_score from filtered f left join baseline b on f.id = b.id order by f.id;
+id	same_score
+2	1
+6	1
+
+# The best hit fails the residual category filter. Applying LIMIT first would lose the remaining hit.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1;
++----+
+| id |
++----+
+| 6  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' and category=2 order by fts_match_word('needle', body) desc limit 1;
++----+
+| id |
++----+
+| 2  |
++----+
+
+# Compare the non-indexed category with a function of the handle before LIMIT. The higher-scoring row has category 1.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' and category=mod(id,3) order by fts_match_word('needle', body) desc limit 1;
+id
+2
+
+# Check only the FTS scan annotation. A residual predicate must keep the
+# higher-scoring but ineligible row from consuming the only slot.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id, fts_match_word('needle', body) as s1, fts_match_word('needle', body) as s2 from test.fts_ci_topn where fts_match_word('needle', body) order by s1 desc limit 1;
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:top1\b.*_FTS_SCORE.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' and category=mod(id,3) order by fts_match_word('needle', body) desc limit 1;
+TiDB_JSON
+{#REGEXP}^.*ftsIndex:(?!top[0-9]).*_FTS_SCORE.*
+
+# Repeated projections of the score must agree without fixing its floating-point value.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, fts_match_word('needle', body) as s1, fts_match_word('needle', body) as s2 from test.fts_ci_topn where fts_match_word('needle', body) order by s1 desc limit 1;
+{#REGEXP}^id\ts1\ts2$
+{#REGEXP}^6\t([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\t\1$
+
+# CSE #2719: reuse one prepared statement and verify that the EXACT filter is rebound.
+# Use ordered client output so that each result is checked against its own execution.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    prepare q from 'select id from test.fts_ci_topn where tenant=? and fts_match_word(''needle'', body) order by fts_match_word(''needle'', body) desc limit 1';
+    set @tenant='a'; execute q using @tenant;
+    set @tenant='missing'; execute q using @tenant;
+    select @tenant as checked_empty;
+    set @tenant='b'; execute q using @tenant;
+    set @tenant='a'; execute q using @tenant;
+    deallocate prepare q;
+id
+6
+checked_empty
+missing
+id
+3
+id
+6
+
+func> fts_state check {phase} fts_ci_topn "id=2" body
+endfor>
+func> fts_state resume
+
+# Keep all documents four tokens long. Raising the frequency from one to four should move id 2 ahead of id 6.
+mysql> update test.fts_ci_topn set body='needle needle needle needle' where id=2;
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1;
++----+
+| id |
++----+
+| 2  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active';
++----+
+| id |
++----+
+| 2  |
+| 6  |
++----+
+
+# Check the second hit separately using OFFSET after verifying the first hit above.
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1 offset 1;
++----+
+| id |
++----+
+| 6  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from (select id from test.fts_ci_topn where fts_match_word('needle', body) and category=99 order by fts_match_word('needle', body) desc limit 1) as page;
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from (select id from test.fts_ci_topn where fts_match_word('needle', body) and tenant='a' and status='active' order by fts_match_word('needle', body) desc limit 1 offset 2) as page;
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> drop table test.fts_ci_topn;

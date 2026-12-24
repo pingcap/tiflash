@@ -1,0 +1,57 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TRUNCATE replaces the physical table. Reusing a key must not expose hits from the old table.
+mysql> drop table if exists test.fts_ci_lifecycle;
+mysql> create table test.fts_ci_lifecycle (id int primary key, body text, fulltext index ft(body));
+
+func> wait_table test fts_ci_lifecycle
+func> fts_state pause fts_ci_lifecycle
+mysql> insert into test.fts_ci_lifecycle values (1,'beforeword'), (2,'beforeword');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_lifecycle "id=2" body
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_lifecycle where fts_match_word('beforeword', body);
++----+
+| id |
++----+
+| 1  |
+| 2  |
++----+
+
+func> fts_state check {phase} fts_ci_lifecycle "id=2" body
+endfor>
+func> fts_state resume
+
+mysql> truncate table test.fts_ci_lifecycle;
+
+func> wait_table test fts_ci_lifecycle
+mysql> insert into test.fts_ci_lifecycle values (1,'afterword');
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_lifecycle where fts_match_word('beforeword', body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_lifecycle where fts_match_word('afterword', body);
++----+
+| id |
++----+
+| 1  |
++----+
+
+mysql> drop table test.fts_ci_lifecycle;

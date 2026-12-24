@@ -30,6 +30,7 @@
 #include <Interpreters/Context_fwd.h>
 #include <Interpreters/SharedContexts/Disagg.h>
 #include <Operators/Operator.h>
+#include <Storages/ColumnarCancellation.h>
 #include <Storages/IStorage.h>
 #include <Storages/KVStore/FFI/ProxyFFI.h>
 #pragma GCC diagnostic push
@@ -38,19 +39,20 @@
 #include <pingcap/kv/RegionCache.h>
 #include <tipb/executor.pb.h>
 
-#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
-#include <string_view>
 #include <unordered_set>
+#include <vector>
 #pragma GCC diagnostic pop
 
 namespace DB
 {
 class DAGContext;
+class ColumnarRssAdmission;
 
 namespace DM
 {
@@ -111,7 +113,9 @@ public:
         const TiDBTableScan & table_scan,
         const FilterConditions & filter_conditions,
         const std::vector<RemoteTableRange> & remote_table_ranges,
-        unsigned num_streams);
+        unsigned num_streams,
+        PipelineExecutorContext * exec_context = nullptr,
+        ColumnarCancellationPtr cancellation = nullptr);
 
     static std::vector<RNColumnarReadTaskPtr> buildColumnarReadTask(
         const LoggerPtr & log,
@@ -120,7 +124,9 @@ public:
         const TiDBTableScan & table_scan,
         const FilterConditions & filter_conditions,
         const std::vector<RemoteTableRange> & remote_table_ranges,
-        unsigned num_streams);
+        unsigned num_streams,
+        PipelineExecutorContext * exec_context = nullptr,
+        ColumnarCancellationPtr cancellation = nullptr);
 
     BlockInputStreams getInputStreams();
 
@@ -128,13 +134,27 @@ public:
 
     BlockInputStreamPtr createInputStream(const RNColumnarReaderWorkPtr & reader_work);
 
-    ColumnarReaderPtr createColumnarReaderWithBackoff(const RNColumnarReaderWorkPtr & reader_work);
+    ColumnarReaderPtr createColumnarReaderWithBackoff(
+        const RNColumnarReaderWorkPtr & reader_work,
+        const ColumnarCancellationPtr & cancellation = nullptr);
 
-    ColumnarReaderPtr getOrCreateReader(const RNColumnarReaderWorkPtr & reader_work);
+    const ColumnarCancellationPtr & getCancellation() const;
+
+    ColumnarReaderPtr getOrCreateReader(
+        const RNColumnarReaderWorkPtr & reader_work,
+        const ColumnarCancellationPtr & cancellation = nullptr);
+
+    void finishSource();
 
     std::optional<RNColumnarReaderWorkPtr> tryAcquireReaderWork();
 
 #ifdef DBMS_PUBLIC_GTEST
+    static RNColumnarReadTaskPtr createForCancellationTest(
+        ColumnarCancellationPtr cancellation,
+        PipelineExecutorContext * exec_context = nullptr,
+        ColumnarRssAdmission * rss_admission = nullptr,
+        std::function<ColumnarReaderPtr()> create_reader = {});
+
     void replaceReaderWorkForTest(
         const RNColumnarReaderWorkPtr & reader_work,
         std::vector<RNColumnarReaderPlan> replanned_reader_plans);
@@ -173,6 +193,12 @@ public:
         std::shared_ptr<RNColumnarReaderSharedContext> shared_reader_context);
 
 private:
+    // An empty result means speculative work was deferred by RSS admission.
+    std::optional<ColumnarReaderPtr> tryCreateColumnarReaderWithBackoff(
+        const RNColumnarReaderWorkPtr & reader_work,
+        const ColumnarCancellationPtr & cancellation,
+        bool speculative);
+
     void prefetchPendingWork();
 
     void prefetchReaderWork(const RNColumnarReaderWorkPtr & reader_work);
@@ -183,6 +209,7 @@ private:
 
     size_t reader_count;
     size_t source_num;
+    std::atomic<size_t> remaining_sources;
     bool has_multi_table_reader_plan;
     std::shared_ptr<RNColumnarReaderSharedContext> shared_reader_context;
     mutable std::mutex pending_reader_works_mutex;
@@ -194,16 +221,17 @@ class RNColumnarInputStream : public IProfilingBlockInputStream
     static constexpr auto NAME = "RNProxy";
 
 public:
-    ~RNColumnarInputStream();
+    ~RNColumnarInputStream() override;
 
-    String getName() const { return NAME; }
-    Block getHeader() const { return header; }
+    String getName() const override { return NAME; }
+    Block getHeader() const override { return header; }
     void setHeader(const Block & header) { this->header = header; }
-    Block read(FilterPtr & res_filter, bool return_filter);
+    Block read(FilterPtr & res_filter, bool return_filter) override;
+    void cancel(bool kill) override;
 
 protected:
-    Block readImpl();
-    Block readImpl(FilterPtr & res_filter, bool return_filter);
+    Block readImpl() override;
+    Block readImpl(FilterPtr & res_filter, bool return_filter) override;
 
 public:
     struct Options
@@ -222,6 +250,7 @@ public:
         : context(options.context)
         , log(options.log)
         , task(options.task)
+        , cancellation(task ? std::make_shared<ColumnarCancellation>(task->getCancellation()) : nullptr)
         , fixed_reader_work(options.reader_work)
         , action(options.columns_to_read, options.extra_table_id_index)
         , table_id(options.table_id)
@@ -229,6 +258,8 @@ public:
     {
         // Keep header aligned with genNamesAndTypesForTableScan when TiDB requests _tidb_tid on partition scans.
         setHeader(action.getHeader());
+        // One slot per output column, shared by all columnar read paths.
+        avg_value_size_hints.resize(header.columns());
     }
 
     static BlockInputStreamPtr create(const Options & options)
@@ -236,17 +267,34 @@ public:
         return std::make_shared<RNColumnarInputStream>(options);
     }
 
+#ifdef DBMS_PUBLIC_GTEST
+    size_t avgValueSizeHintsSizeForTest() const { return avg_value_size_hints.size(); }
+    double getColumnAvgValueSizeHintForTest(size_t column_index, const DataTypePtr & type) const
+    {
+        return getColumnAvgValueSizeHint(column_index, type);
+    }
+    void updateColumnAvgValueSizeHintForTest(size_t column_index, const DataTypePtr & type, const IColumn & column)
+    {
+        updateColumnAvgValueSizeHint(column_index, type, column);
+    }
+#endif
+
 private:
     bool ensureReader();
     void initializeLateMaterialization();
     Block readLateMaterializedBlock();
     Block readLegacyBlock(const TiFlashRaftProxyHelper * proxy_helper);
+    /// Return the hint for a String column, or -1.0 for other types. A negative
+    /// hint is required by Decimal256 to select the columnar-specific encoding.
+    double getColumnAvgValueSizeHint(size_t column_index, const DataTypePtr & type) const;
+    void updateColumnAvgValueSizeHint(size_t column_index, const DataTypePtr & type, const IColumn & column);
     void mergeReaderStats();
     void releaseReader();
 
     const Context & context;
     const LoggerPtr log;
     RNColumnarReadTaskPtr task;
+    ColumnarCancellationPtr cancellation;
     const RNColumnarReaderWorkPtr fixed_reader_work;
     RNColumnarReaderWorkPtr current_reader_work;
     std::optional<ColumnarReaderPtr> reader;
@@ -266,6 +314,8 @@ private:
     double duration_read_sec = 0;
     UInt64 batch_size = 10240;
     UInt64 total_bytes = 0;
+    /// Updated after each decoded String column and reused for the next block.
+    std::vector<double> avg_value_size_hints;
 };
 
 class RNColumnarSourceOp : public SourceOp
@@ -291,6 +341,8 @@ public:
     }
 
     static SourceOpPtr create(const Options & options) { return std::make_unique<RNColumnarSourceOp>(options); }
+
+    ~RNColumnarSourceOp() override { task->finishSource(); }
 
     String getName() const override { return NAME; }
 

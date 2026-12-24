@@ -17,12 +17,12 @@ use std::{
     fs,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
-    },
+    sync::{Arc, Mutex, Weak},
     time::{Duration, UNIX_EPOCH},
 };
+
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
@@ -33,13 +33,17 @@ use keys::next_key;
 use kvengine::{
     context::{new_meta_file_cache, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs::{self, Dfs},
-    ia::{ia_file::parse_table_meta_filename, manager::IaManager, util::IaConfig},
+    ia::{
+        ia_file::{parse_table_meta_filename, IaFileInner},
+        manager::IaManager,
+        util::IaConfig,
+    },
     table::{
         columnar::{
             filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
         },
-        file::{FdCache, File},
-        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig},
+        file::FdCache,
+        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig, FtsPreparedDocCache},
         schema_file::SchemaFile,
         sstable::{BlockCache, BlockCacheType},
         vector_index::{VectorIndexCache, VectorIndexConfig},
@@ -263,8 +267,8 @@ impl PdClientWithCache {
     // Get the leader store by region id.
     pub async fn get_leader_store_by_region_id(&self, region_id: u64) -> Result<Store, Error> {
         // First check if we have the peer in cache
-        if let Some(peer) = self.region_cache.get(&region_id) {
-            let peer = peer.clone();
+        let peer = self.region_cache.get(&region_id).map(|peer| peer.clone());
+        if let Some(peer) = peer {
             let store_id = peer.get_store_id();
 
             // Check if we have the store in cache
@@ -273,7 +277,7 @@ impl PdClientWithCache {
             }
 
             // Get store and update cache
-            let store = self.pd_client.get_store(store_id)?;
+            let store = self.pd_client.get_store_async(store_id).await?;
             self.store_cache.insert(store_id, store.clone());
             return Ok(store);
         }
@@ -293,7 +297,7 @@ impl PdClientWithCache {
         self.region_cache.insert(region_id, peer.clone());
 
         let store_id = peer.get_store_id();
-        let store = self.pd_client.get_store(store_id)?;
+        let store = self.pd_client.get_store_async(store_id).await?;
         self.store_cache.insert(store_id, store.clone());
 
         Ok(store)
@@ -317,9 +321,9 @@ impl PdClientWithCache {
             }
         }
 
-        let Ok(Some(bucket_stat)) =
-            futures::executor::block_on(self.pd_client.get_buckets_async(region_id))
-        else {
+        let Ok(Ok(Some(bucket_stat))) = futures::executor::block_on(
+            kvengine::columnar_cancel::cancellable(self.pd_client.get_buckets_async(region_id)),
+        ) else {
             self.region_bucket_cache.remove(&region_id);
             return Vec::new();
         };
@@ -345,11 +349,12 @@ pub struct CloudHelper {
     columnar_meta_cache: ColumnarMetaCache,
     fts_cache: FtsCache,
     fts_delta_cache: FtsDeltaCache,
+    fts_prepared_doc_cache: FtsPreparedDocCache,
     block_cache: BlockCache,
     snapshot_cache: SnapCache,
     snapshot_cache_capable_stores: Arc<DashMap<u64, ()>>,
     shared_snap_access_cache: SharedSnapAccessCache,
-    meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
+    meta_file_cache: Arc<Cache<u64, Arc<IaFileInner>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     schema_file_cache_state: Arc<Mutex<SchemaFileCacheState>>,
     schema_file_cache_max_keyspaces: usize,
@@ -368,6 +373,7 @@ impl CloudHelper {
         columnar_file_cache_config: ColumnarFileCacheConfig,
         fts_cache_config: FtsCacheConfig,
         fts_delta_cache_config: FtsDeltaCacheConfig,
+        fts_prepared_doc_cache: FtsPreparedDocCache,
         block_cache_size: AbsoluteOrPercentSize,
         schema_file_cache_max_keyspaces: usize,
     ) -> Self {
@@ -418,6 +424,7 @@ impl CloudHelper {
             columnar_meta_cache,
             fts_cache,
             fts_delta_cache,
+            fts_prepared_doc_cache,
             block_cache,
             snapshot_cache,
             snapshot_cache_capable_stores,
@@ -527,6 +534,8 @@ impl CloudHelper {
         filter_conditions: Vec<tipb::Expr>,
         ann_query_info: tipb::AnnQueryInfo,
         fts_query_info: tipb::FtsQueryInfo,
+        timezone: tipb::DagRequest,
+        projector: Option<Arc<dyn kvengine::table::columnar::filter::TimestampProjector>>,
     ) -> Result<CloudColumnarReaders, Error> {
         let dfs = self.dfs.clone();
         let pd_client = self.pd_client.clone();
@@ -542,8 +551,9 @@ impl CloudHelper {
             filter_conditions,
             tables.len()
         );
-        let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let scan_ctx = TableScanCtx::new(table_scan, filter_conditions)
+            .with_timezone(&timezone)
+            .with_timestamp_projector(projector);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
         let snap_cache = self.snapshot_cache.clone();
@@ -554,39 +564,42 @@ impl CloudHelper {
         let columnar_meta_cache = self.columnar_meta_cache.clone();
         let fts_cache = self.fts_cache.clone();
         let fts_delta_cache = self.fts_delta_cache.clone();
+        let fts_prepared_doc_cache = self.fts_prepared_doc_cache.clone();
         let block_cache = self.block_cache.clone();
         let tables_clone = tables.clone();
         let fts_query_info_clone = fts_query_info.clone();
-        self.runtime.spawn(async move {
-            let snap = get_or_request_shared_snapshot(
-                shared_snap_access_cache,
-                pd_client,
-                http_client,
-                dfs,
-                ia_ctx,
-                vector_index_cache,
-                columnar_file_cache,
-                columnar_meta_cache,
-                snap_cache,
-                snap_cache_capable_stores,
-                meta_file_cache,
-                schema_files,
-                schema_file_cache_state,
-                txn_mgr,
-                block_cache,
-                fts_cache,
-                fts_delta_cache,
-                shard_id,
-                shard_ver,
-                start_ts,
-                tables_clone,
-                &master_key,
-                fts_query_info_clone,
-            )
-            .await;
-            tx.send(snap).unwrap();
-        });
-        match rx.recv() {
+        let snapshot = self
+            .runtime
+            .block_on(kvengine::columnar_cancel::cancellable(async move {
+                get_or_request_shared_snapshot(
+                    shared_snap_access_cache,
+                    pd_client,
+                    http_client,
+                    dfs,
+                    ia_ctx,
+                    vector_index_cache,
+                    columnar_file_cache,
+                    columnar_meta_cache,
+                    snap_cache,
+                    snap_cache_capable_stores,
+                    meta_file_cache,
+                    schema_files,
+                    schema_file_cache_state,
+                    txn_mgr,
+                    block_cache,
+                    fts_cache,
+                    fts_delta_cache,
+                    fts_prepared_doc_cache,
+                    shard_id,
+                    shard_ver,
+                    start_ts,
+                    tables_clone,
+                    &master_key,
+                    fts_query_info_clone,
+                )
+                .await
+            }));
+        match snapshot {
             Ok(Ok(snap)) => {
                 info!(
                     "begin to make columnar reader, elapsed: {:?}",
@@ -620,7 +633,7 @@ impl CloudHelper {
                 Err(e)
             }
             Err(e) => {
-                error!("failed to recv"; "err" => e.to_string());
+                error!("columnar snapshot request interrupted"; "err" => e.to_string());
                 Err(Error::Other(e.to_string()))
             }
         }
@@ -631,7 +644,7 @@ impl CloudHelper {
     }
 
     pub fn clear_shared_snap_access_by_start_ts(&self, start_ts: u64) {
-        if start_ts == 0 {
+        if !is_shareable_snapshot_ts(start_ts) {
             return;
         }
 
@@ -714,6 +727,10 @@ fn build_ia_mgr(
     mgr
 }
 
+fn is_shareable_snapshot_ts(start_ts: u64) -> bool {
+    start_ts != 0 && start_ts != u64::MAX
+}
+
 async fn request_snapshot_from_leader(
     pd_client: Arc<PdClientWithCache>,
     http_client: RefreshingHttpClient,
@@ -724,13 +741,14 @@ async fn request_snapshot_from_leader(
     columnar_meta_cache: ColumnarMetaCache,
     snap_cache: SnapCache,
     snap_cache_capable_stores: Arc<DashMap<u64, ()>>,
-    meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
+    meta_file_cache: Arc<Cache<u64, Arc<IaFileInner>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     schema_file_cache_state: Arc<Mutex<SchemaFileCacheState>>,
     txn_chunk_manager: TxnChunkManager,
     block_cache: BlockCache,
     fts_cache: FtsCache,
     fts_delta_cache: FtsDeltaCache,
+    fts_prepared_doc_cache: FtsPreparedDocCache,
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
@@ -747,6 +765,12 @@ async fn request_snapshot_from_leader(
         BACKOFF_MAX,
         BACKOFF_RETRY_COUNT,
     );
+    // CSE uses `start_ts != u64::MAX` to select the new snapshot cache protocol
+    // (which checks locks before returning 304 and attaches the capability header).
+    // Legitimate TiDB autocommit point-get queries can send `start_ts == u64::MAX`,
+    // so bypass snapshot cache and avoid mutating store capability for them.
+    let allow_snap_cache = start_ts != u64::MAX;
+    let mut use_snap_cache = allow_snap_cache;
     let start = Instant::now_coarse();
     let start_table_id = tables[0].table_id;
     let end_table_id = tables[tables.len() - 1].table_id;
@@ -790,12 +814,14 @@ async fn request_snapshot_from_leader(
         // Try to get snapshot from local cache first.
         let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id);
         let store_id = store.as_ref().unwrap().get_id();
-        let snap_cache_supported = snap_cache_capable_stores.contains_key(&store_id);
+        let snap_cache_supported =
+            use_snap_cache && snap_cache_capable_stores.contains_key(&store_id);
         let snap_entry = if snap_cache_supported {
             snap_cache.get(&snap_cache_key)
         } else {
             None
         };
+        let sent_cache_validation = snap_entry.is_some();
         let mut uri_str = format!(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
             store.as_ref().unwrap().status_address,
@@ -822,18 +848,25 @@ async fn request_snapshot_from_leader(
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
             Ok((resp, cache_valid, server_supports_snap_cache)) => {
-                if server_supports_snap_cache {
-                    snap_cache_capable_stores.insert(store_id, ());
-                } else if snap_cache_supported {
-                    snap_cache_capable_stores.remove(&store_id);
-                    if cache_valid {
-                        warn!(
-                            "{} store does not support snapshot cache but returned cache valid, ignore cache and retry, uri: {}",
-                            tag, uri_str
-                        );
-                        tokio::time::sleep(next_delay).await;
-                        continue;
+                if allow_snap_cache {
+                    if server_supports_snap_cache {
+                        snap_cache_capable_stores.insert(store_id, ());
+                    } else if snap_cache_supported {
+                        snap_cache_capable_stores.remove(&store_id);
                     }
+                }
+                if cache_valid && (!server_supports_snap_cache || !sent_cache_validation) {
+                    warn!(
+                        "{} store does not support snapshot cache or returned unexpected cache valid, ignore cache and retry, uri: {}",
+                        tag, uri_str
+                    );
+                    use_snap_cache = false;
+                    last_err = Some(Error::Other(format!(
+                        "{} store {} returned cache valid without snapshot cache support, uri: {}",
+                        tag, store_id, uri_str
+                    )));
+                    tokio::time::sleep(next_delay).await;
+                    continue;
                 }
                 let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
@@ -862,18 +895,16 @@ async fn request_snapshot_from_leader(
                 }
                 let elapsed = start.saturating_elapsed_secs();
                 let snap_bytes = delegate_resp.get_snapshot();
-                let mut cs = kvenginepb::ChangeSet::default();
-                cs.merge_from_bytes(&snap_bytes).unwrap();
                 info!(
-                    "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
+                    "{} request_snapshot_from_leader, uri: {}, start_ts: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}",
                     tag,
                     uri_str,
+                    start_ts,
                     cache_valid,
                     snap_data.len(),
                     delegate_resp.get_mem_table_data().len(),
                     snap_bytes.len(),
                     elapsed,
-                    cs.get_snapshot(),
                 );
 
                 let prepare_type =
@@ -891,11 +922,13 @@ async fn request_snapshot_from_leader(
                     columnar_file_cache: Some(columnar_file_cache),
                     fts_cache,
                     fts_delta_cache,
+                    fts_prepared_doc_cache,
                     meta_file_cache,
                     schema_files: Some(schema_files.clone()),
                     txn_chunk_manager,
                     ia_ctx,
                     prepare_type,
+                    prepare_on_caller: false,
                     read_columnar: true,
                     columnar_meta_cache: columnar_meta_cache.clone(),
                     encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
@@ -907,20 +940,27 @@ async fn request_snapshot_from_leader(
                     &tag,
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
-                    &snap_bytes,
+                    snap_bytes,
                     memory_limiter,
                 )
                 .await?;
+                debug!(
+                    "{} request_snapshot_from_leader, start_ts: {}, meta_seq: {}, write_seq: {}",
+                    tag,
+                    start_ts,
+                    snap.get_meta_seq(),
+                    delegate_resp.get_mem_table_sequence(),
+                );
                 touch_snapshot_schema_file_cache_keyspace(&schema_file_cache_state, tables);
                 // Fill cache if not hit.
-                if !cache_valid && server_supports_snap_cache {
+                if allow_snap_cache && !cache_valid && server_supports_snap_cache {
                     snap_cache.insert(
                         SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
-                        SnapCacheEntry {
-                            snap: snap_data,
-                            meta_seq: cs.get_sequence(),
-                            write_seq: delegate_resp.get_mem_table_sequence(),
-                        },
+                        SnapCacheEntry::from_snapshot(
+                            &snap,
+                            delegate_resp.get_mem_table_sequence(),
+                            snap_data,
+                        ),
                     );
                 }
                 return Ok(snap);
@@ -940,7 +980,12 @@ async fn request_snapshot_from_leader(
         }
     }
     error!("get snapshot failed"; "shard_id" => shard_id, "shard_ver" => shard_ver, "tag" => &tag, "err" => ?last_err);
-    Err(last_err.unwrap())
+    Err(last_err.unwrap_or_else(|| {
+        Error::Other(format!(
+            "get snapshot failed for shard {}:{} without error",
+            shard_id, shard_ver
+        ))
+    }))
 }
 
 async fn send_req_to_store(
@@ -966,7 +1011,9 @@ async fn send_req_to_store(
     }
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        let body = hyper::body::to_bytes(resp.into_body())
+            .await
+            .unwrap_or_default();
         return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
@@ -1053,6 +1100,10 @@ pub struct SnapCacheEntry {
 }
 
 impl SnapCacheEntry {
+    fn from_snapshot(snapshot: &SnapAccess, mem_table_sequence: u64, response: Bytes) -> Self {
+        Self::new(snapshot.get_meta_seq(), mem_table_sequence, response)
+    }
+
     pub fn new(meta_seq: u64, write_seq: u64, snap: Bytes) -> Self {
         Self {
             snap,
@@ -1093,7 +1144,7 @@ impl SharedSnapAccessCache {
 
 #[derive(Clone)]
 pub struct SharedSnapAccessCacheCore {
-    groups: Arc<DashMap<u64, Arc<SharedSnapAccessGroup>>>,
+    groups: Arc<DashMap<u64, SharedSnapAccessGroup>>,
 }
 
 impl SharedSnapAccessCacheCore {
@@ -1103,117 +1154,84 @@ impl SharedSnapAccessCacheCore {
         }
     }
 
-    pub fn get(&self, key: &SharedSnapAccessKey) -> Option<Weak<kvengine::SnapAccessCore>> {
-        let group = self.groups.get(&key.start_ts).map(|entry| entry.clone())?;
-        let _state_guard = group.state_lock.lock().unwrap();
-        if group.is_terminal() {
-            return None;
-        }
-        group.entries.get(key).map(|entry| entry.clone())
-    }
-
-    pub fn insert(&self, key: SharedSnapAccessKey, entry: Weak<kvengine::SnapAccessCore>) {
-        let Some(group) = self.groups.get(&key.start_ts).map(|entry| entry.clone()) else {
-            return;
-        };
-        let _state_guard = group.state_lock.lock().unwrap();
-        if group.is_terminal() {
-            return;
-        }
-        group.entries.insert(key, entry);
-    }
-
-    pub fn get_loader(&self, key: &SharedSnapAccessKey) -> Option<Arc<tokio::sync::Mutex<()>>> {
-        let group = match self.groups.entry(key.start_ts) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().clone(),
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(Arc::new(SharedSnapAccessGroup::new())).clone()
-            }
-        };
-        let _state_guard = group.state_lock.lock().unwrap();
-        if group.is_terminal() {
-            return None;
-        }
-        let loader = group
-            .loaders
+    fn get_or_insert(&self, key: &SharedSnapAccessKey) -> Arc<SharedSnapAccessEntry> {
+        // Keep the group map locked until the entry is acquired so eviction and
+        // lookup have a single ordering. No map guard is held across an await.
+        let mut group = self
+            .groups
+            .entry(key.start_ts)
+            .or_insert_with(SharedSnapAccessGroup::new);
+        group
+            .entries
             .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        Some(loader)
-    }
-
-    pub fn remove_loader(&self, key: &SharedSnapAccessKey) -> bool {
-        let Some(group) = self.groups.get(&key.start_ts).map(|entry| entry.clone()) else {
-            return false;
-        };
-        let _state_guard = group.state_lock.lock().unwrap();
-        let removed = group.loaders.remove(key).is_some();
-        drop(_state_guard);
-        self.try_remove_empty_group(key.start_ts, &group);
-        removed
-    }
-
-    pub fn remove_entry(&self, key: &SharedSnapAccessKey) -> bool {
-        let Some(group) = self.groups.get(&key.start_ts).map(|entry| entry.clone()) else {
-            return false;
-        };
-        let _state_guard = group.state_lock.lock().unwrap();
-        let removed = group.entries.remove(key).is_some();
-        drop(_state_guard);
-        self.try_remove_empty_group(key.start_ts, &group);
-        removed
+            .or_insert_with(|| Arc::new(SharedSnapAccessEntry::new()))
+            .clone()
     }
 
     pub fn remove_by_start_ts(&self, start_ts: u64) -> (usize, usize) {
-        let Some(group) = self.groups.get(&start_ts).map(|entry| entry.clone()) else {
+        // Eviction releases cache ownership; it does not cancel readers. In-flight
+        // requests retain their entries, while later requests create a new group.
+        // Old loaders only update their own entries and cannot repopulate it.
+        let Some((_, group)) = self.groups.remove(&start_ts) else {
             return (0, 0);
         };
-        let _state_guard = group.state_lock.lock().unwrap();
-        group.mark_terminal();
         let removed_entries = group.entries.len();
-        let in_flight_loaders = group.loaders.len();
-        group.entries.clear();
-        drop(_state_guard);
-        self.try_remove_empty_group(start_ts, &group);
+        let in_flight_loaders = group
+            .entries
+            .values()
+            .filter(|entry| entry.loader.lock().unwrap().strong_count() > 0)
+            .count();
         (removed_entries, in_flight_loaders)
-    }
-
-    fn try_remove_empty_group(&self, start_ts: u64, group: &Arc<SharedSnapAccessGroup>) {
-        let _state_guard = group.state_lock.lock().unwrap();
-        if group.entries.is_empty() && group.loaders.is_empty() {
-            if let Some(entry) = self.groups.get(&start_ts) {
-                if Arc::ptr_eq(entry.value(), group) {
-                    drop(entry);
-                    let _ = self.groups.remove(&start_ts);
-                }
-            }
-        }
     }
 }
 
 pub struct SharedSnapAccessGroup {
-    entries: DashMap<SharedSnapAccessKey, Weak<kvengine::SnapAccessCore>>,
-    loaders: DashMap<SharedSnapAccessKey, Arc<tokio::sync::Mutex<()>>>,
-    terminal: AtomicBool,
-    state_lock: Mutex<()>,
+    entries: HashMap<SharedSnapAccessKey, Arc<SharedSnapAccessEntry>>,
 }
 
 impl SharedSnapAccessGroup {
     pub fn new() -> Self {
         Self {
-            entries: DashMap::new(),
-            loaders: DashMap::new(),
-            terminal: AtomicBool::new(false),
-            state_lock: Mutex::new(()),
+            entries: HashMap::new(),
+        }
+    }
+}
+
+struct SharedSnapAccessEntry {
+    snap: Mutex<Weak<kvengine::SnapAccessCore>>,
+    loader: Mutex<Weak<tokio::sync::Mutex<()>>>,
+}
+
+impl SharedSnapAccessEntry {
+    fn new() -> Self {
+        Self {
+            snap: Mutex::new(Weak::new()),
+            loader: Mutex::new(Weak::new()),
         }
     }
 
-    fn is_terminal(&self) -> bool {
-        self.terminal.load(Ordering::Acquire)
+    fn get(&self) -> Option<SnapAccess> {
+        self.snap
+            .lock()
+            .unwrap()
+            .upgrade()
+            .map(|core| SnapAccess { core })
     }
 
-    fn mark_terminal(&self) {
-        self.terminal.store(true, Ordering::Release);
+    fn insert(&self, snap: &SnapAccess) {
+        *self.snap.lock().unwrap() = Arc::downgrade(&snap.core);
+    }
+
+    fn get_loader(&self) -> Arc<tokio::sync::Mutex<()>> {
+        let mut weak_loader = self.loader.lock().unwrap();
+        if let Some(loader) = weak_loader.upgrade() {
+            return loader;
+        }
+        // Keep the same mutex while any loader or waiter owns it. Removing a
+        // loader by key after a load could otherwise split waiters over two locks.
+        let loader = Arc::new(tokio::sync::Mutex::new(()));
+        *weak_loader = Arc::downgrade(&loader);
+        loader
     }
 }
 
@@ -1247,23 +1265,6 @@ impl SharedSnapAccessKey {
     }
 }
 
-fn upgrade_shared_snap_access(
-    cache: &SharedSnapAccessCache,
-    key: &SharedSnapAccessKey,
-) -> Option<SnapAccess> {
-    let core = match cache.get(key) {
-        Some(core) => match core.upgrade() {
-            Some(core) => core,
-            None => {
-                cache.remove_entry(key);
-                return None;
-            }
-        },
-        None => return None,
-    };
-    Some(SnapAccess { core })
-}
-
 async fn get_or_request_shared_snapshot(
     shared_snap_access_cache: SharedSnapAccessCache,
     pd_client: Arc<PdClientWithCache>,
@@ -1275,13 +1276,14 @@ async fn get_or_request_shared_snapshot(
     columnar_meta_cache: ColumnarMetaCache,
     snap_cache: SnapCache,
     snap_cache_capable_stores: Arc<DashMap<u64, ()>>,
-    meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
+    meta_file_cache: Arc<Cache<u64, Arc<IaFileInner>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     schema_file_cache_state: Arc<Mutex<SchemaFileCacheState>>,
     txn_chunk_manager: TxnChunkManager,
     block_cache: BlockCache,
     fts_cache: FtsCache,
     fts_delta_cache: FtsDeltaCache,
+    fts_prepared_doc_cache: FtsPreparedDocCache,
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
@@ -1289,6 +1291,37 @@ async fn get_or_request_shared_snapshot(
     master_key: &MasterKey,
     fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
+    // Sentinel timestamps (`0` or `u64::MAX`, e.g. TiDB autocommit point-get)
+    // do not identify a single MVCC snapshot point and must not be shared across queries.
+    if !is_shareable_snapshot_ts(start_ts) {
+        return request_snapshot_from_leader(
+            pd_client,
+            http_client,
+            dfs,
+            ia_ctx,
+            vector_index_cache,
+            columnar_file_cache,
+            columnar_meta_cache,
+            snap_cache,
+            snap_cache_capable_stores,
+            meta_file_cache,
+            schema_files,
+            schema_file_cache_state,
+            txn_chunk_manager,
+            block_cache,
+            fts_cache,
+            fts_delta_cache,
+            fts_prepared_doc_cache,
+            shard_id,
+            shard_ver,
+            start_ts,
+            &tables,
+            master_key,
+            fts_query_info,
+        )
+        .await;
+    }
+
     let start_table_id = tables[0].table_id;
     let end_table_id = tables[tables.len() - 1].table_id;
     let prepare_all = fts_query_info.get_query_type() != tipb::FtsQueryType::FtsQueryTypeInvalid;
@@ -1301,7 +1334,8 @@ async fn get_or_request_shared_snapshot(
         prepare_all,
     );
 
-    if let Some(snap) = upgrade_shared_snap_access(&shared_snap_access_cache, &key) {
+    let entry = shared_snap_access_cache.get_or_insert(&key);
+    if let Some(snap) = entry.get() {
         info!(
             "reuse shared snapaccess directly, shard_id: {}, shard_ver: {}, start_ts: {}, start_table_id: {}, end_table_id: {}",
             shard_id, shard_ver, start_ts, start_table_id, end_table_id
@@ -1310,12 +1344,10 @@ async fn get_or_request_shared_snapshot(
         return Ok(snap);
     }
 
-    let Some(loader) = shared_snap_access_cache.get_loader(&key) else {
-        return Err(format!("shared snapaccess evicted, start_ts: {}", start_ts).into());
-    };
+    let loader = entry.get_loader();
     let _guard = loader.lock().await;
 
-    if let Some(snap) = upgrade_shared_snap_access(&shared_snap_access_cache, &key) {
+    if let Some(snap) = entry.get() {
         info!(
             "reuse shared snapaccess after wait, shard_id: {}, shard_ver: {}, start_ts: {}, start_table_id: {}, end_table_id: {}",
             shard_id, shard_ver, start_ts, start_table_id, end_table_id
@@ -1345,6 +1377,7 @@ async fn get_or_request_shared_snapshot(
         block_cache,
         fts_cache,
         fts_delta_cache,
+        fts_prepared_doc_cache,
         shard_id,
         shard_ver,
         start_ts,
@@ -1355,9 +1388,8 @@ async fn get_or_request_shared_snapshot(
     .await;
 
     if let Ok(ref snap_access) = snap {
-        shared_snap_access_cache.insert(key.clone(), Arc::downgrade(&snap_access.core));
+        entry.insert(snap_access);
     }
-    shared_snap_access_cache.remove_loader(&key);
     snap
 }
 
@@ -1544,41 +1576,240 @@ mod tests {
     use kvengine::table::{file::InMemFile, schema_file::build_schema_file};
     use security::SecurityConfig;
 
+    struct PendingStorePdClient {
+        lookup_lifetime: Arc<()>,
+    }
+
+    impl security::GetSecurityManager for PendingStorePdClient {
+        fn get_security_mgr(&self) -> Arc<SecurityManager> {
+            unreachable!()
+        }
+    }
+
+    impl PdClient for PendingStorePdClient {
+        fn get_region_leader_by_id(
+            &self,
+            _region_id: u64,
+        ) -> pd_client::PdFuture<Option<(kvproto::metapb::Region, Peer)>> {
+            let mut peer = Peer::default();
+            peer.set_store_id(2);
+            Box::pin(async move { Ok(Some((Default::default(), peer))) })
+        }
+
+        fn get_store_async(&self, store_id: u64) -> pd_client::PdFuture<Store> {
+            assert_eq!(store_id, 2);
+            let lifetime = self.lookup_lifetime.clone();
+            Box::pin(async move {
+                let _guard = lifetime;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pd_store_discovery_is_cancellable() {
+        use kvengine::columnar_cancel::{cancellable, Cancellation};
+
+        for cached_region in [false, true] {
+            let lifetime = Arc::new(());
+            let client = PdClientWithCache::new(Arc::new(PendingStorePdClient {
+                lookup_lifetime: lifetime.clone(),
+            }));
+            if cached_region {
+                let mut peer = Peer::default();
+                peer.set_store_id(2);
+                client.region_cache.insert(1, peer);
+            }
+            let token = Cancellation::default();
+            let _scope = token.enter();
+            let mut lookup = Box::pin(cancellable(client.get_leader_store_by_region_id(1)));
+            assert!(futures::poll!(&mut lookup).is_pending());
+            assert_eq!(Arc::strong_count(&lifetime), 3);
+            // Store IO must not hold the region cache lock across an await.
+            assert!(client.region_cache.try_get_mut(&1).is_present());
+
+            token.cancel();
+            assert!(matches!(
+                futures::poll!(&mut lookup),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert_eq!(Arc::strong_count(&lifetime), 2);
+            assert!(client.store_cache.is_empty());
+        }
+    }
+
     fn new_test_schema_file(file_id: u64, keyspace_id: u32, version: i64) -> SchemaFile {
         let schema_file_data = build_schema_file(keyspace_id, version, Vec::new(), 0);
         let file = Arc::new(InMemFile::new(file_id, Bytes::from(schema_file_data)));
         SchemaFile::open(file).unwrap()
     }
 
+    fn new_test_snap_access() -> SnapAccess {
+        let (start, end) = ApiV2::get_txn_keyspace_range(1);
+        let shard = kvengine::Shard::new(
+            1,
+            &kvenginepb::Properties::default(),
+            1,
+            kvengine::ShardRange::new(&start, &end),
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(kvengine::Options::default()),
+            &MasterKey::new(&[1; 32]),
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        SnapAccess::new(&shard).expect("create snapshot access for test shard")
+    }
+
     #[test]
-    fn shared_snap_access_eviction_is_sticky_for_in_flight_loader() {
+    fn remote_snapshot_preserves_change_set_sequence_for_cache_validation() {
+        let (start, end) = ApiV2::get_txn_keyspace_range(1);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_sequence(73);
+        let snapshot = change_set.mut_snapshot();
+        snapshot.set_outer_start(start.to_vec());
+        snapshot.set_outer_end(end.to_vec());
+        snapshot.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+        snapshot.set_data_sequence(61);
+        let shard = kvengine::Shard::new_for_ingest(
+            0,
+            &change_set,
+            Arc::new(kvengine::Options::default()),
+            &MasterKey::new(&[1; 32]),
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        let restored =
+            SnapAccess::new(&shard).expect("restore snapshot access from test change set");
+        let entry = SnapCacheEntry::from_snapshot(&restored, 89, Bytes::from_static(b"response"));
+        assert_eq!(entry.meta_seq, change_set.get_sequence());
+        assert_eq!(entry.write_seq, 89);
+    }
+
+    #[tokio::test]
+    async fn shared_snap_access_eviction_allows_new_loads_and_isolates_old_loaders() {
         let cache = SharedSnapAccessCache::new();
         let key = SharedSnapAccessKey::new(1, 2, 3, 4, 5, false);
+        let old_entry = cache.get_or_insert(&key);
+        let loader = old_entry.get_loader();
+        let guard = loader.lock().await;
+        let mut waiter = Box::pin(Arc::clone(&loader).lock_owned());
+        assert!(futures::poll!(&mut waiter).is_pending());
 
-        let loader = cache
-            .get_loader(&key)
-            .expect("active group should create loader");
-        cache.insert(key.clone(), Weak::new());
-        assert!(cache
-            .groups
-            .get(&key.start_ts)
-            .is_some_and(|group| group.entries.contains_key(&key)));
+        assert_eq!(cache.remove_by_start_ts(key.start_ts), (1, 1));
+        assert!(cache.groups.is_empty());
+        let new_entry = cache.get_or_insert(&key);
+        assert!(!Arc::ptr_eq(&old_entry, &new_entry));
+        let new_loader = new_entry.get_loader();
+        let _new_guard = new_loader.try_lock().unwrap();
+        let new_snap = new_test_snap_access();
+        new_entry.insert(&new_snap);
 
-        let (removed_entries, in_flight_loaders) = cache.remove_by_start_ts(key.start_ts);
-        assert_eq!(removed_entries, 1);
-        assert_eq!(in_flight_loaders, 1);
-        assert!(cache.get(&key).is_none());
-        assert!(cache.get_loader(&key).is_none());
-
-        cache.insert(key.clone(), Weak::new());
-        assert!(cache
-            .groups
-            .get(&key.start_ts)
-            .is_some_and(|group| group.entries.is_empty()));
-
+        // The old load completes after eviction and after the new load. Its
+        // waiters can still reuse the result without overwriting the new group.
+        let old_snap = new_test_snap_access();
+        old_entry.insert(&old_snap);
+        drop(guard);
+        let _waiter_guard = waiter.await;
+        assert!(Arc::ptr_eq(&old_entry.get().unwrap().core, &old_snap.core));
         drop(loader);
-        assert!(cache.remove_loader(&key));
-        assert!(cache.groups.get(&key.start_ts).is_none());
+        drop(old_entry);
+        let current_entry = cache.get_or_insert(&key);
+        assert!(Arc::ptr_eq(&current_entry, &new_entry));
+        assert!(Arc::ptr_eq(
+            &current_entry.get().unwrap().core,
+            &new_snap.core
+        ));
+
+        assert_eq!(cache.remove_by_start_ts(key.start_ts), (1, 1));
+        new_entry.insert(&new_snap);
+        assert!(cache.groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_snap_access_waiters_keep_the_same_loader_after_a_load_finishes() {
+        let cache = SharedSnapAccessCache::new();
+        let key = SharedSnapAccessKey::new(1, 2, 3, 4, 5, false);
+        let entry = cache.get_or_insert(&key);
+        let loader = entry.get_loader();
+        let first_guard = Arc::clone(&loader).lock_owned().await;
+        let mut waiter = Box::pin(Arc::clone(&loader).lock_owned());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let weak_loader = Arc::downgrade(&loader);
+
+        // Model a failed load (or a result dropped before the waiter runs).
+        // A new request must queue behind that waiter, using the same mutex.
+        drop(first_guard);
+        drop(loader);
+        let newcomer = cache.get_or_insert(&key).get_loader();
+        assert!(Arc::ptr_eq(&newcomer, &weak_loader.upgrade().unwrap()));
+        assert!(newcomer.try_lock().is_err());
+        let waiter_guard = waiter.await;
+        assert!(newcomer.try_lock().is_err());
+        drop(waiter_guard);
+        assert!(newcomer.try_lock().is_ok());
+    }
+
+    #[test]
+    fn shared_snap_access_concurrent_loaders_cannot_repopulate_an_evicted_group() {
+        let cache = SharedSnapAccessCache::new();
+        let key = SharedSnapAccessKey::new(1, 2, 3, 4, 5, false);
+        let barrier = std::sync::Barrier::new(17);
+        let old_snap = new_test_snap_access();
+        let new_snap = new_test_snap_access();
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let entry = cache.get_or_insert(&key);
+                    let _loader = entry.get_loader();
+                    barrier.wait();
+                    barrier.wait();
+                    entry.insert(&old_snap);
+                });
+            }
+            // All workers have acquired the old entry before eviction. Let them
+            // finish only after a request has populated the replacement group.
+            barrier.wait();
+            assert_eq!(cache.remove_by_start_ts(key.start_ts), (1, 1));
+            cache.get_or_insert(&key).insert(&new_snap);
+            barrier.wait();
+        });
+        assert!(Arc::ptr_eq(
+            &cache.get_or_insert(&key).get().unwrap().core,
+            &new_snap.core
+        ));
+        assert_eq!(cache.remove_by_start_ts(key.start_ts), (1, 0));
+        assert!(cache.groups.is_empty());
+    }
+
+    #[test]
+    fn shared_snap_access_cache_does_not_pin_snapshots() {
+        let cache = SharedSnapAccessCache::new();
+        let key = SharedSnapAccessKey::new(1, 2, 3, 4, 5, false);
+        let entry = cache.get_or_insert(&key);
+        let snap = new_test_snap_access();
+        let weak_snap = Arc::downgrade(&snap.core);
+        entry.insert(&snap);
+        assert!(Arc::ptr_eq(&entry.get().unwrap().core, &snap.core));
+        drop(snap);
+        assert!(weak_snap.upgrade().is_none());
+        assert!(entry.get().is_none());
+        assert_eq!(cache.remove_by_start_ts(key.start_ts), (1, 0));
+        assert_eq!(cache.remove_by_start_ts(key.start_ts), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn shared_snap_access_cancelled_loader_can_be_replaced() {
+        let cache = SharedSnapAccessCache::new();
+        let key = SharedSnapAccessKey::new(1, 2, 3, 4, 5, false);
+        let entry = cache.get_or_insert(&key);
+        let loader = entry.get_loader();
+        let weak_loader = Arc::downgrade(&loader);
+        let guard = loader.lock_owned().await;
+        // Dropping the future that owns the guard must not leave a loader alive.
+        drop(guard);
+        assert!(weak_loader.upgrade().is_none());
+        let replacement = cache.get_or_insert(&key).get_loader();
+        assert!(replacement.try_lock().is_ok());
+        drop(replacement);
+        assert_eq!(cache.remove_by_start_ts(key.start_ts), (1, 0));
     }
 
     #[test]

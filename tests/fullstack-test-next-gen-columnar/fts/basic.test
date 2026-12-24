@@ -1,0 +1,84 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Multi-field search must preserve NULL, empty and whitespace-only fields during row lookup.
+mysql> drop table if exists test.fts_ci_basic;
+mysql> create table test.fts_ci_basic (id int primary key, title text, body text, payload text, fulltext index ft(title, body));
+
+func> wait_table test fts_ci_basic
+func> fts_state pause fts_ci_basic
+mysql> insert into test.fts_ci_basic values (1,NULL,'apple',repeat('x',4096)), (2,'','apple','bb'), (3,' ','apple','ccc'), (4,'apple',NULL,'dddd'), (5,NULL,NULL,'none'), (6,'apple','apple','both');
+mysql> insert into test.fts_ci_basic (id,title) values (7,'Alice'), (8,'Smith'), (9,'Alice and Smith'), (10,'Smithson');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_basic "id in (6,7)" title
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_basic where fts_match_word('apple', title);
++----+
+| id |
++----+
+| 4  |
+| 6  |
++----+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, title is null as missing, octet_length(title) as bytes from test.fts_ci_basic where fts_match_word('apple', body);
++----+---------+-------+
+| id | missing | bytes |
++----+---------+-------+
+| 1  | 1       | NULL  |
+| 2  | 0       | 0     |
+| 3  | 0       | 1     |
+| 6  | 0       | 5     |
++----+---------+-------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id, length(payload) as bytes from test.fts_ci_basic where fts_match_word('apple', title, body);
++----+-------+
+| id | bytes |
++----+-------+
+| 1  | 4096  |
+| 2  | 2     |
+| 3  | 3     |
+| 4  | 4     |
+| 6  | 4     |
++----+-------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_basic where fts_match_word('apple', title, body);
++------+
+| hits |
++------+
+| 5    |
++------+
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_basic where fts_match_word('absent', title, body);
++------+
+| hits |
++------+
+| 0    |
++------+
+
+# A single multi-token query matches either word, even when the words are not adjacent.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_basic where fts_match_word('Alice Smith', title);
++----+
+| id |
++----+
+| 7  |
+| 8  |
+| 9  |
++----+
+
+func> fts_state check {phase} fts_ci_basic "id in (6,7)" title
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_basic;

@@ -16,6 +16,7 @@
 #include <Common/RedactHelpers.h>
 #include <TestUtils/TiFlashTestBasic.h>
 #include <common/types.h>
+#include <pingcap/RedactHelpers.h>
 
 #include <sstream>
 
@@ -31,6 +32,7 @@ TEST(RedactLogTest, Basic)
 
     Redact::setRedactLog(RedactMode::Disable);
     EXPECT_EQ(Redact::keyToDebugString(test_key, key_sz), "010AFF");
+    EXPECT_EQ(pingcap::Redact::keyToDebugString(test_key, key_sz), "010AFF");
     EXPECT_EQ(Redact::keyToHexString(test_key, key_sz), "010AFF");
     EXPECT_EQ(Redact::handleToDebugString(test_handle), "10009");
     std::stringstream ss;
@@ -39,6 +41,7 @@ TEST(RedactLogTest, Basic)
 
     Redact::setRedactLog(RedactMode::Marker);
     EXPECT_EQ(Redact::keyToDebugString(test_key, key_sz), "‹010AFF›");
+    EXPECT_EQ(pingcap::Redact::keyToDebugString(test_key, key_sz), "‹010AFF›");
     EXPECT_EQ(Redact::keyToHexString(test_key, key_sz), "010AFF");
     EXPECT_EQ(Redact::handleToDebugString(test_handle), "‹10009›");
     ss.str("");
@@ -47,6 +50,7 @@ TEST(RedactLogTest, Basic)
 
     Redact::setRedactLog(RedactMode::Enable);
     EXPECT_EQ(Redact::keyToDebugString(test_key, key_sz), "?");
+    EXPECT_EQ(pingcap::Redact::keyToDebugString(test_key, key_sz), "?");
     EXPECT_EQ(Redact::keyToHexString(test_key, key_sz), "010AFF"); // Unaffected by readact-log status
     EXPECT_EQ(Redact::handleToDebugString(test_handle), "?");
     ss.str("");
@@ -54,6 +58,29 @@ TEST(RedactLogTest, Basic)
     EXPECT_EQ(ss.str(), "?");
 
     Redact::setRedactLog(RedactMode::Disable); // restore flags
+}
+
+TEST(RedactLogTest, StringToDebugString)
+{
+    for (const auto & [input, marked] : std::vector<std::pair<String, String>>{
+             {"", "‹›"},
+             {"/tiflash/remote/cache/evict/size/1024", "‹/tiflash/remote/cache/evict/size/1024›"},
+             {"age=123&token=secret", "‹age=123&token=secret›"},
+             {"{err_msg=invalid request: /secret}", "‹{err_msg=invalid request: /secret}›"},
+             {"中文", "‹中文›"},
+             {"abc‹›de‹github›fg", "‹abc‹‹››de‹‹github››fg›"},
+         })
+    {
+        Redact::setRedactLog(RedactMode::Disable);
+        EXPECT_EQ(Redact::stringToDebugString(input), input);
+
+        Redact::setRedactLog(RedactMode::Enable);
+        EXPECT_EQ(Redact::stringToDebugString(input), "?");
+
+        Redact::setRedactLog(RedactMode::Marker);
+        EXPECT_EQ(Redact::stringToDebugString(input), marked);
+    }
+    Redact::setRedactLog(RedactMode::Disable);
 }
 
 TEST(RedactLogTest, ToMarkerString)

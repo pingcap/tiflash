@@ -129,6 +129,11 @@ String DAGExpressionAnalyzerHelper::buildInFunction(
     const tipb::Expr & expr,
     const ExpressionActionsPtr & actions)
 {
+    if (expr.children().empty())
+    {
+        throw TiFlashException("IN function requires a left operand", Errors::Coprocessor::BadRequest);
+    }
+
     const String & func_name = getFunctionName(expr);
     Names argument_names;
     String key_name = analyzer->getActions(expr.children(0), actions);
@@ -202,20 +207,13 @@ String DAGExpressionAnalyzerHelper::buildLogicalFunction(
     const ExpressionActionsPtr & actions)
 {
     const String & func_name = getFunctionName(expr);
-    auto guards_before_function = analyzer->json_valid_guarded_exprs;
     Names argument_names;
     for (const auto & child : expr.children())
     {
-        auto guards_before_child = analyzer->json_valid_guarded_exprs;
         String name = analyzer->getActions(child, actions, true);
         argument_names.push_back(name);
-        analyzer->json_valid_guarded_exprs = std::move(guards_before_child);
-        if (func_name == "and" || func_name == "two_value_and")
-            analyzer->recordJsonValidGuards(child);
     }
-    String result = analyzer->applyFunction(func_name, argument_names, actions, getCollatorFromExpr(expr));
-    analyzer->json_valid_guarded_exprs = std::move(guards_before_function);
-    return result;
+    return analyzer->applyFunction(func_name, argument_names, actions, getCollatorFromExpr(expr));
 }
 
 // left(str,len) = substrUTF8(str,1,len)
@@ -224,6 +222,12 @@ String DAGExpressionAnalyzerHelper::buildLeftUTF8Function(
     const tipb::Expr & expr,
     const ExpressionActionsPtr & actions)
 {
+    if (unlikely(expr.children_size() != 2))
+        throw TiFlashException(
+            Errors::Coprocessor::BadRequest,
+            "LEFT function requires exactly two arguments, got {}",
+            expr.children_size());
+
     const String & func_name = "substringUTF8";
     Names argument_names;
 
@@ -306,12 +310,7 @@ String DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions(
     const auto & input_expr = expr.children(0);
     String arg = analyzer->getActions(input_expr, actions);
     const auto & collator = getCollatorFromExpr(expr);
-    const bool ignore_invalid_json
-        = func_name == FunctionCastStringAsJson::name && analyzer->isJsonValidGuarded(input_expr);
     String result_name = genFuncString(func_name, {arg}, {collator}, {&input_expr.field_type(), &expr.field_type()});
-    // Guarded and strict casts can coexist in different logical branches and must not share an action.
-    if (ignore_invalid_json)
-        result_name += "_json_valid_guarded";
     if (actions->getSampleBlock().has(result_name))
         return result_name;
 
@@ -330,7 +329,6 @@ String DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions(
         {
             function_cast_string_as_json->setInputTiDBFieldType(input_expr.field_type());
             function_cast_string_as_json->setOutputTiDBFieldType(expr.field_type());
-            function_cast_string_as_json->setIgnoreInvalidJson(ignore_invalid_json);
         }
         else if (auto * function_cast_time_as_json = dynamic_cast<FunctionCastTimeAsJson *>(function_impl);
                  function_cast_time_as_json)
@@ -521,6 +519,26 @@ String DAGExpressionAnalyzerHelper::buildGroupingFunction(
     return result_name;
 }
 
+String DAGExpressionAnalyzerHelper::buildLocalMatchAgainstBoolean(
+    DAGExpressionAnalyzer * analyzer,
+    const tipb::Expr & expr,
+    const ExpressionActionsPtr & actions)
+{
+    const String & func_name = getFunctionName(expr);
+    Names argument_names;
+    for (const auto & child : expr.children())
+    {
+        String name = analyzer->getActions(child, actions);
+        argument_names.push_back(name);
+    }
+    // Expr.val carries Local MATCH metadata, not an SQL argument. Adapt it
+    // to the runtime function's required final constant argument. Keeping it
+    // in argument_names also distinguishes actions with different metadata.
+    const auto metadata_expr = constructStringLiteralTiExpr(expr.val());
+    argument_names.push_back(analyzer->getActions(metadata_expr, actions));
+    return analyzer->applyFunction(func_name, argument_names, actions, getCollatorFromExpr(expr));
+}
+
 String DAGExpressionAnalyzerHelper::buildDefaultFunction(
     DAGExpressionAnalyzer * analyzer,
     const tipb::Expr & expr,
@@ -584,6 +602,7 @@ DAGExpressionAnalyzerHelper::FunctionBuilderMap DAGExpressionAnalyzerHelper::fun
      {"regexp", DAGExpressionAnalyzerHelper::buildRegexpFunction},
      {"replaceRegexpAll", DAGExpressionAnalyzerHelper::buildRegexpFunction},
      {"tidbRound", DAGExpressionAnalyzerHelper::buildRoundFunction},
-     {"grouping", DAGExpressionAnalyzerHelper::buildGroupingFunction}});
+     {"grouping", DAGExpressionAnalyzerHelper::buildGroupingFunction},
+     {"local_match_against_boolean", DAGExpressionAnalyzerHelper::buildLocalMatchAgainstBoolean}});
 
 } // namespace DB

@@ -15,6 +15,7 @@
 #include <Common/CPUAffinityManager.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/MemoryTracker.h>
 #include <Common/ThreadFactory.h>
 #include <Common/ThreadManager.h>
 #include <Common/ThresholdUtils.h>
@@ -138,6 +139,9 @@ MPPTask::MPPTask(const mpp::TaskMeta & meta_, const ContextPtr & context_)
     , mpp_task_statistics(id, meta.address())
 {
     assert(manager != nullptr);
+    // Publish the cancellation source before the task can be aborted. Executor
+    // construction can already be waiting in a Columnar RPC.
+    context->setCancellationSource(cancellation);
     current_memory_tracker = nullptr;
     mpp_task_monitor_helper.initAndAddself(manager, id.toString());
 }
@@ -147,6 +151,16 @@ void MPPTask::initForTest()
     dag_context = std::make_unique<DAGContext>(100);
     context->setDAGContext(dag_context.get());
     schedule_entry.setNeededThreads(10);
+}
+
+String MPPTask::dumpExecutionState()
+{
+    auto executor = query_executor_holder.tryGet();
+    return fmt::format(
+        "mpp_task={} status={} {}",
+        id.toString(),
+        magic_enum::enum_name(status.load()),
+        executor ? (*executor)->dumpActiveTasks() : "executor not initialized");
 }
 
 MPPTask::~MPPTask()
@@ -199,20 +213,68 @@ void MPPTask::abortQueryExecutor()
 // or the CTESource will hang
 void MPPTask::abortCTE(const String & message)
 {
-    if (this->has_cte_sink.load())
+    std::vector<CTEPublication> publications;
     {
-        this->dag_context->getCTESink()->notifyCancel<false>(message);
-        this->context->getCTEManager()->releaseCTE(this->dag_context->getQueryIDAndCTEIDForSink());
+        std::lock_guard lock(cte_mtx);
+        if (cte_aborted)
+            return;
+        cte_aborted = true;
+        cte_abort_message = message;
+        publications.swap(cte_publications);
     }
+    if (publications.empty())
+        return;
 
-    if (this->has_cte_source.load())
+    const auto sink = dag_context->getCTESink();
+    const auto sink_key = dag_context->getQueryIDAndCTEIDForSink();
+    const auto sources = dag_context->getCTESource();
+    for (const auto & publication : publications)
     {
-        for (auto & p : this->dag_context->getCTESource())
+        if (publication.is_sink)
         {
-            p.second->notifyCancel<false>(message);
-            this->context->getCTEManager()->releaseCTE(this->dag_context->getQueryIDAndCTEIDForSource(p.first));
+            if (sink)
+            {
+                sink->notifyCancel<false>(message);
+                context->getCTEManager()->releaseCTE(sink_key);
+            }
+            continue;
+        }
+
+        auto iter = sources.find(publication.cte_id);
+        if (iter != sources.end())
+        {
+            iter->second->notifyCancel<false>(message);
+            context->getCTEManager()->releaseCTE(dag_context->getQueryIDAndCTEIDForSource(publication.cte_id));
         }
     }
+}
+
+void MPPTask::reserveCTEPublication()
+{
+    std::lock_guard lock(cte_mtx);
+    cte_publications.reserve(cte_publications.size() + 1);
+}
+
+void MPPTask::publishCTE(bool is_sink, size_t cte_id, const std::shared_ptr<CTE> & cte)
+{
+    String abort_message;
+    {
+        std::lock_guard lock(cte_mtx);
+        if (!cte_aborted)
+        {
+            // Capacity is reserved before the CTE is exposed, so recording the publication
+            // cannot throw and leave an unreleased CTE behind.
+            cte_publications.push_back(CTEPublication{is_sink, cte_id});
+            return;
+        }
+        abort_message = cte_abort_message;
+    }
+
+    // The task was aborted while this CTE was being published, so abortCTE() could not see
+    // it. Notify and release it here instead, which keeps the cleanup exactly-once.
+    cte->notifyCancel<false>(abort_message);
+    context->getCTEManager()->releaseCTE(
+        is_sink ? dag_context->getQueryIDAndCTEIDForSink() : dag_context->getQueryIDAndCTEIDForSource(cte_id));
 }
 
 void MPPTask::finishWrite()
@@ -246,9 +308,14 @@ void MPPTask::run()
 
 void MPPTask::registerTunnels(const mpp::DispatchTaskRequest & task_request)
 {
+    const auto & exchange_sender = dag_context->dag_request.rootExecutor().exchange_sender();
+    if (exchange_sender.encoded_task_meta_size() == 0)
+        throw TiFlashException(
+            Errors::Coprocessor::BadRequest,
+            "ExchangeSender must contain at least one encoded task meta");
+
     auto tunnel_set_local = std::make_shared<MPPTunnelSet>(log->identifier());
     std::chrono::seconds timeout(task_request.timeout());
-    const auto & exchange_sender = dag_context->dag_request.rootExecutor().exchange_sender();
     size_t tunnel_queue_memory_bound = getAverageThreshold(
         context->getSettingsRef().max_buffered_bytes_in_executor,
         exchange_sender.encoded_task_meta_size());
@@ -310,11 +377,11 @@ void MPPTask::registerCTESink()
         dag_context->dag_request.rootExecutor().has_cte_sink(),
         "Task should has either exchange sender or cte sink");
 
-    this->has_cte_sink.store(true);
     const auto & cte_sink = dag_context->dag_request.rootExecutor().cte_sink();
     String query_id_and_cte_id
         = fmt::format("{}_{}", context->getDAGContext()->getMPPTaskId().getQueryID(), cte_sink.cte_id());
     context->getDAGContext()->setQueryIDAndCTEIDForSink(query_id_and_cte_id);
+    reserveCTEPublication();
     auto cte = context->getCTEManager()->getOrCreateCTE(
         query_id_and_cte_id,
         context->getMaxStreams(),
@@ -322,6 +389,10 @@ void MPPTask::registerCTESink()
         cte_sink.cte_source_num());
     cte->registerSink();
     context->getDAGContext()->setCTESink(cte);
+    this->has_cte_sink.store(true);
+    // Publish only after the CTE sink is fully initialized, so that a cancellation between
+    // setCTESink() and this point is detected by publishCTE() instead of being missed.
+    publishCTE(true, 0, cte);
 }
 
 bool MPPTask::initExchangeReceivers()
@@ -389,17 +460,20 @@ void MPPTask::initCTESources()
     dag_context->dag_request.traverse([&](const tipb::Executor & executor) {
         if (executor.tp() == tipb::ExecType::TypeCTESource)
         {
-            this->has_cte_source.store(true);
             const auto & cte_source = executor.cte_source();
             String query_id_and_cte_id
                 = fmt::format("{}_{}", context->getDAGContext()->getMPPTaskId().getQueryID(), cte_source.cte_id());
             context->getDAGContext()->addQueryIDAndCTEIDForSource(cte_source.cte_id(), query_id_and_cte_id);
+            reserveCTEPublication();
             auto cte = context->getCTEManager()->getOrCreateCTE(
                 query_id_and_cte_id,
                 context->getMaxStreams(),
                 cte_source.cte_sink_num(),
                 cte_source.cte_source_num());
             context->getDAGContext()->addCTESource(cte_source.cte_id(), cte);
+            // Publish only after the CTE source is fully initialized, so that a cancellation
+            // between addCTESource() and this point is detected by publishCTE().
+            publishCTE(false, cte_source.cte_id(), cte);
         }
         return true;
     });
@@ -418,7 +492,14 @@ std::pair<MPPTunnelPtr, String> MPPTask::getTunnel(const ::mpp::EstablishMPPConn
     }
 
     MPPTaskId receiver_id(request->receiver_meta());
-    RUNTIME_ASSERT(tunnel_set != nullptr, log, "mpp task without tunnel set");
+    if (unlikely(tunnel_set == nullptr))
+    {
+        auto err_msg = fmt::format(
+            "can't find tunnel ({} + {}) because the task has no tunnel set",
+            request->sender_meta().task_id(),
+            request->receiver_meta().task_id());
+        return {nullptr, err_msg};
+    }
     auto tunnel_ptr = tunnel_set->getTunnelByReceiverTaskId(receiver_id);
     if (tunnel_ptr == nullptr)
     {
@@ -625,13 +706,11 @@ void MPPTask::runImpl()
         GET_METRIC(tiflash_coprocessor_request_duration_seconds, type_run_mpp_task).Observe(stopwatch.elapsedSeconds());
     });
 
-    // set cancellation hook
-    context->setCancellationHook([this] { return is_cancelled.load(); });
-
     String err_msg;
     try
     {
         LOG_DEBUG(log, "task starts preprocessing");
+        columnar_rss_admission.check("MPP preprocessing");
         preprocess();
         auto time_cost_in_preprocess_ns = stopwatch.elapsed();
         auto time_cost_in_preprocess_ms = time_cost_in_preprocess_ns / MILLISECOND_TO_NANO;
@@ -917,7 +996,7 @@ void MPPTask::abort(const String & message, AbortType abort_type)
             break;
         }
     }
-    is_cancelled = true;
+    cancellation->cancel();
 }
 
 bool MPPTask::switchStatus(TaskStatus from, TaskStatus to)

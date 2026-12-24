@@ -128,7 +128,7 @@ try
     ASSERT_COLUMN_EQ(res, output_col);
 
     /// Limit string length
-    context->getDAGContext()->addFlag(TiDBSQLFlags::IGNORE_TRUNCATE);
+    context->getDAGContext()->addFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING);
     str_col = ColumnString::create();
     str_col->insertData(reinterpret_cast<const char *>(bj2), sizeof(bj2) / sizeof(UInt8));
     str_col->insertData("", 0);

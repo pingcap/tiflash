@@ -122,11 +122,14 @@ enum class SchemaActionType : Int8
     ActionAlterMaterializedViewRefresh = 89,
     ActionAlterMaterializedViewLogPurge = 90,
     ActionAlterMaterializedViewAttributes = 91,
+    ActionMViewRefreshOutOfPlaceCutover = 92,
+    ActionCreateMaterializedViewShadow = 93,
+    ActionDropMaterializedViewShadow = 94,
 
     // If we support new type from TiDB.
     // MaxRecognizedType also needs to be changed.
     // It should always be equal to the maximum supported type + 1
-    MaxRecognizedType = 92,
+    MaxRecognizedType = 95,
 };
 
 struct AffectedOption
@@ -166,10 +169,13 @@ struct SchemaGetter
 
     LoggerPtr log;
 
+    const UInt64 read_tso;
+
     SchemaGetter(pingcap::kv::Cluster * cluster_, UInt64 tso_, KeyspaceID keyspace_id_)
         : snap(keyspace_id_, cluster_, tso_)
         , keyspace_id(keyspace_id_)
         , log(Logger::get())
+        , read_tso(tso_)
     {}
 
     Int64 getVersion();

@@ -249,7 +249,7 @@ private:
     using WeightType = T;
     using CharType = T;
 
-    static inline CharType decodeChar(const char * s, size_t & offset);
+    static inline CharType decodeChar(const char * s, size_t & offset, size_t length);
 
     static inline WeightType weight(CharType c) { return c; }
 
@@ -331,7 +331,7 @@ private:
     template <bool need_len, bool need_trim>
     StringRef convertImpl(const char * s, size_t length, std::string & container, std::vector<size_t> * lens) const;
 
-    static inline CharType decodeChar(const char * s, size_t & offset);
+    static inline CharType decodeChar(const char * s, size_t & offset, size_t length);
 
     static inline void writeResult(uint64_t & w, std::string & container, size_t & total_size)
     {
@@ -345,7 +345,13 @@ private:
 
     static inline bool regexEq(CharType a, CharType b) { return T::regexEq(a, b); }
 
-    static inline void weight(uint64_t & first, uint64_t & second, size_t & offset, size_t length, const char * s);
+    // Keep UTF-8 decoding in the caller's character loop.
+    ALWAYS_INLINE static inline void weight(
+        uint64_t & first,
+        uint64_t & second,
+        size_t & offset,
+        size_t length,
+        const char * s);
 
     static inline std::string_view preprocess(const char * s, size_t length);
     friend class Pattern<UCACICollator>;
@@ -397,7 +403,7 @@ private:
     template <bool need_len, bool need_trim>
     StringRef convertImpl(const char * s, size_t length, std::string & container, std::vector<size_t> * lens) const;
 
-    static inline CharType decodeChar(const char * s, size_t & offset);
+    static inline CharType decodeChar(const char * s, size_t & offset, size_t length);
 
     static inline WeightType weight(CharType c)
     {

@@ -23,9 +23,12 @@
 #endif
 
 #include <Common/Config/ConfigProcessor.h>
+#include <Common/MemoryTracker.h>
+#include <Common/TiFlashException.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/Quota.h>
 #include <Poco/Logger.h>
+#include <Server/ServerInfo.h>
 #include <Server/StorageConfigParser.h>
 #include <Storages/DeltaMerge/DeltaMergeStore.h>
 #include <Storages/DeltaMerge/StoragePool/GlobalStoragePool.h>
@@ -39,6 +42,8 @@
 #include <Storages/PathPool.h>
 #include <TestUtils/ConfigTestUtils.h>
 #include <TestUtils/TiFlashTestBasic.h>
+
+#include <ext/scope_guard.h>
 
 namespace DB
 {
@@ -66,7 +71,7 @@ TEST_F(UsersConfigParserTest, ParseConfigs)
 try
 {
     Strings tests = {
-        // case for original user settings
+        // case for legacy users.* settings (ignored except profiles/quotas)
         R"(
 [users]
 [users.default]
@@ -138,7 +143,7 @@ dt_enable_rough_set_filter = false
             // Ensure "default" user can build connection
             Poco::Net::SocketAddress addr(t_addr);
 
-            // `setUser` will check user, password, address, update settings and quota for current user
+            // `setUser` resolves the user (password/network ACLs are not enforced), updates settings and quota
             ASSERT_NO_THROW(ctx.setUser("default", "", addr, ""));
             const auto & settings = ctx.getSettingsRef();
             if (i == 2)
@@ -149,10 +154,6 @@ dt_enable_rough_set_filter = false
             QuotaForIntervals * quota_raw_ptr = nullptr;
             ASSERT_NO_THROW(quota_raw_ptr = &ctx.getQuota(););
             ASSERT_NE(quota_raw_ptr, nullptr);
-
-            // Won't block by database access right check
-            ASSERT_NO_THROW(ctx.checkDatabaseAccessRights("system"));
-            ASSERT_NO_THROW(ctx.checkDatabaseAccessRights("test"));
         }
     }
 }
@@ -591,6 +592,84 @@ dt_read_stable_only = true
     validate_bool_config(test_config, "true", true, false);
 
     global_ctx.setSettings(origin_settings);
+}
+CATCH
+
+TEST(ColumnarRssAdmissionConfigTest, ReloadColumnarRssAdmission)
+try
+{
+    constexpr UInt64 GiB = 1024ULL * 1024 * 1024;
+    auto context = Context::createGlobal(
+        Context::ApplicationType::LOCAL,
+        DisaggOptions{.mode = DisaggregatedMode::Compute, .use_columnar = true});
+    SCOPE_EXIT({ columnar_rss_admission.configure(0, 0); });
+    ServerInfo server_info;
+    server_info.memory_info.capacity = 100 * GiB;
+    context->setServerInfo(server_info);
+
+    // Start with 40 GiB limit and 1 GiB tolerance; 45 GiB effective RSS closes admission.
+    context->setUsersConfig(loadConfigFromString(R"(
+[profiles]
+[profiles.default]
+max_memory_usage_for_all_queries = 42949672960
+bytes_that_rss_larger_than_limit = 1073741824
+)"));
+    columnar_rss_admission.update(45 * GiB, 0);
+    ASSERT_TRUE(columnar_rss_admission.isBlocked());
+    EXPECT_THROW(columnar_rss_admission.check("MPP preprocessing"), TiFlashException);
+
+    const auto previous_config = context->getUsersConfig();
+    const auto invalid_config = loadConfigFromString(R"(
+[profiles.default]
+max_memory_usage_for_all_queries = 1.5
+)");
+    EXPECT_THROW(context->setUsersConfig(invalid_config), DB::Exception);
+    EXPECT_EQ(context->getUsersConfig().get(), previous_config.get());
+    columnar_rss_admission.update(45 * GiB, 0);
+    EXPECT_TRUE(columnar_rss_admission.isBlocked());
+
+    // Reload raises limit to 50 GiB while effective RSS remains steady at 45 GiB.
+    context->setUsersConfig(loadConfigFromString(R"(
+[profiles]
+[profiles.default]
+max_memory_usage_for_all_queries = 53687091200
+bytes_that_rss_larger_than_limit = 1073741824
+)"));
+    columnar_rss_admission.update(45 * GiB, 0);
+    ASSERT_FALSE(columnar_rss_admission.isBlocked());
+    EXPECT_NO_THROW(columnar_rss_admission.check("MPP preprocessing"));
+
+    // Reload fractional limit (0.4 * 100 GiB = 40 GiB) re-blocks at 45 GiB.
+    context->setUsersConfig(loadConfigFromString(R"(
+[profiles]
+[profiles.default]
+max_memory_usage_for_all_queries = 0.4
+bytes_that_rss_larger_than_limit = 1073741824
+)"));
+    columnar_rss_admission.update(45 * GiB, 0);
+    ASSERT_TRUE(columnar_rss_admission.isBlocked());
+
+    // Reload disables admission (limit = 0) and admits work immediately.
+    context->setUsersConfig(loadConfigFromString(R"(
+[profiles]
+[profiles.default]
+max_memory_usage_for_all_queries = 0
+bytes_that_rss_larger_than_limit = 1073741824
+)"));
+    columnar_rss_admission.update(45 * GiB, 0);
+    ASSERT_FALSE(columnar_rss_admission.isBlocked());
+    EXPECT_NO_THROW(columnar_rss_admission.check("MPP preprocessing"));
+
+    // Reload re-enables admission from 0 and rejects on the next sample.
+    context->setUsersConfig(loadConfigFromString(R"(
+[profiles]
+[profiles.default]
+max_memory_usage_for_all_queries = 0.4
+bytes_that_rss_larger_than_limit = 1073741824
+)"));
+    columnar_rss_admission.update(45 * GiB, 0);
+    ASSERT_TRUE(columnar_rss_admission.isBlocked());
+    EXPECT_THROW(columnar_rss_admission.check("MPP preprocessing"), TiFlashException);
 }
 CATCH
 } // namespace tests
