@@ -33,7 +33,8 @@ enum class RedactMode
 class Redact
 {
 public:
-    static void setRedactLog(RedactMode v);
+    // Returns true if the process-wide redact mode actually changed.
+    static bool setRedactLog(RedactMode v);
 
     static std::string handleToDebugString(int64_t handle);
     static std::string keyToDebugString(const char * key, size_t size);
