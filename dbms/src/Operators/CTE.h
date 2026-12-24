@@ -169,7 +169,11 @@ public:
         }
     }
 
-    LoggerPtr getLog() const { return this->partition_config->log; }
+    LoggerPtr getLog() const
+    {
+        RUNTIME_CHECK(this->partition_config != nullptr);
+        return this->partition_config->log;
+    }
 
     void checkSourceConcurrency(size_t concurrency) const
     {
