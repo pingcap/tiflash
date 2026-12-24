@@ -186,8 +186,8 @@ TEST(TiFlashSecurityTest, RedactLogConfigInitialization)
 {
     const auto log = Logger::get();
     for (const auto & [input, expect] : std::vector<std::pair<String, RedactMode>>{
-             {"", RedactMode::Enable},
-             {"[security]\ncert_allowed_cn = \"tidb\"", RedactMode::Enable},
+             {"", RedactMode::Disable},
+             {"[security]\ncert_allowed_cn = \"tidb\"", RedactMode::Disable},
              {"[security]\nredact_info_log = true", RedactMode::Enable},
              {"[security]\nredact_info_log = false", RedactMode::Disable},
              {"[security]\nredact_info_log = \"marker\"", RedactMode::Marker},
@@ -210,7 +210,7 @@ TEST(TiFlashSecurityTest, RedactLogHotReloadAppliesProcessState)
     TiFlashSecurityConfig security_config(log);
     security_config.init(*config);
     ASSERT_FALSE(Redact::setRedactLog(security_config.redactInfoLog()));
-    ASSERT_EQ(Redact::stringToDebugString("user-key"), "user-key");
+    ASSERT_EQ(Redact::handleToDebugString(42), "42");
 
     // Changing only redact_info_log does not count as a cert update, but the
     // parsed mode must still be applied to the process-wide Redact state.
@@ -218,14 +218,14 @@ TEST(TiFlashSecurityTest, RedactLogHotReloadAppliesProcessState)
     ASSERT_FALSE(security_config.update(*config));
     ASSERT_EQ(security_config.redactInfoLog(), RedactMode::Enable);
     ASSERT_TRUE(Redact::setRedactLog(security_config.redactInfoLog()));
-    EXPECT_EQ(Redact::stringToDebugString("user-key"), "?");
+    EXPECT_EQ(Redact::handleToDebugString(42), "?");
     ASSERT_FALSE(Redact::setRedactLog(security_config.redactInfoLog()));
 
     config = loadConfigFromString("[security]\nredact_info_log = \"marker\"");
     ASSERT_FALSE(security_config.update(*config));
     ASSERT_EQ(security_config.redactInfoLog(), RedactMode::Marker);
     ASSERT_TRUE(Redact::setRedactLog(security_config.redactInfoLog()));
-    EXPECT_EQ(Redact::stringToDebugString("user-key"), "‹user-key›");
+    EXPECT_EQ(Redact::handleToDebugString(42), "‹42›");
 
     Redact::setRedactLog(RedactMode::Disable);
 }

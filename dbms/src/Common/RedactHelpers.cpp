@@ -29,10 +29,13 @@ bool Redact::setRedactLog(RedactMode v)
     {
     case RedactMode::Enable:
         pingcap::Redact::setRedactLog(pingcap::RedactMode::Enable);
+        break;
     case RedactMode::Disable:
         pingcap::Redact::setRedactLog(pingcap::RedactMode::Disable);
+        break;
     case RedactMode::Marker:
         pingcap::Redact::setRedactLog(pingcap::RedactMode::Marker);
+        break;
     }
     // Only return the process wide RedactMode is changed, ignoring the pingcap::Redact::setRedactLog return value.
     return Redact::REDACT_LOG.exchange(v, std::memory_order_relaxed) != v;
