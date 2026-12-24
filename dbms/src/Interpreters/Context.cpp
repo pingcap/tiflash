@@ -658,24 +658,15 @@ Poco::Util::AbstractConfiguration & Context::getConfigRef() const
     return shared->config ? *shared->config : Poco::Util::Application::instance().config();
 }
 
-static void validateNGramBloomProfile(const Poco::Util::AbstractConfiguration & config, const String & profile)
-{
-    const auto budget = profile + ".dt_ngram_bloom_max_pack_input_bytes";
-    const auto hashes = profile + ".dt_ngram_bloom_hash_count";
-    if (config.has(budget))
-        SettingNGramBloomUInt64<false>{}.set(config.getString(budget));
-    if (config.has(hashes))
-        SettingNGramBloomUInt64<true>{}.set(config.getString(hashes));
-}
-
 void Context::setUsersConfig(const ConfigurationPtr & config)
 {
-    // The user reloader can read the same file independently of the main reloader.
-    // Reject a bad profile before a new connection can pick it up.
-    Poco::Util::AbstractConfiguration::Keys profiles;
-    config->keys("profiles", profiles);
-    for (const auto & profile : profiles)
-        validateNGramBloomProfile(*config, "profiles." + profile);
+    // The user config reloads independently. Validate the default profile before new connections can use it.
+    constexpr auto budget = "profiles.default.dt_ngram_bloom_max_pack_input_bytes";
+    constexpr auto hashes = "profiles.default.dt_ngram_bloom_hash_count";
+    if (config->has(budget))
+        SettingNGramBloomUInt64<false>{}.set(config->getString(budget));
+    if (config->has(hashes))
+        SettingNGramBloomUInt64<true>{}.set(config->getString(hashes));
 
     auto lock = getLock();
     auto candidate = config;

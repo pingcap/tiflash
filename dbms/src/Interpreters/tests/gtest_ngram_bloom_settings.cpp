@@ -78,6 +78,22 @@ TEST(NGramBloomSettings, StrictUInt64)
     EXPECT_EQ(settings.dt_ngram_bloom_hash_count.get(), 3u);
 }
 
+TEST(NGramBloomSettings, IgnoreInvalidSettingsInUnusedProfile)
+{
+    auto context = Context::createGlobal(Context::ApplicationType::LOCAL);
+    const auto config = loadConfigFromString(R"(
+[profiles.default]
+dt_ngram_bloom_hash_count = 3
+[profiles.unused]
+dt_ngram_bloom_hash_count = 8
+dt_ngram_bloom_max_pack_input_bytes = -1
+)");
+
+    ASSERT_NO_THROW(context->setUsersConfig(config));
+    context->setDefaultProfiles();
+    EXPECT_EQ(context->getSettingsRef().dt_ngram_bloom_hash_count.get(), 3u);
+}
+
 TEST(NGramBloomSettings, ProfileAndWriterReload)
 {
     auto config = [](const String & bytes, const String & count) {
