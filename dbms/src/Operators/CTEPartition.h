@@ -168,7 +168,7 @@ struct CTEPartition
     {
         for (const auto & block : this->tmp_blocks)
         {
-            this->memory_usage.fetch_add(block.bytes());
+            this->memory_usage.fetch_add(block.estimateBytesForSpill());
             this->blocks.push_back(BlockWithCounter(block, static_cast<Int16>(this->expected_source_num)));
         }
         tmp_blocks.clear();
@@ -185,6 +185,8 @@ struct CTEPartition
 
     std::unique_ptr<std::mutex> mu;
     std::vector<BlockWithCounter> blocks;
+    // Maps each CTE reader ID to the logical index of the next block to read in this partition.
+    // The index counts from the start of the partition, including blocks already spilled or released.
     std::unordered_map<size_t, size_t> fetch_block_idxs;
     std::unique_ptr<PipeConditionVariable> pipe_cv;
 

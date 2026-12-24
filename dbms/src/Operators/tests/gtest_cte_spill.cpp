@@ -53,7 +53,6 @@ constexpr size_t MAX_BLOCK_ROW_NUM = 10;
 constexpr size_t PARTITION_NUM = 3;
 constexpr size_t EXPECTED_SINK_NUM = 2;
 constexpr size_t EXPECTED_SOURCE_NUM = 2;
-constexpr size_t BLOCK_BYTES = MAX_BLOCK_ROW_NUM * sizeof(Int32);
 const String QUERY_ID_AND_CTE_ID = "cte_spill_test";
 
 class TestCTESpill : public testing::Test
@@ -259,6 +258,9 @@ try
             ASSERT_EQ(partition->tryGetBlock(reader_id, block), CTEOpStatus::OK);
         }
     }
+    ASSERT_EQ(
+        partition->memory_usage.load(),
+        sink_blocks[2].estimateBytesForSpill() + sink_blocks[3].estimateBytesForSpill());
 
     partition->status = CTEPartitionStatus::NEED_SPILL;
     ASSERT_EQ(partition->spillBlocks(), CTEOpStatus::OK);
@@ -378,7 +380,8 @@ try
     CTEManager manager;
     // Each partition spills whenever it accumulates two blocks. Five blocks are
     // sent to every partition, so every partition has both disk and memory data.
-    auto cte = createCTE(manager, PARTITION_NUM * BLOCK_BYTES * 2, sink_blocks.front().cloneEmpty());
+    const auto block_bytes = sink_blocks.front().estimateBytesForSpill();
+    auto cte = createCTE(manager, PARTITION_NUM * block_bytes * 2, sink_blocks.front().cloneEmpty());
     auto readers = createReaders(manager, cte);
 
     ASSERT_ANY_THROW(cte->getCTEReaderID());
@@ -417,7 +420,8 @@ try
     auto sink_blocks = generateSpillTestBlocks(0, row_num);
 
     CTEManager manager;
-    auto cte = createCTE(manager, PARTITION_NUM * BLOCK_BYTES * 2, sink_blocks.front().cloneEmpty());
+    const auto block_bytes = sink_blocks.front().estimateBytesForSpill();
+    auto cte = createCTE(manager, PARTITION_NUM * block_bytes * 2, sink_blocks.front().cloneEmpty());
 
     PipelineExecutorContext exec_context;
     CTESinkOp sink(exec_context, "cte_spill_test", cte, /*id=*/0);
@@ -442,7 +446,8 @@ try
     auto sink_blocks = generateSpillTestBlocks(0, row_num);
 
     CTEManager manager;
-    auto cte = createCTE(manager, PARTITION_NUM * BLOCK_BYTES, sink_blocks.front().cloneEmpty());
+    const auto block_bytes = sink_blocks.front().estimateBytesForSpill();
+    auto cte = createCTE(manager, PARTITION_NUM * block_bytes, sink_blocks.front().cloneEmpty());
     auto readers = createReaders(manager, cte);
     for (size_t i = 0; i < EXPECTED_SINK_NUM; ++i)
         cte->registerSink();
@@ -463,7 +468,7 @@ try
 
     const auto & partition = cte->getPartitionForTest(/*partition_idx=*/0);
     ASSERT_TRUE(partition->tmp_blocks.empty());
-    ASSERT_EQ(partition->memory_usage.load(), sink_blocks[1].bytes());
+    ASSERT_EQ(partition->memory_usage.load(), sink_blocks[1].estimateBytesForSpill());
 
     ASSERT_EQ(cte->pushBlock<true>(/*partition_id=*/0, sink_blocks[2]), CTEOpStatus::NEED_SPILL);
 
@@ -493,7 +498,8 @@ try
 
     CTEManager manager;
     // Four blocks per partition reach the threshold.
-    auto cte = createCTE(manager, PARTITION_NUM * BLOCK_BYTES * 4, sink_blocks.front().front().cloneEmpty());
+    const auto block_bytes = sink_blocks.front().front().estimateBytesForSpill();
+    auto cte = createCTE(manager, PARTITION_NUM * block_bytes * 4, sink_blocks.front().front().cloneEmpty());
     auto readers = createReaders(manager, cte);
 
     ASSERT_ANY_THROW(cte->getCTEReaderID());

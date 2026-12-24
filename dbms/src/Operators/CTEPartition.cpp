@@ -58,7 +58,7 @@ CTEOpStatus CTEPartition::tryGetBlock(size_t cte_reader_id, Block & block)
 
     if ((--this->blocks[idx].counter) == 0)
     {
-        this->memory_usage.fetch_sub(this->blocks[idx].block.bytes());
+        this->memory_usage.fetch_sub(this->blocks[idx].block.estimateBytesForSpill());
         this->blocks[idx].block.clear();
     }
 
@@ -88,7 +88,7 @@ CTEOpStatus CTEPartition::pushBlock(const Block & block)
     // Blocked in cpu pool is very bad.
     std::lock_guard<std::mutex> lock(*(this->mu));
 
-    this->memory_usage.fetch_add(block.bytes());
+    this->memory_usage.fetch_add(block.estimateBytesForSpill());
     this->blocks.push_back(BlockWithCounter(block, static_cast<Int16>(this->expected_source_num)));
     if constexpr (for_test)
     {

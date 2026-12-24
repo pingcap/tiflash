@@ -14,6 +14,7 @@
 
 #include <Common/Exception.h>
 #include <Common/Logger.h>
+#include <Common/ThresholdUtils.h>
 #include <Interpreters/Context.h>
 #include <Operators/CTE.h>
 
@@ -62,7 +63,7 @@ void CTE::initCTESpillContextAndPartitionConfig(
         = std::make_shared<CTESpillContext>(operator_spill_threshold, query_id_and_cte_id, this->partitions);
 
     this->partition_config = std::make_shared<CTEPartitionSharedConfig>(
-        operator_spill_threshold == 0 ? 0 : operator_spill_threshold / this->partition_num,
+        getAverageThreshold(operator_spill_threshold, this->partition_num),
         spill_config,
         spill_block_schema,
         query_id_and_cte_id,
