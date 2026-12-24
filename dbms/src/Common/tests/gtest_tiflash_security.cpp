@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Common/Exception.h>
+#include <Common/RedactHelpers.h>
 #include <Common/TiFlashSecurity.h>
 #include <Poco/File.h>
 #include <Poco/FileStream.h>
@@ -179,6 +180,54 @@ TEST(TiFlashSecurityTest, RedactLogConfig)
     {
         EXPECT_EQ(TiFlashSecurityConfig::parseRedactLog(input), expect);
     }
+}
+
+TEST(TiFlashSecurityTest, RedactLogConfigInitialization)
+{
+    const auto log = Logger::get();
+    for (const auto & [input, expect] : std::vector<std::pair<String, RedactMode>>{
+             {"", RedactMode::Disable},
+             {"[security]\ncert_allowed_cn = \"tidb\"", RedactMode::Disable},
+             {"[security]\nredact_info_log = true", RedactMode::Enable},
+             {"[security]\nredact_info_log = false", RedactMode::Disable},
+             {"[security]\nredact_info_log = \"marker\"", RedactMode::Marker},
+         })
+    {
+        SCOPED_TRACE(input);
+        auto config = loadConfigFromString(input);
+        TiFlashSecurityConfig security_config(log);
+        security_config.init(*config);
+        EXPECT_EQ(security_config.redactInfoLog(), expect);
+    }
+}
+
+TEST(TiFlashSecurityTest, RedactLogHotReloadAppliesProcessState)
+{
+    const auto log = Logger::get();
+    Redact::setRedactLog(RedactMode::Disable);
+
+    auto config = loadConfigFromString("[security]\nredact_info_log = false");
+    TiFlashSecurityConfig security_config(log);
+    security_config.init(*config);
+    ASSERT_FALSE(Redact::setRedactLog(security_config.redactInfoLog()));
+    ASSERT_EQ(Redact::handleToDebugString(42), "42");
+
+    // Changing only redact_info_log does not count as a cert update, but the
+    // parsed mode must still be applied to the process-wide Redact state.
+    config = loadConfigFromString("[security]\nredact_info_log = true");
+    ASSERT_FALSE(security_config.update(*config));
+    ASSERT_EQ(security_config.redactInfoLog(), RedactMode::Enable);
+    ASSERT_TRUE(Redact::setRedactLog(security_config.redactInfoLog()));
+    EXPECT_EQ(Redact::handleToDebugString(42), "?");
+    ASSERT_FALSE(Redact::setRedactLog(security_config.redactInfoLog()));
+
+    config = loadConfigFromString("[security]\nredact_info_log = \"marker\"");
+    ASSERT_FALSE(security_config.update(*config));
+    ASSERT_EQ(security_config.redactInfoLog(), RedactMode::Marker);
+    ASSERT_TRUE(Redact::setRedactLog(security_config.redactInfoLog()));
+    EXPECT_EQ(Redact::handleToDebugString(42), "‹42›");
+
+    Redact::setRedactLog(RedactMode::Disable);
 }
 
 TEST(TiFlashSecurityTest, Update)

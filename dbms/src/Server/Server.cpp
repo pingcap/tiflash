@@ -801,7 +801,11 @@ try
 
     /// ===== Paths related configuration initialized end ===== ///
     global_context->setSecurityConfig(config(), log);
-    Redact::setRedactLog(global_context->getSecurityConfig()->redactInfoLog());
+    {
+        auto redact_mode = global_context->getSecurityConfig()->redactInfoLog();
+        if (Redact::setRedactLog(redact_mode))
+            LOG_INFO(log, "redact_info_log is set to {}", magic_enum::enum_name(redact_mode));
+    }
 
     // Create directories for 'path' and for default database, if not exist.
     for (const String & candidate_path : all_normal_path)
@@ -1006,7 +1010,13 @@ try
             }
             {
                 // update TiFlashSecurity and related config in client for ssl certificate reload.
-                if (bool updated = global_context->getSecurityConfig()->update(*config); updated)
+                // `update` returns whether cert files changed. `redact_info_log` can change independently,
+                // so always push the parsed mode into the process-wide Redact state.
+                bool cert_updated = global_context->getSecurityConfig()->update(*config);
+                auto redact_mode = global_context->getSecurityConfig()->redactInfoLog();
+                if (Redact::setRedactLog(redact_mode))
+                    LOG_INFO(log, "redact_info_log changed to {}", magic_enum::enum_name(redact_mode));
+                if (cert_updated)
                 {
                     auto raft_config = TiFlashRaftConfig::parseSettings(*config, log);
                     auto cluster_config
