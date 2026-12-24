@@ -21,6 +21,7 @@
 #include <Flash/Mpp/CTEManager.h>
 #include <IO/Encryption/MockKeyManager.h>
 #include <IO/FileProvider/FileProvider.h>
+#include <Interpreters/CTESpillContext.h>
 #include <Interpreters/Context.h>
 #include <Operators/CTE.h>
 #include <Operators/CTEPartition.h>
@@ -206,6 +207,22 @@ void assertBlockContainsRange(const Block & block, size_t start_i, size_t row_nu
 [[noreturn]] void throwUnexpectedStatus(CTEOpStatus status)
 {
     throw Exception(fmt::format("Unexpected CTEOpStatus: {}", static_cast<Int32>(status)));
+}
+
+TEST(CTESpillContextTest, AutoSpillRemainingBytes)
+{
+    constexpr Int64 partition_bytes = CTESpillContext::MIN_SPILL_THRESHOLD;
+    auto trigger_spill = [](Int64 requested_bytes) {
+        auto partition = std::make_shared<CTEPartition>(/*partition_id=*/0, /*expected_source_num=*/1);
+        partition->memory_usage.store(partition_bytes);
+        CTESpillContext spill_context(/*operator_spill_threshold=*/0, QUERY_ID_AND_CTE_ID, {partition});
+        spill_context.setAutoSpillMode();
+        return spill_context.triggerSpill(requested_bytes);
+    };
+
+    EXPECT_EQ(trigger_spill(partition_bytes - 1), 0);
+    EXPECT_EQ(trigger_spill(partition_bytes), 0);
+    EXPECT_EQ(trigger_spill(partition_bytes + 1), 1);
 }
 
 TEST_F(TestCTESpill, CTEPartitionSpillUsesStartBoundary)

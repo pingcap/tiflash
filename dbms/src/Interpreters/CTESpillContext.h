@@ -21,7 +21,6 @@
 #include <Operators/CTEPartition.h>
 
 #include <memory>
-#include <mutex>
 
 namespace DB
 {

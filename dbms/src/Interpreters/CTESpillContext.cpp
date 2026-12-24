@@ -47,9 +47,9 @@ Int64 CTESpillContext::triggerSpillImpl(Int64 expected_released_memories)
 
         partition->status = CTEPartitionStatus::NEED_SPILL;
 
-        expected_released_memories = std::max(expected_released_memories - memory_usage, 0);
-        if (expected_released_memories <= 0)
-            return expected_released_memories;
+        if (std::cmp_greater_equal(memory_usage, expected_released_memories))
+            return 0;
+        expected_released_memories -= static_cast<Int64>(memory_usage);
     }
     return expected_released_memories;
 }
