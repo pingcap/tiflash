@@ -77,7 +77,11 @@ private:
     cleanPreLockKeysImpl(const std::unordered_set<String> & lock_keys_to_clean);
 
     // return the s3 lock_key
-    String createS3Lock(const String & datafile_key, const S3::S3FilenameView & s3_file, UInt64 lock_store_id);
+    String createS3Lock(
+        const String & datafile_key,
+        const S3::S3FilenameView & s3_file,
+        UInt64 lock_store_id,
+        UInt64 upload_seq);
 
 private:
     std::mutex mtx_store_init;
