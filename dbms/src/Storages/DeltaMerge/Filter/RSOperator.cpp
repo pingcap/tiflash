@@ -44,7 +44,6 @@ RSOperatorPtr createGreaterEqual(const Attr & attr, const Field & value)        
 RSOperatorPtr createIn(const Attr & attr, const Fields & values)                { return std::make_shared<In>(attr, values); }
 RSOperatorPtr createLess(const Attr & attr, const Field & value)                { return std::make_shared<Less>(attr, value); }
 RSOperatorPtr createLessEqual(const Attr & attr, const Field & value)           { return std::make_shared<LessEqual>(attr, value); }
-RSOperatorPtr createLike(const Attr & attr, const Field & value)                { return std::make_shared<Like>(attr, value); }
 RSOperatorPtr createNot(const RSOperatorPtr & op)                               { return std::make_shared<Not>(op); }
 RSOperatorPtr createNotEqual(const Attr & attr, const Field & value)            { return std::make_shared<NotEqual>(attr, value); }
 RSOperatorPtr createOr(const RSOperators & children)                            { return std::make_shared<Or>(children); }
@@ -52,12 +51,18 @@ RSOperatorPtr createIsNull(const Attr & attr)                                   
 RSOperatorPtr createUnsupported(const String & reason)                          { return std::make_shared<Unsupported>(reason); }
 // clang-format on
 
+RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape, bool has_lower_utf8_input)
+{
+    return std::make_shared<Like>(attr, value, escape, has_lower_utf8_input);
+}
+
 RSOperatorPtr RSOperator::build(
     const std::unique_ptr<DAGQueryInfo> & dag_query,
     const TiDB::ColumnInfos & scan_column_infos,
     const ColumnDefines & table_column_defines,
     bool enable_rs_filter,
-    const LoggerPtr & tracing_logger)
+    const LoggerPtr & tracing_logger,
+    bool enable_ngram)
 {
     RUNTIME_CHECK(dag_query != nullptr);
     // build rough set operator
@@ -82,7 +87,8 @@ RSOperatorPtr RSOperator::build(
         *dag_query,
         scan_column_infos,
         std::move(create_attr_by_column_id),
-        tracing_logger);
+        tracing_logger,
+        enable_ngram);
     if (likely(rs_operator != DM::EMPTY_RS_OPERATOR))
         LOG_DEBUG(tracing_logger, "Rough set filter: {}", rs_operator->toDebugString());
 

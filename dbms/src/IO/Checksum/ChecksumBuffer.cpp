@@ -18,6 +18,44 @@ namespace DB
 {
 using namespace DB::Digest;
 
+namespace
+{
+template <typename Backend>
+void writeFrames(WriteBuffer & out, size_t frame_size, std::string_view data)
+{
+    ChecksumFrame<Backend> frame;
+    // Padding is part of the on-disk header, as in FramedChecksumWriteBuffer.
+    std::memset(&frame, 0, sizeof(frame));
+    while (!data.empty())
+    {
+        const auto size = std::min(frame_size, data.size());
+        frame.compute(data.data(), size);
+        out.write(reinterpret_cast<const char *>(&frame), sizeof(frame));
+        out.write(data.data(), size);
+        data.remove_prefix(size);
+    }
+}
+} // namespace
+
+void writeChecksumFrames(WriteBuffer & out, ChecksumAlgo algorithm, size_t frame_size, std::string_view data)
+{
+    RUNTIME_CHECK(frame_size > 0);
+    switch (algorithm)
+    {
+    case ChecksumAlgo::None:
+        return writeFrames<None>(out, frame_size, data);
+    case ChecksumAlgo::CRC32:
+        return writeFrames<CRC32>(out, frame_size, data);
+    case ChecksumAlgo::CRC64:
+        return writeFrames<CRC64>(out, frame_size, data);
+    case ChecksumAlgo::City128:
+        return writeFrames<City128>(out, frame_size, data);
+    case ChecksumAlgo::XXH3:
+        return writeFrames<XXH3>(out, frame_size, data);
+    }
+    throw TiFlashException("unrecognized checksum algorithm", Errors::Checksum::Internal);
+}
+
 template <typename Backend>
 off_t FramedChecksumReadBuffer<Backend>::doSeek(off_t offset, int whence)
 {

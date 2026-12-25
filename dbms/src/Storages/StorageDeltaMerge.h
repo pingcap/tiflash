@@ -32,7 +32,7 @@
 #include <Storages/IStorage.h>
 #include <Storages/KVStore/Decode/DecodingStorageSchemaSnapshot.h>
 #include <Storages/KVStore/StorageEngineType.h>
-#include <TiDB/Schema/TiDB_fwd.h>
+#include <TiDB/Schema/TiDB.h>
 
 #include <ext/shared_ptr_helper.h>
 
@@ -171,13 +171,20 @@ public:
         const String & database_name,
         const String & table_name,
         const Context & context,
-        UInt64 read_tso) override;
+        UInt64 read_tso,
+        bool from_history = false) override;
 
     void setTableInfo(const TiDB::TableInfo & table_info_) override { tidb_table_info = table_info_; }
 
     TiDB::StorageEngine engineType() const override { return TiDB::StorageEngine::DT; }
 
     const TiDB::TableInfo & getTableInfo() const override { return tidb_table_info; }
+
+    void alterNGramBloomColumns(
+        const TableLockHolder &,
+        const TiDB::TableInfo & table_info,
+        const Context & context,
+        UInt64 read_tso) override;
 
     void startup() override;
 
@@ -303,7 +310,10 @@ private:
     bool decoding_schema_changed = false;
     // internal epoch for `decoding_schema_snapshot`
     Int64 decoding_schema_epoch = 1;
-    UInt64 schema_read_tso = 0;
+    // An incomplete alter has no value. A committed schema without a known watermark has value zero.
+    std::optional<UInt64> schema_read_tso = 0;
+    // A configuration-only refresh may be newer than the local decoding schema.
+    UInt64 ngram_read_tso = 0;
 
     // avoid creating block every time when decoding row
     std::vector<BlockUPtr> cache_blocks;

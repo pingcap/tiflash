@@ -55,6 +55,15 @@ public:
     std::atomic<uint64_t> rs_pack_filter_all_null{0};
     std::atomic<uint64_t> rs_dmfile_read_with_all{0};
 
+    // Candidates and skips count packs once per file scan. Coverage is per column and probes are per predicate.
+    std::atomic<uint64_t> ngram_candidate_packs{0};
+    std::atomic<uint64_t> ngram_covered_packs{0};
+    std::atomic<uint64_t> ngram_read_bytes{0};
+    std::atomic<uint64_t> ngram_probes{0};
+    std::atomic<uint64_t> ngram_skipped_packs{0};
+    std::atomic<uint64_t> ngram_range_skips{0};
+    std::atomic<bool> ngram_disabled_by_setting{false};
+
     std::atomic<uint64_t> total_remote_region_num{0};
     std::atomic<uint64_t> total_local_region_num{0};
     std::atomic<uint64_t> num_stale_read{0};
@@ -246,6 +255,14 @@ public:
         rs_pack_filter_all += other.rs_pack_filter_all;
         rs_pack_filter_all_null += other.rs_pack_filter_all_null;
         rs_dmfile_read_with_all += other.rs_dmfile_read_with_all;
+        ngram_candidate_packs += other.ngram_candidate_packs;
+        ngram_covered_packs += other.ngram_covered_packs;
+        ngram_read_bytes += other.ngram_read_bytes;
+        ngram_probes += other.ngram_probes;
+        ngram_skipped_packs += other.ngram_skipped_packs;
+        ngram_range_skips += other.ngram_range_skips;
+        if (other.ngram_disabled_by_setting)
+            ngram_disabled_by_setting = true;
         total_dmfile_read_time_ns += other.total_dmfile_read_time_ns;
 
         total_local_region_num += other.total_local_region_num;

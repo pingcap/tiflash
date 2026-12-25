@@ -15,6 +15,7 @@
 #include <Common/Decimal.h>
 #include <Common/TiFlashException.h>
 #include <Flash/Coprocessor/DAGContext.h>
+#include <Flash/Coprocessor/RemoteRequest.h>
 #include <TiDB/Schema/TiDB.h>
 #include <gtest/gtest.h>
 #include <kvproto/disaggregated.pb.h>
@@ -100,6 +101,27 @@ TEST(DAGContextTest, RejectsInvalidDivPrecisionIncrement)
                 EXPECT_NE(e.standardText().find("div_precision_increment"), String::npos) << e.standardText();
             }
         });
+    }
+}
+
+TEST(DAGContextTest, NGramBloomSwitchSurvivesRemoteRead)
+{
+    auto request = makeDecimalRequest();
+    auto * scan = request.mutable_root_executor()->mutable_tbl_scan();
+    TiDB::TableInfo table;
+    table.id = 42;
+    scan->set_table_id(table.id);
+    // The handle column is synthesized when building the retry schema.
+    scan->mutable_columns(0)->set_column_id(TiDBPkColumnID);
+    const auto log = Logger::get("DAGContextTest");
+    for (bool disabled : {false, true})
+    {
+        const UInt64 flags = TiDBSQLFlags::IN_SELECT_STMT | (disabled ? TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM : 0);
+        request.set_flags(flags);
+        DAGContext dag_context(request, TablesRegionsInfo{}, NullspaceID, "", DAGRequestKind::Cop, "", 0, "", log);
+        const TiDBTableScan table_scan(&request.root_executor(), "scan", dag_context);
+        auto retry = RemoteRequest::build({}, dag_context, table_scan, table, {}, 0, "", log);
+        EXPECT_EQ(retry.dag_request.flags(), flags);
     }
 }
 

@@ -635,8 +635,25 @@ Poco::Util::AbstractConfiguration & Context::getConfigRef() const
     return shared->config ? *shared->config : Poco::Util::Application::instance().config();
 }
 
+static void validateNGramBloomProfile(const Poco::Util::AbstractConfiguration & config, const String & profile)
+{
+    const auto budget = profile + ".dt_ngram_bloom_max_pack_input_bytes";
+    const auto hashes = profile + ".dt_ngram_bloom_hash_count";
+    if (config.has(budget))
+        SettingNGramBloomUInt64<false>{}.set(config.getString(budget));
+    if (config.has(hashes))
+        SettingNGramBloomUInt64<true>{}.set(config.getString(hashes));
+}
+
 void Context::setUsersConfig(const ConfigurationPtr & config)
 {
+    // The user reloader can read the same file independently of the main reloader.
+    // Reject a bad profile before a new connection can pick it up.
+    Poco::Util::AbstractConfiguration::Keys profiles;
+    config->keys("profiles", profiles);
+    for (const auto & profile : profiles)
+        validateNGramBloomProfile(*config, "profiles." + profile);
+
     auto lock = getLock();
     shared->users_config = config;
     // parse "users.*"
@@ -674,20 +691,33 @@ void Context::reloadDeltaTreeConfig(const Poco::Util::AbstractConfiguration & co
     }
     Poco::Util::AbstractConfiguration::Keys config_keys;
     config.keys(elem, config_keys);
+    // Validate both before changing either. Absent keys retain their current values like other dt_* settings.
+    SettingNGramBloomUInt64<false> budget;
+    SettingNGramBloomUInt64<true> hashes;
     String dt_config_reload_log = "reload delta tree ";
     for (const std::string & key : config_keys)
     {
         if (startsWith(key, "dt"))
         {
             String config_value = config.getString(elem + "." + key);
-            if (settings.get(key) == config_value)
-            {
-                continue;
-            }
-            dt_config_reload_log
-                += fmt::format("config name: {}, old: {}, new: {}; ", key, settings.get(key), config_value);
-            settings.set(key, config_value);
+            const auto previous = settings.get(key);
+            if (previous != config_value)
+                dt_config_reload_log += fmt::format("config name: {}, old: {}, new: {}; ", key, previous, config_value);
+            if (key == "dt_ngram_bloom_max_pack_input_bytes")
+                budget.set(config_value);
+            else if (key == "dt_ngram_bloom_hash_count")
+                hashes.set(config_value);
+            else if (previous != config_value)
+                settings.set(key, config_value);
         }
+    }
+    if (budget.changed || hashes.changed)
+    {
+        auto lock = getLock();
+        if (budget.changed && budget.get() != settings.dt_ngram_bloom_max_pack_input_bytes.get())
+            settings.dt_ngram_bloom_max_pack_input_bytes = budget;
+        if (hashes.changed && hashes.get() != settings.dt_ngram_bloom_hash_count.get())
+            settings.dt_ngram_bloom_hash_count = hashes;
     }
     LOG_INFO(shared->log, dt_config_reload_log);
 }

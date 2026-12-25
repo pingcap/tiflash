@@ -470,7 +470,8 @@ SkippableBlockInputStreamPtr StableValueSpace::Snapshot::getInputStream(
     bool enable_del_clean_read,
     const std::vector<IdSetPtr> & read_packs,
     bool need_row_id,
-    BitmapFilterPtr bitmap_filter)
+    BitmapFilterPtr bitmap_filter,
+    const DMFilePackFilterResults & pack_filters)
 {
     LOG_DEBUG(
         log,
@@ -497,6 +498,15 @@ SkippableBlockInputStreamPtr StableValueSpace::Snapshot::getInputStream(
             .setRowsThreshold(expected_block_size)
             .setReadPacks(read_packs.size() > i ? read_packs[i] : nullptr)
             .setReadTag(read_tag);
+        if (!pack_filters.empty())
+        {
+            // Readers can change pack_res in readWithFilter. Give the LM filter
+            // reader its own copy of the same initial decisions as the payload reader.
+            const auto & filter_result = pack_filters.at(i);
+            builder.setDMFilePackFilterResult(
+                read_tag == ReadTag::LMFilter ? std::make_shared<DMFilePackFilterResult>(*filter_result)
+                                              : filter_result);
+        }
         if (bitmap_filter)
         {
             builder = builder.setBitmapFilter(
