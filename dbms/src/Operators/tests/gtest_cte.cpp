@@ -220,7 +220,7 @@ try
     PipelineExecutorContext exec_context;
     CTESourceOp source_op(exec_context, "schema_mismatch", reader, 0, schema, query_id_and_cte_id);
 
-    ASSERT_TRUE(cte->pushBlock<false>(0, generateBlocks(0, MAX_BLOCK_ROW_NUM)[0]));
+    ASSERT_EQ(CTEOpStatus::OK, cte->pushBlock<false>(0, generateBlocks(0, MAX_BLOCK_ROW_NUM)[0]));
 
     Block block;
     try
