@@ -180,7 +180,11 @@ DMFilePtr writeIntoNewDMFile(
         dm_context.global_context.getSettingsRef().dt_small_file_size_threshold,
         dm_context.global_context.getSettingsRef().dt_merged_file_max_size,
         dm_context.keyspace_id);
-    auto output_stream = std::make_shared<DMFileBlockOutputStream>(dm_context.global_context, dmfile, *schema_snap);
+    auto output_stream = std::make_shared<DMFileBlockOutputStream>(
+        dm_context.global_context,
+        dmfile,
+        *schema_snap,
+        dm_context.ngram_bloom_columns);
     const auto * mvcc_stream
         = typeid_cast<const DMVersionFilterBlockInputStream<DMVersionFilterMode::COMPACT> *>(input_stream.get());
 
@@ -3800,6 +3804,27 @@ BlockInputStreamPtr Segment::getBitmapFilterInputStream(
     if (!hasCacheableColumn(columns_to_read))
     {
         segment_snap->stable->clearColumnCaches();
+    }
+
+    // A non-matching pack can contain a newer version that hides a matching row.
+    // Refine only Stable payload reads after MVCC. Both late materialization streams
+    // consume the same decisions, even if loading a summary failed.
+    if (!dm_context.ngram_bloom_columns.empty() && executor && executor->rs_operator && !executor->ann_query_info
+#if ENABLE_CLARA
+        && !executor->fts_query_info
+#endif
+    )
+    {
+        NGramPredicates predicates;
+        executor->rs_operator->collectNGramPredicates(predicates, dm_context.ngram_bloom_columns);
+        if (!predicates.empty())
+        {
+            const auto & files = segment_snap->stable->getDMFiles();
+            const auto & provider = dm_context.global_context.getFileProvider();
+            for (size_t i = 0; i < files.size(); ++i)
+                pack_filter_results.at(i)
+                    ->refineWithNGramBloom(files[i], provider, dm_context.scan_context, ReadTag::Query, predicates);
+        }
     }
 
     if (executor && executor->before_where)

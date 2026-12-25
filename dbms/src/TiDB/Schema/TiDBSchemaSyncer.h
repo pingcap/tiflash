@@ -21,6 +21,7 @@
 #include <TiDB/Schema/TableIDMap.h>
 #include <pingcap/kv/Cluster.h>
 
+#include <atomic>
 #include <ext/scope_guard.h>
 
 namespace DB
@@ -46,6 +47,8 @@ private:
     std::mutex mutex_for_sync_schema;
     // The current applied schema version. Should only accessed in `syncSchemasByGetter` and protected by `mutex_for_sync_schema`
     Int64 cur_version;
+    // Publish the snapshot before replay can skip an unregistered physical table.
+    std::atomic<UInt64> ngram_sync_tso{0};
 
     // Cache of DatabaseID -> DatabaseInfo in this keyspace
     DatabaseInfoCache databases;
@@ -93,6 +96,7 @@ public:
         databases.clear();
         table_id_map.clear();
         cur_version = 0;
+        ngram_sync_tso = 0;
     }
 
     TiDB::DBInfoPtr getDBInfoByName(const String & database_name) override

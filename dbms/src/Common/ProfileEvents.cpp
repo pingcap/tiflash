@@ -113,9 +113,13 @@
                                                \
     M(FileFSync)                               \
                                                \
+    M(DMFileNGramBloomReadBytes)               \
     M(DMFileFilterNoFilter)                    \
     M(DMFileFilterAftPKAndPackSet)             \
     M(DMFileFilterAftRoughSet)                 \
+    M(DMFileNGramBloomPackProbes)              \
+    M(DMFileNGramBloomRangeSkips)              \
+    M(DMFileNGramBloomPackMisses)              \
                                                \
     M(ChecksumDigestBytes)                     \
                                                \

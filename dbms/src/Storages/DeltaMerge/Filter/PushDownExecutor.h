@@ -118,7 +118,8 @@ public:
         const ColumnDefines & table_column_defines,
         const google::protobuf::RepeatedPtrField<tipb::ColumnarIndexInfo> & used_indexes,
         const Context & context,
-        const LoggerPtr & tracing_logger);
+        const LoggerPtr & tracing_logger,
+        bool enable_ngram = false);
 
     // Rough set operator
     RSOperatorPtr rs_operator;

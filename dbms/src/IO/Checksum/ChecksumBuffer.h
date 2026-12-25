@@ -25,6 +25,8 @@
 #include <IO/Buffer/WriteBufferFromFileDescriptor.h>
 #include <fmt/format.h>
 
+#include <string_view>
+
 namespace ProfileEvents
 {
 extern const Event FileFSync;
@@ -41,6 +43,10 @@ namespace ErrorCodes
 {
 extern const int CANNOT_FSYNC;
 } // namespace ErrorCodes
+
+// Append an independent checksum stream to an existing buffer. The caller can
+// append more streams without flushing the underlying file between them.
+void writeChecksumFrames(WriteBuffer & out, ChecksumAlgo algorithm, size_t frame_size, std::string_view data);
 
 /**
  * A frame consists of a header and a body that conforms the following structure:
@@ -94,10 +100,7 @@ private:
         size_t len = this->offset();
         auto & frame = reinterpret_cast<ChecksumFrame<Backend> &>(
             *(this->working_buffer.begin() - sizeof(ChecksumFrame<Backend>))); // align should not fail
-        frame.bytes = len;
-        auto digest = Backend{};
-        digest.update(frame.data, frame.bytes);
-        frame.checksum = digest.checksum();
+        frame.compute(frame.data, len);
 
         auto iter = this->working_buffer.begin() - sizeof(ChecksumFrame<Backend>);
         auto expected = len + sizeof(ChecksumFrame<Backend>);
