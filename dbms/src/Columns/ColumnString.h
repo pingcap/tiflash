@@ -182,7 +182,12 @@ public:
 
     void insertData(const char * pos, size_t length) override { return insertDataImpl<true>(pos, length); }
 
-    bool decodeTiDBRowV2Datum(size_t cursor, const String & raw_value, size_t length, bool /* force_decode */) override
+    bool decodeTiDBRowV2Datum(
+        size_t cursor,
+        const String & raw_value,
+        size_t length,
+        bool /* force_decode */,
+        bool /* decode_as_unsigned */) override
     {
         insertData(raw_value.c_str() + cursor, length);
         return true;

@@ -1312,7 +1312,12 @@ void ColumnArray::gather(ColumnGathererStream & gatherer)
     gatherer.gather(*this);
 }
 
-bool ColumnArray::decodeTiDBRowV2Datum(size_t cursor, const String & raw_value, size_t length, bool /* force_decode */)
+bool ColumnArray::decodeTiDBRowV2Datum(
+    size_t cursor,
+    const String & raw_value,
+    size_t length,
+    bool /* force_decode */,
+    bool /* decode_as_unsigned */)
 {
     RUNTIME_CHECK(raw_value.size() >= cursor + length);
     insertFromDatumData(raw_value.c_str() + cursor, length);

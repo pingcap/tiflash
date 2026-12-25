@@ -20,10 +20,16 @@
 #include <IO/Endian.h>
 
 #include <cmath>
+#include <limits>
 
 
 namespace DB
 {
+namespace ErrorCodes
+{
+extern const int INCORRECT_DATA;
+} // namespace ErrorCodes
+
 /** Stuff for comparing numbers.
   * Integer values are compared as usual.
   * Floating-point numbers are compared this way that NaNs always end up at the end
@@ -164,7 +170,6 @@ inline TargetType decodeInt(const char * pos)
     }
 }
 
-
 /** A template for columns that use a simple array to store.
   */
 template <typename T>
@@ -246,7 +251,8 @@ public:
         size_t cursor,
         const String & raw_value,
         size_t length,
-        bool force_decode [[maybe_unused]]) override
+        bool force_decode [[maybe_unused]],
+        bool decode_as_unsigned) override
     {
         if constexpr (std::is_same_v<T, Float32> || std::is_same_v<T, Float64>)
         {
@@ -283,22 +289,57 @@ public:
                 }
             }
 
+            const auto * pos = raw_value.c_str() + cursor;
+            UInt64 unsigned_value = 0;
             switch (length)
             {
             case sizeof(UInt8):
-                data.push_back(decodeInt<T, UInt8>(raw_value.c_str() + cursor));
+                if (decode_as_unsigned)
+                    unsigned_value = readLittleEndian<UInt8>(pos);
+                else
+                    data.push_back(decodeInt<T, UInt8>(pos));
                 break;
             case sizeof(UInt16):
-                data.push_back(decodeInt<T, UInt16>(raw_value.c_str() + cursor));
+                if (decode_as_unsigned)
+                    unsigned_value = readLittleEndian<UInt16>(pos);
+                else
+                    data.push_back(decodeInt<T, UInt16>(pos));
                 break;
             case sizeof(UInt32):
-                data.push_back(decodeInt<T, UInt32>(raw_value.c_str() + cursor));
+                if (decode_as_unsigned)
+                    unsigned_value = readLittleEndian<UInt32>(pos);
+                else
+                    data.push_back(decodeInt<T, UInt32>(pos));
                 break;
             case sizeof(UInt64):
-                data.push_back(decodeInt<T, UInt64>(raw_value.c_str() + cursor));
+                if (decode_as_unsigned)
+                    unsigned_value = readLittleEndian<UInt64>(pos);
+                else
+                    data.push_back(decodeInt<T, UInt64>(pos));
                 break;
             default:
                 throw Exception("Invalid integer length " + std::to_string(length), ErrorCodes::LOGICAL_ERROR);
+            }
+
+            if (decode_as_unsigned)
+            {
+                /// The value is encoded as unsigned, e.g. enum index, but may be stored
+                /// in a signed column type such as Int16. Reject values that cannot be
+                /// represented instead of silently wrapping them into negative values.
+                if constexpr (is_signed_v<T>)
+                {
+                    if (unlikely(unsigned_value > static_cast<UInt64>(std::numeric_limits<T>::max())))
+                    {
+                        if (!force_decode)
+                            return false;
+                        throw Exception(
+                            ErrorCodes::INCORRECT_DATA,
+                            "Detected unsigned value {} out of range when decoding column type {}",
+                            unsigned_value,
+                            this->getName());
+                    }
+                }
+                data.push_back(static_cast<T>(unsigned_value));
             }
         }
         return true;

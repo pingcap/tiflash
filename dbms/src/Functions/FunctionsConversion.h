@@ -561,7 +561,8 @@ struct FormatImpl<DataTypeEnum<FieldType>>
 {
     static void execute(const FieldType x, WriteBuffer & wb, const DataTypeEnum<FieldType> * type, const DateLUTImpl *)
     {
-        writeString(type->getNameForValue(x), wb);
+        /// TiDB treats an invalid enum value (e.g. 0) as an empty string.
+        writeString(type->getNameForValueOrEmpty(x), wb);
     }
 };
 
@@ -2881,16 +2882,16 @@ private:
         using EnumType = DataTypeEnum<FieldType>;
         using Function = typename FunctionTo<EnumType>::Type;
 
-        if (const auto * const from_enum8 = checkAndGetDataType<DataTypeEnum8>(from_type.get()))
-            checkEnumToEnumConversion(from_enum8, to_type);
-        else if (const auto * const from_enum16 = checkAndGetDataType<DataTypeEnum16>(from_type.get()))
-            checkEnumToEnumConversion(from_enum16, to_type);
+        /// Enum types may have different element sets and values. Like TiDB, convert
+        /// the source value by its element name instead of its value.
+        if (from_type->isEnum())
+            return createEnumToEnumWrapper<EnumType>();
 
         if (checkAndGetDataType<DataTypeString>(from_type.get()))
             return createStringToEnumWrapper<ColumnString, EnumType>();
         else if (checkAndGetDataType<DataTypeFixedString>(from_type.get()))
             return createStringToEnumWrapper<ColumnFixedString, EnumType>();
-        else if (from_type->isNumber() || from_type->isEnum())
+        else if (from_type->isNumber())
         {
             auto function = Function::create(context);
 
@@ -2909,35 +2910,24 @@ private:
                 ErrorCodes::CANNOT_CONVERT_TYPE};
     }
 
-    template <typename EnumTypeFrom, typename EnumTypeTo>
-    void checkEnumToEnumConversion(const EnumTypeFrom * from_type, const EnumTypeTo * to_type) const
+    template <typename EnumType>
+    WrapperType createEnumToEnumWrapper() const
     {
-        const auto & from_values = from_type->getValues();
-        const auto & to_values = to_type->getValues();
+        return [](Block & block, const ColumnNumbers & arguments, const size_t result) {
+            const auto * from_enum_type
+                = dynamic_cast<const IDataTypeEnum *>(block.getByPosition(arguments[0]).type.get());
+            const auto & to_enum_type = typeid_cast<const EnumType &>(*block.getByPosition(result).type);
 
-        using ValueType = std::common_type_t<typename EnumTypeFrom::FieldType, typename EnumTypeTo::FieldType>;
-        using NameValuePair = std::pair<std::string, ValueType>;
-        using EnumValues = std::vector<NameValuePair>;
+            auto names = from_enum_type->convertToNameColumn(*block.getByPosition(arguments[0]).column);
 
-        EnumValues name_intersection;
-        std::set_intersection(
-            std::begin(from_values),
-            std::end(from_values),
-            std::begin(to_values),
-            std::end(to_values),
-            std::back_inserter(name_intersection),
-            [](auto && from, auto && to) { return from.first < to.first; });
+            auto res = to_enum_type.createColumn();
+            auto & out_data = static_cast<typename EnumType::ColumnType &>(*res).getData();
+            out_data.resize(names->size());
+            for (size_t i = 0; i < names->size(); ++i)
+                out_data[i] = to_enum_type.getValueOrZero(names->getDataAt(i));
 
-        for (const auto & name_value : name_intersection)
-        {
-            const auto & old_value = name_value.second;
-            const auto & new_value = to_type->getValue(name_value.first);
-            if (old_value != new_value)
-                throw Exception{
-                    "Enum conversion changes value for element '" + name_value.first + "' from " + toString(old_value)
-                        + " to " + toString(new_value),
-                    ErrorCodes::CANNOT_CONVERT_TYPE};
-        }
+            block.getByPosition(result).column = std::move(res);
+        };
     }
 
     template <typename ColumnStringType, typename EnumType>
@@ -2959,7 +2949,7 @@ private:
                 out_data.resize(size);
 
                 for (const auto i : ext::range(0, size))
-                    out_data[i] = result_type.getValue(col->getDataAt(i));
+                    out_data[i] = result_type.getValueOrZero(col->getDataAt(i));
 
                 col_with_type_and_name.column = std::move(res);
             }

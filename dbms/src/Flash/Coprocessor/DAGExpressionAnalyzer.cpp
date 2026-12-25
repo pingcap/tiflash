@@ -22,6 +22,7 @@
 #include <Common/TiFlashException.h>
 #include <Core/Types.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/FieldToDataType.h>
 #include <DataTypes/getLeastSupertype.h>
@@ -53,6 +54,8 @@ namespace DB
 {
 namespace ErrorCodes
 {
+extern const int BAD_ARGUMENTS;
+extern const int ILLEGAL_TYPE_OF_ARGUMENT;
 extern const int UNSUPPORTED_METHOD;
 } // namespace ErrorCodes
 
@@ -77,6 +80,80 @@ namespace
 bool isUInt8Type(const DataTypePtr & type)
 {
     return removeNullable(type)->getTypeId() == TypeIndex::UInt8;
+}
+
+enum class EnumArgumentMaterialization
+{
+    None,
+    String,
+    Int64,
+};
+
+/// The function builders report unsupported argument types with these error codes.
+/// Other errors (a logical error, an allocation failure, ...) must not be swallowed
+/// by the enum probing below.
+bool isArgumentTypeError(const Exception & e)
+{
+    return e.code() == ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT || e.code() == ErrorCodes::BAD_ARGUMENTS;
+}
+
+/// TiDB evaluates an enum as the string of its element name in string contexts, e.g.
+/// CONCAT(enum), UPPER(enum) and enum LIKE '...', and as the element value in numeric
+/// contexts, e.g. BIN(enum), ELT(enum, ...) and SPACE(enum). The DAG request only carries
+/// the enum type, so a function without enum support rejects its enum arguments. In that
+/// case the enum arguments should be materialized before applying the function.
+EnumArgumentMaterialization needMaterializeEnumArguments(
+    const IFunctionBuilder & function_builder,
+    const ColumnsWithTypeAndName & arguments)
+{
+    bool has_enum = false;
+    for (const auto & argument : arguments)
+        has_enum |= removeNullable(argument.type)->isEnum();
+    if (!has_enum)
+        return EnumArgumentMaterialization::None;
+
+    try
+    {
+        function_builder.getReturnType(arguments);
+        return EnumArgumentMaterialization::None;
+    }
+    catch (const Exception & e)
+    {
+        if (!isArgumentTypeError(e))
+            throw;
+    }
+
+    auto probe = [&](const DataTypePtr & type) {
+        ColumnsWithTypeAndName probe_arguments = arguments;
+        for (auto & argument : probe_arguments)
+        {
+            if (removeNullable(argument.type)->isEnum())
+                argument.type = argument.type->isNullable() ? makeNullable(type) : type;
+        }
+
+        try
+        {
+            function_builder.getReturnType(probe_arguments);
+            return true;
+        }
+        catch (const Exception & e)
+        {
+            if (!isArgumentTypeError(e))
+                throw;
+            return false;
+        }
+    };
+
+    /// Only fall back to a type that the function accepts, otherwise keep the original
+    /// arguments and let the function report its own type error.
+    /// Probe String before Int64: TiDB evaluates an enum as its element name in string
+    /// contexts, so a function accepting both String and Int64 must take the string
+    /// (element name) semantics rather than the numeric (index) semantics.
+    if (probe(std::make_shared<DataTypeString>()))
+        return EnumArgumentMaterialization::String;
+    if (probe(std::make_shared<DataTypeInt64>()))
+        return EnumArgumentMaterialization::Int64;
+    return EnumArgumentMaterialization::None;
 }
 
 tipb::Expr constructTZExpr(const TimezoneInfo & dag_timezone_info)
@@ -207,6 +284,7 @@ void appendWindowDescription(
     {
         window_function_description.aggregate_function
             = AggregateFunctionFactory::instance().getForWindow(context, window_func_name, arg_types, {});
+        window_function_description.aggregate_function->setCollators(arg_collators);
         result_type = window_function_description.aggregate_function->getReturnType();
     }
     else
@@ -460,7 +538,22 @@ void DAGExpressionAnalyzer::fillArgumentDetail(
 {
     arg_names.push_back(getActions(arg, actions));
     arg_types.push_back(actions->getSampleBlock().getByName(arg_names.back()).type);
-    arg_collators.push_back(removeNullable(arg_types.back())->isString() ? getCollatorFromExpr(arg) : nullptr);
+
+    const auto & type = removeNullable(arg_types.back());
+    TiDB::TiDBCollatorPtr collator = nullptr;
+    if (type->isString())
+    {
+        collator = getCollatorFromExpr(arg);
+    }
+    else if (type->isEnum() && arg.has_field_type() && arg.field_type().collate() != 0)
+    {
+        /// An enum is compared by the names of its elements, so its collation is needed.
+        /// Unlike strings, both old (positive) and new (negative) collation ids carry
+        /// meaningful collation information for enum elements.
+        const auto collation_id = arg.field_type().collate();
+        collator = TiDB::ITiDBCollator::getCollator(collation_id < 0 ? -collation_id : collation_id);
+    }
+    arg_collators.push_back(collator);
 }
 
 void DAGExpressionAnalyzer::buildGroupConcat(
@@ -994,12 +1087,43 @@ String DAGExpressionAnalyzer::applyFunction(
     const ExpressionActionsPtr & actions,
     const TiDB::TiDBCollatorPtr & collator)
 {
-    String result_name = genFuncString(func_name, arg_names, {collator});
+    const FunctionBuilderPtr & function_builder = FunctionFactory::instance().get(func_name, context);
+
+    Names final_arg_names = arg_names;
+    {
+        const auto & sample_block = actions->getSampleBlock();
+        ColumnsWithTypeAndName arguments;
+        arguments.reserve(arg_names.size());
+        for (const auto & arg_name : arg_names)
+            arguments.emplace_back(sample_block.getByName(arg_name));
+
+        const auto materialization = needMaterializeEnumArguments(*function_builder, arguments);
+        if (materialization != EnumArgumentMaterialization::None)
+        {
+            DataTypePtr target_type;
+            if (materialization == EnumArgumentMaterialization::String)
+                target_type = std::make_shared<DataTypeString>();
+            else
+                target_type = std::make_shared<DataTypeInt64>();
+            for (size_t i = 0; i < arg_names.size(); ++i)
+            {
+                const auto & type = arguments[i].type;
+                if (removeNullable(type)->isEnum())
+                {
+                    final_arg_names[i] = appendCast(
+                        type->isNullable() ? makeNullable(target_type) : target_type,
+                        actions,
+                        arg_names[i]);
+                }
+            }
+        }
+    }
+
+    String result_name = genFuncString(func_name, final_arg_names, {collator});
     if (actions->getSampleBlock().has(result_name))
         return result_name;
-    const FunctionBuilderPtr & function_builder = FunctionFactory::instance().get(func_name, context);
     const ExpressionAction & action
-        = ExpressionAction::applyFunction(function_builder, arg_names, result_name, collator);
+        = ExpressionAction::applyFunction(function_builder, final_arg_names, result_name, collator);
     actions->add(action);
     return result_name;
 }

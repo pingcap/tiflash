@@ -21,6 +21,7 @@
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnVector.h>
 #include <Common/typeid_cast.h>
+#include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/IDataType.h>
 #include <IO/ReadHelpers.h>
@@ -37,6 +38,9 @@ namespace DB
 struct CommonImpl
 {
     static void decrease(const IColumn &, size_t) { throw Exception("decrease is not implemented yet"); }
+
+    /// Only enum-aware data types need the type to compare values by element names.
+    void setEnumType(const IDataTypeEnum *) {}
 };
 
 /// For numeric values.
@@ -199,6 +203,135 @@ public:
     }
 
     void reset() { has_value = false; }
+};
+
+
+/// TiDB compares enum values by the names of their elements instead of their numeric
+/// values, so an enum needs its element type (and the collation of the elements) to
+/// compare. The element type is shared between all the aggregation states.
+struct EnumValueComparator
+{
+    TiDB::TiDBCollatorPtr collator{};
+    const IDataTypeEnum * enum_type{};
+
+    void setCollators(const TiDB::TiDBCollators & collators_)
+    {
+        collator = !collators_.empty() ? collators_[0] : nullptr;
+    }
+
+    void setEnumType(const IDataTypeEnum * enum_type_) { enum_type = enum_type_; }
+
+    bool less(Int64 lhs, Int64 rhs) const
+    {
+        const auto lhs_name = enum_type->getNameForValueOrEmpty(lhs);
+        const auto rhs_name = enum_type->getNameForValueOrEmpty(rhs);
+        if (likely(collator == nullptr))
+            return lhs_name < rhs_name;
+        return collator->compareFastPath(lhs_name.data, lhs_name.size, rhs_name.data, rhs_name.size) < 0;
+    }
+
+    bool greater(Int64 lhs, Int64 rhs) const
+    {
+        const auto lhs_name = enum_type->getNameForValueOrEmpty(lhs);
+        const auto rhs_name = enum_type->getNameForValueOrEmpty(rhs);
+        if (likely(collator == nullptr))
+            return lhs_name > rhs_name;
+        return collator->compareFastPath(lhs_name.data, lhs_name.size, rhs_name.data, rhs_name.size) > 0;
+    }
+
+    bool equalTo(Int64 lhs, Int64 rhs) const
+    {
+        const auto lhs_name = enum_type->getNameForValueOrEmpty(lhs);
+        const auto rhs_name = enum_type->getNameForValueOrEmpty(rhs);
+        if (likely(collator == nullptr))
+            return lhs_name == rhs_name;
+        return collator->compareFastPath(lhs_name.data, lhs_name.size, rhs_name.data, rhs_name.size) == 0;
+    }
+};
+
+
+/// For enums. The value is stored and returned as the enum value (the index of the
+/// element), so the result type of the aggregation stays the same enum type.
+template <typename T>
+struct SingleValueDataEnum : public SingleValueDataFixed<T>
+{
+protected:
+    using Self = SingleValueDataEnum<T>;
+    using Base = SingleValueDataFixed<T>;
+    using ColumnType = typename Base::ColumnType;
+
+    EnumValueComparator comparator;
+
+public:
+    void setCollators(const TiDB::TiDBCollators & collators_) { comparator.setCollators(collators_); }
+
+    void setEnumType(const IDataTypeEnum * enum_type_) { comparator.setEnumType(enum_type_); }
+
+    bool changeIfLess(const IColumn & column, size_t row_num, Arena * arena)
+    {
+        if (!this->has()
+            || comparator.less(
+                static_cast<const ColumnType &>(column).getData()[row_num],
+                static_cast<Int64>(this->value)))
+        {
+            this->change(column, row_num, arena);
+            return true;
+        }
+        else
+            return false;
+    }
+
+    bool changeIfLess(const Self & to, Arena * arena)
+    {
+        if (to.has()
+            && (!this->has() || comparator.less(static_cast<Int64>(to.value), static_cast<Int64>(this->value))))
+        {
+            this->change(to, arena);
+            return true;
+        }
+        else
+            return false;
+    }
+
+    bool changeIfGreater(const IColumn & column, size_t row_num, Arena * arena)
+    {
+        if (!this->has()
+            || comparator.greater(
+                static_cast<const ColumnType &>(column).getData()[row_num],
+                static_cast<Int64>(this->value)))
+        {
+            this->change(column, row_num, arena);
+            return true;
+        }
+        else
+            return false;
+    }
+
+    bool changeIfGreater(const Self & to, Arena * arena)
+    {
+        if (to.has()
+            && (!this->has() || comparator.greater(static_cast<Int64>(to.value), static_cast<Int64>(this->value))))
+        {
+            this->change(to, arena);
+            return true;
+        }
+        else
+            return false;
+    }
+
+    bool isEqualTo(const Self & to) const
+    {
+        return this->has() && to.has()
+            && comparator.equalTo(static_cast<Int64>(to.value), static_cast<Int64>(this->value));
+    }
+
+    bool isEqualTo(const IColumn & column, size_t row_num) const
+    {
+        return this->has()
+            && comparator.equalTo(
+                static_cast<const ColumnType &>(column).getData()[row_num],
+                static_cast<Int64>(this->value));
+    }
 };
 
 
@@ -888,10 +1021,12 @@ class AggregateFunctionsSingleValue final
 {
 private:
     DataTypePtr type;
+    const IDataTypeEnum * enum_type = nullptr;
 
 public:
     explicit AggregateFunctionsSingleValue(const DataTypePtr & type)
         : type(type)
+        , enum_type(type->isEnum() ? dynamic_cast<const IDataTypeEnum *>(type.get()) : nullptr)
     {
         if (StringRef(Data::name()) == StringRef("min") || StringRef(Data::name()) == StringRef("max")
             || StringRef(Data::name()) == StringRef("max_for_window")
@@ -908,6 +1043,12 @@ public:
     String getName() const override { return Data::name(); }
 
     DataTypePtr getReturnType() const override { return type; }
+
+    void create(AggregateDataPtr __restrict place) const override
+    {
+        IAggregateFunctionDataHelper<Data, AggregateFunctionsSingleValue<Data>, true>::create(place);
+        this->data(place).setEnumType(enum_type);
+    }
 
     void add(AggregateDataPtr __restrict place, const IColumn ** columns, size_t row_num, Arena * arena) const override
     {
@@ -957,10 +1098,12 @@ class AggregateFunctionsSingleValueMinMaxCount final
 {
 private:
     DataTypePtr type;
+    const IDataTypeEnum * enum_type = nullptr;
 
 public:
     explicit AggregateFunctionsSingleValueMinMaxCount(const DataTypePtr & type_)
         : type(type_)
+        , enum_type(type_->isEnum() ? dynamic_cast<const IDataTypeEnum *>(type_.get()) : nullptr)
     {
         if (StringRef(Data::name()) == StringRef("min_count") || StringRef(Data::name()) == StringRef("max_count"))
         {
@@ -975,6 +1118,12 @@ public:
     String getName() const override { return Data::name(); }
 
     DataTypePtr getReturnType() const override { return std::make_shared<DataTypeUInt64>(); }
+
+    void create(AggregateDataPtr __restrict place) const override
+    {
+        IAggregateFunctionDataHelper<Data, AggregateFunctionsSingleValueMinMaxCount<Data>, true>::create(place);
+        this->data(place).setEnumType(enum_type);
+    }
 
     void add(AggregateDataPtr __restrict place, const IColumn ** columns, size_t row_num, Arena * arena) const override
     {

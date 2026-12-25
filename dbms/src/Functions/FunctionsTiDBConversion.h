@@ -56,9 +56,11 @@
 #include <TiDB/Collation/Collator.h>
 #include <TiDB/Schema/TiDBTypes.h>
 
+#include <cmath>
 #include <ext/collection_cast.h>
 #include <ext/enumerate.h>
 #include <ext/range.h>
+#include <limits>
 #include <type_traits>
 
 
@@ -2187,6 +2189,220 @@ private:
         }
     }
 
+    /// Get the collation used by an enum, whose field type carries the collation id.
+    /// The collation id is negated when it is a "new" collation (see TypedFieldType).
+    static TiDB::TiDBCollatorPtr getCollatorFromFieldType(const tipb::FieldType & tp)
+    {
+        if (tp.collate() == 0)
+            return nullptr;
+        const auto collation_id = tp.collate() < 0 ? -tp.collate() : tp.collate();
+        return TiDB::ITiDBCollator::getCollator(collation_id);
+    }
+
+    /// Convert a numeric field to an enum value. TiDB treats an out-of-range value as 0.
+    template <typename EnumType>
+    static typename EnumType::FieldType toEnumValue(const EnumType * enum_type, UInt64 value)
+    {
+        if (value == 0)
+            return 0;
+        /// Fast path for ordinary TiDB enums whose values are contiguous 1..N.
+        const auto & values = enum_type->getValues();
+        if (value <= values.size() && static_cast<UInt64>(values[value - 1].second) == value)
+            return static_cast<typename EnumType::FieldType>(value);
+        if (enum_type->hasValue(value))
+            return static_cast<typename EnumType::FieldType>(value);
+        return 0;
+    }
+
+    /// Parse an unsigned integer the same way as Go's `strconv.ParseUint(s, 0, 64)`,
+    /// which TiDB uses to parse a numeric string as an enum value.
+    static std::optional<UInt64> tryParseEnumNumber(StringRef name)
+    {
+        const char * ptr = name.data;
+        const char * end = name.data + name.size;
+        if (ptr == end)
+            return std::nullopt;
+
+        int base = 10;
+        if (*ptr == '0')
+        {
+            ++ptr;
+            if (ptr == end)
+                return 0;
+            if (*ptr == 'x' || *ptr == 'X')
+            {
+                base = 16;
+                ++ptr;
+            }
+            else if (*ptr == 'b' || *ptr == 'B')
+            {
+                base = 2;
+                ++ptr;
+            }
+            else if (*ptr == 'o' || *ptr == 'O')
+            {
+                base = 8;
+                ++ptr;
+            }
+            else
+                base = 8;
+        }
+
+        UInt64 value = 0;
+        bool has_digit = false;
+        bool last_was_underscore = false;
+        for (; ptr != end; ++ptr)
+        {
+            const char c = *ptr;
+            if (c == '_')
+            {
+                /// Underscores are allowed between digits or right after a base prefix.
+                if (last_was_underscore || (!has_digit && base == 10))
+                    return std::nullopt;
+                last_was_underscore = true;
+                continue;
+            }
+
+            int digit = -1;
+            if (c >= '0' && c <= '9')
+                digit = c - '0';
+            else if (c >= 'a' && c <= 'f')
+                digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F')
+                digit = c - 'A' + 10;
+            if (digit < 0 || digit >= base)
+                return std::nullopt;
+            if (value > (std::numeric_limits<UInt64>::max() - static_cast<UInt64>(digit)) / static_cast<UInt64>(base))
+                return std::nullopt;
+            value = value * static_cast<UInt64>(base) + static_cast<UInt64>(digit);
+            has_digit = true;
+            last_was_underscore = false;
+        }
+        if (!has_digit || last_was_underscore)
+            return std::nullopt;
+        return value;
+    }
+
+    /// Parse a string as an enum value, same as TiDB's `types.ParseEnum`: match an
+    /// element name (with collation) first, then fall back to parsing the string as
+    /// an unsigned number and validating it as an enum value. An invalid name or
+    /// number is converted to the invalid enum value 0.
+    template <typename EnumType>
+    static typename EnumType::FieldType parseEnumValue(
+        const EnumType * enum_type,
+        StringRef name,
+        const TiDB::TiDBCollatorPtr & collator)
+    {
+        if (const auto value = enum_type->tryGetValue(name, collator))
+            return *value;
+        if (const auto number = tryParseEnumNumber(name))
+            return toEnumValue(enum_type, *number);
+        return 0;
+    }
+
+    /// Convert the field of a numeric column to the (unsigned) numeric value of an enum.
+    /// TiDB rounds a floating value and treats a negative value as 0.
+    static UInt64 getEnumNumericValue(const Field & field)
+    {
+        switch (field.getType())
+        {
+        case Field::Types::Int64:
+        {
+            const Int64 value = field.get<Int64>();
+            return value > 0 ? static_cast<UInt64>(value) : 0;
+        }
+        case Field::Types::UInt64:
+            return field.get<UInt64>();
+        case Field::Types::Float64:
+        {
+            const Float64 value = field.get<Float64>();
+            if (value <= 0)
+                return 0;
+            if (value >= static_cast<Float64>(std::numeric_limits<UInt64>::max()))
+                return std::numeric_limits<UInt64>::max();
+            return static_cast<UInt64>(std::llround(value));
+        }
+        default:
+            throw Exception(
+                ErrorCodes::CANNOT_CONVERT_TYPE,
+                "Cannot convert field of type {} to enum",
+                field.getTypeName());
+        }
+    }
+
+    /// Convert the source value to an enum. TiDB semantics:
+    /// - a string is converted by finding the element with the same name (with collation),
+    ///   falling back to parsing it as a number, and an unknown value becomes 0;
+    /// - a number is used as the element value, and an out-of-range number is converted to 0;
+    /// - another enum is converted by the element name, while its invalid value 0 stays 0.
+    template <typename FromDataType, typename EnumType, bool return_nullable>
+    WrapperType createWrapperToEnum(const DataTypePtr & to_type) const
+    {
+        return [to_type](
+                   Block & block,
+                   const ColumnNumbers & arguments,
+                   const size_t result,
+                   bool /*in_union_*/,
+                   const tipb::FieldType & tidb_tp_,
+                   const Context & /*context_*/) {
+            const auto & from_col = block.getByPosition(arguments[0]);
+            const auto & enum_type = typeid_cast<const EnumType &>(*to_type);
+
+            const auto collator = getCollatorFromFieldType(tidb_tp_);
+
+            auto col_to = EnumType::ColumnType::create();
+            auto & vec_to = col_to->getData();
+            const size_t size = from_col.column->size();
+            vec_to.resize(size);
+
+            if constexpr (
+                std::is_same_v<FromDataType, DataTypeString> || std::is_same_v<FromDataType, DataTypeFixedString>)
+            {
+                for (size_t i = 0; i < size; ++i)
+                    vec_to[i] = parseEnumValue(&enum_type, from_col.column->getDataAt(i), collator);
+            }
+            else if constexpr (
+                std::is_same_v<FromDataType, DataTypeEnum8> || std::is_same_v<FromDataType, DataTypeEnum16>)
+            {
+                /// Enum types may have different element sets, so convert the value by name.
+                /// The invalid enum value 0 stays 0 even if the target enum has an element named "".
+                const auto * from_enum_type = dynamic_cast<const IDataTypeEnum *>(from_col.type.get());
+                auto name_column = from_enum_type->convertToNameColumn(*from_col.column);
+                for (size_t i = 0; i < size; ++i)
+                {
+                    if (from_col.column->getInt(i) == 0)
+                        vec_to[i] = 0;
+                    else
+                        vec_to[i] = parseEnumValue(&enum_type, name_column->getDataAt(i), collator);
+                }
+            }
+            else if constexpr (
+                std::is_integral_v<typename FromDataType::FieldType>
+                || std::is_floating_point_v<typename FromDataType::FieldType>)
+            {
+                for (size_t i = 0; i < size; ++i)
+                    vec_to[i] = toEnumValue(&enum_type, getEnumNumericValue((*from_col.column)[i]));
+            }
+            else
+            {
+                throw Exception(
+                    "tidb_cast from " + from_col.type->getName() + " to " + enum_type.getName() + " is not supported",
+                    ErrorCodes::CANNOT_CONVERT_TYPE);
+            }
+
+            if constexpr (return_nullable)
+            {
+                /// The null map will be merged with the null map of the source column outside.
+                auto null_map = ColumnUInt8::create(size, 0);
+                block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(null_map));
+            }
+            else
+            {
+                block.getByPosition(result).column = std::move(col_to);
+            }
+        };
+    }
+
     /// createWrapper creates lambda functions that do the real type conversion job
     template <typename FromDataType, bool return_nullable>
     WrapperType createWrapper(const DataTypePtr & from_type, const DataTypePtr & to_type) const
@@ -2326,6 +2542,12 @@ private:
                     tidb_tp_,
                     context_);
             };
+
+        /// cast as enum
+        if (checkAndGetDataType<DataTypeEnum8>(to_type.get()))
+            return createWrapperToEnum<FromDataType, DataTypeEnum8, return_nullable>(to_type);
+        if (checkAndGetDataType<DataTypeEnum16>(to_type.get()))
+            return createWrapperToEnum<FromDataType, DataTypeEnum16, return_nullable>(to_type);
 
         // cast to json been implemented in FunctionsJson.h
         throw Exception{"tidb_cast to " + to_type->getName() + " is not supported", ErrorCodes::CANNOT_CONVERT_TYPE};

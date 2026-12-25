@@ -54,6 +54,10 @@ static IAggregateFunction * createAggregateFunctionSingleValue(
     FOR_DECIMAL_TYPES(DISPATCH)
 #undef DISPATCH
 
+    if (typeid_cast<const DataTypeEnum8 *>(argument_type.get()))
+        return new AggregateFunctionTemplate<Data<SingleValueDataEnum<Int8>>>(argument_type);
+    if (typeid_cast<const DataTypeEnum16 *>(argument_type.get()))
+        return new AggregateFunctionTemplate<Data<SingleValueDataEnum<Int16>>>(argument_type);
     if (typeid_cast<const DataTypeDate *>(argument_type.get()))
         return new AggregateFunctionTemplate<Data<SingleValueDataFixed<DataTypeDate::FieldType>>>(argument_type);
     if (typeid_cast<const DataTypeDateTime *>(argument_type.get()))
@@ -87,6 +91,10 @@ static IAggregateFunction * createAggregateFunctionSingleValueForWindow(
     FOR_DECIMAL_TYPES(DISPATCH)
 #undef DISPATCH
 
+    if (typeid_cast<const DataTypeEnum8 *>(argument_type.get()))
+        return new AggregateFunctionTemplate<Data<SingleValueDataEnumForWindow<Int8>>>(argument_type);
+    if (typeid_cast<const DataTypeEnum16 *>(argument_type.get()))
+        return new AggregateFunctionTemplate<Data<SingleValueDataEnumForWindow<Int16>>>(argument_type);
     if (typeid_cast<const DataTypeDate *>(argument_type.get()))
         return new AggregateFunctionTemplate<Data<SingleValueDataFixedForWindow<DataTypeDate::FieldType>>>(
             argument_type);

@@ -33,7 +33,7 @@ namespace DB
 template <typename T>
 struct SingleValueDataFixedForWindow
 {
-private:
+protected:
     using Self = SingleValueDataFixedForWindow<T>;
     using ColumnType = std::conditional_t<IsDecimal<T>, ColumnDecimal<T>, ColumnVector<T>>;
 
@@ -90,8 +90,57 @@ public:
     }
 
     static void setCollators(const TiDB::TiDBCollators &) {}
+
+    void setEnumType(const IDataTypeEnum *) {}
+
     static void write(WriteBuffer &, const IDataType &) { throw Exception("Not implemented yet"); }
     static void read(ReadBuffer &, const IDataType &, Arena *) { throw Exception("Not implemented yet"); }
+};
+
+/// For enums. The values are stored and returned as enum values (the indexes of the
+/// elements), while they are compared by the names of the elements.
+template <typename T>
+struct SingleValueDataEnumForWindow : public SingleValueDataFixedForWindow<T>
+{
+protected:
+    using Self = SingleValueDataEnumForWindow<T>;
+    using Base = SingleValueDataFixedForWindow<T>;
+    using ColumnType = typename Base::ColumnType;
+
+    EnumValueComparator comparator;
+
+public:
+    void setCollators(const TiDB::TiDBCollators & collators_) { comparator.setCollators(collators_); }
+
+    void setEnumType(const IDataTypeEnum * enum_type_) { comparator.setEnumType(enum_type_); }
+
+    void decrease(const IColumn & column, size_t row_num)
+    {
+        assert(!this->queue.empty());
+
+        auto value = static_cast<const ColumnType &>(column).getData()[row_num];
+        if (comparator.equalTo(static_cast<Int64>(this->queue.front()), static_cast<Int64>(value)))
+            this->queue.pop_front();
+    }
+
+    template <bool is_min>
+    void add(const IColumn & column, size_t row_num, Arena *) const
+    {
+        auto to_value = static_cast<const ColumnType &>(column).getData()[row_num];
+        if constexpr (is_min)
+        {
+            while (!this->queue.empty()
+                   && comparator.less(static_cast<Int64>(to_value), static_cast<Int64>(this->queue.back())))
+                this->queue.pop_back();
+        }
+        else
+        {
+            while (!this->queue.empty()
+                   && comparator.greater(static_cast<Int64>(to_value), static_cast<Int64>(this->queue.back())))
+                this->queue.pop_back();
+        }
+        this->queue.push_back(to_value);
+    }
 };
 
 struct SingleValueDataStringForWindow
@@ -168,6 +217,8 @@ public:
         collator = !collators_.empty() ? collators_[0] : nullptr;
     }
 
+    void setEnumType(const IDataTypeEnum *) {}
+
     static void write(WriteBuffer &, const IDataType &) { throw Exception("Not implemented yet"); }
     static void read(ReadBuffer &, const IDataType &, Arena *) { throw Exception("Not implemented yet"); }
 };
@@ -224,6 +275,9 @@ public:
     }
 
     static void setCollators(const TiDB::TiDBCollators &) {}
+
+    void setEnumType(const IDataTypeEnum *) {}
+
     static void write(WriteBuffer &, const IDataType &) { throw Exception("Not implemented yet"); }
     static void read(ReadBuffer &, const IDataType &, Arena *) { throw Exception("Not implemented yet"); }
 };

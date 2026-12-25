@@ -22,6 +22,7 @@
 #include <Common/typeid_cast.h>
 #include <Core/Block.h>
 #include <Core/SortDescription.h>
+#include <DataTypes/DataTypeNullable.h>
 
 
 namespace DB

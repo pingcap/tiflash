@@ -4547,6 +4547,11 @@ public:
                     arguments.size()),
                 ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH);
 
+        if (!arguments[0]->isStringOrFixedString())
+            throw Exception(
+                fmt::format("Illegal type {} of argument of function {}", arguments[0]->getName(), getName()),
+                ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
+
         return std::make_shared<DataTypeInt64>();
     }
 
@@ -4596,6 +4601,11 @@ public:
                     getName(),
                     arguments.size()),
                 ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH);
+
+        if (!arguments[0]->isStringOrFixedString())
+            throw Exception(
+                fmt::format("Illegal type {} of argument of function {}", arguments[0]->getName(), getName()),
+                ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
 
         return std::make_shared<DataTypeInt64>();
     }
@@ -5022,6 +5032,14 @@ public:
                     arguments.size()),
                 ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH);
 
+        for (const auto & argument : arguments)
+        {
+            if (!argument->isStringOrFixedString())
+                throw Exception(
+                    fmt::format("Illegal type {} of argument of function {}", argument->getName(), getName()),
+                    ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
+        }
+
         return std::make_shared<DataTypeInt64>();
     }
 
@@ -5202,6 +5220,14 @@ public:
                     getName(),
                     arguments.size()),
                 ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH);
+
+        for (const auto & argument : arguments)
+        {
+            if (!argument->isStringOrFixedString())
+                throw Exception(
+                    fmt::format("Illegal type {} of argument of function {}", argument->getName(), getName()),
+                    ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
+        }
 
         return std::make_shared<DataTypeInt64>();
     }

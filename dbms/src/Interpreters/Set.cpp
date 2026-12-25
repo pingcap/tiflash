@@ -21,6 +21,7 @@
 #include <Core/Field.h>
 #include <Core/Row.h>
 #include <DataStreams/IProfilingBlockInputStream.h>
+#include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <Flash/Coprocessor/DAGUtils.h>
@@ -32,6 +33,8 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTLiteral.h>
 #include <TiDB/Decode/TypeMapping.h>
+
+#include <optional>
 
 
 namespace DB
@@ -188,15 +191,38 @@ bool Set::insertFromBlock(const Block & block, bool fill_set_elements)
 }
 
 
-static Field extractValueFromNode(ASTPtr & node, const IDataType & type, const Context & context)
+/// Check whether a string value is a name that doesn't match any element of the enum type.
+/// The match is byte-exact and doesn't consider collation, because the native (non-DAG) path
+/// doesn't carry collators. This only affects the native interpreter path: in the DAG/MPP path
+/// issued by TiDB, an enum compared with a string is cast to String first (the least supertype
+/// of Enum and String is String), so the IN set is built on String values and compared with the
+/// collator, and this enum-specific check is never reached.
+static bool isUnknownEnumName(const Field & value, const IDataType & type)
+{
+    if (value.getType() != Field::Types::String)
+        return false;
+    const IDataType * nested_type = &type;
+    if (const auto * nullable = typeid_cast<const DataTypeNullable *>(&type))
+        nested_type = nullable->getNestedType().get();
+    const auto * enum_type = dynamic_cast<const IDataTypeEnum *>(nested_type);
+    return enum_type != nullptr && !enum_type->hasElementName(value.get<String>());
+}
+
+static std::optional<Field> extractValueFromNode(ASTPtr & node, const IDataType & type, const Context & context)
 {
     if (auto * lit = typeid_cast<ASTLiteral *>(node.get()))
     {
+        /// An unknown enum name cannot match any row, so skip it instead of converting
+        /// it to the invalid value 0 (which may match a row whose enum value is 0).
+        if (isUnknownEnumName(lit->value, type))
+            return std::nullopt;
         return convertFieldToType(lit->value, type);
     }
     else if (typeid_cast<ASTFunction *>(node.get()))
     {
         std::pair<Field, DataTypePtr> value_raw = evaluateConstantExpression(node, context);
+        if (isUnknownEnumName(value_raw.first, type))
+            return std::nullopt;
         return convertFieldToType(value_raw.first, type, value_raw.second.get());
     }
     else
@@ -224,10 +250,12 @@ void Set::createFromAST(const DataTypes & types, ASTPtr node, const Context & co
     {
         if (num_columns == 1)
         {
-            Field value = extractValueFromNode(elem, *types[0], context);
+            auto value = extractValueFromNode(elem, *types[0], context);
+            if (!value)
+                continue;
 
-            if (!value.isNull())
-                columns[0]->insert(value);
+            if (!value->isNull())
+                columns[0]->insert(*value);
             else
                 setContainsNullValue(true);
         }
@@ -248,13 +276,13 @@ void Set::createFromAST(const DataTypes & types, ASTPtr node, const Context & co
             size_t i = 0;
             for (; i < tuple_size; ++i)
             {
-                Field value = extractValueFromNode(func->arguments->children[i], *types[i], context);
+                auto value = extractValueFromNode(func->arguments->children[i], *types[i], context);
 
                 /// If at least one of the elements of the tuple has an impossible (outside the range of the type) value, then the entire tuple too.
-                if (value.isNull())
+                if (!value || value->isNull())
                     break;
 
-                tuple_values[i] = value;
+                tuple_values[i] = *value;
             }
 
             if (i == tuple_size)
@@ -321,6 +349,8 @@ std::vector<const tipb::Expr *> Set::createFromDAGExpr(
         }
 
         const auto & type = types[0];
+        if (isUnknownEnumName(value, *type))
+            continue;
         value = convertFieldToType(value, *type);
 
         if (!value.isNull())
