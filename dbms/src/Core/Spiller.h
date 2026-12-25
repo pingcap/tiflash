@@ -157,11 +157,10 @@ private:
     std::vector<UInt64> all_constant_block_rows;
 
     const Int64 spill_version = 1;
-    /// If release_spilled_file_on_restore is true, the spilled file will be released once all the data in the spilled
-    /// file is read, otherwise, the spilled file will be released when destruct the spiller. Currently, all the spilled
-    /// file can be released on restore since it is only read once, but in the future if SharedScan(shared cte) need spill,
-    /// the data may be restored multiple times and release_spilled_file_on_restore need to be set to false.
-    const bool release_spilled_file_on_restore;
+    /// If true, restoreBlocks() transfers ownership of spilled files to the input streams, which delete each file
+    /// after reading it. If false, the Spiller retains the files until destruction. Shared CTEs set this to false
+    /// so each reader can restore the same data independently.
+    bool release_spilled_file_on_restore;
     bool enable_append_write = false;
 };
 
