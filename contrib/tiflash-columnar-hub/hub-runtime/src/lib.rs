@@ -39,6 +39,7 @@ macro_rules! debug {
 mod basic_ffi_impls;
 mod cloud_helper;
 mod columnar_impls;
+mod context_impls;
 mod domain_impls;
 mod engine_store_helper;
 mod hub;

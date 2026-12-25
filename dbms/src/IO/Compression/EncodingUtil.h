@@ -186,11 +186,21 @@ void deltaDecoding(const char * source, UInt32 source_size, char * dest);
 /// Delta + Frame of Reference encoding
 
 template <std::integral T>
+void checkDeltaFORDecodingSize(UInt32 source_size, UInt32 dest_size)
+{
+    if (unlikely(source_size < sizeof(T) || dest_size < sizeof(T) || dest_size % sizeof(T) != 0))
+        throw Exception(
+            ErrorCodes::CANNOT_DECOMPRESS,
+            "Cannot use DeltaFOR decoding, source_size={} dest_size={} is invalid for element_size_{}",
+            source_size,
+            dest_size,
+            sizeof(T));
+}
+
+template <std::integral T>
 void ordinaryDeltaFORDecoding(const char * src, UInt32 source_size, char * dest, UInt32 dest_size)
 {
-    // caller should ensure these size
-    assert(source_size >= sizeof(T));
-    assert(dest_size >= sizeof(T));
+    checkDeltaFORDecodingSize<T>(source_size, dest_size);
 
     // copy first value to dest
     memcpy(dest, src, sizeof(T));
