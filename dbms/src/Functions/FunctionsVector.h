@@ -23,9 +23,11 @@
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Functions/FunctionFactory.h>
 #include <Functions/FunctionHelpers.h>
 #include <Functions/IFunction.h>
+#include <Interpreters/Context.h>
 #include <TiDB/Decode/Vector.h>
 #include <tipb/executor.pb.h>
 
@@ -33,8 +35,9 @@ namespace DB
 {
 namespace ErrorCodes
 {
+extern const int BAD_ARGUMENTS;
 extern const int ILLEGAL_TYPE_OF_ARGUMENT;
-}
+} // namespace ErrorCodes
 
 template <typename RetType>
 FunctionPtr getVecDistanceFnFromMetric(tipb::VectorDistanceMetric metric, const Context & ctx);
@@ -43,7 +46,24 @@ class FunctionsCastVectorFloat32AsString : public IFunction
 {
 public:
     static constexpr auto name = "cast_vector_float32_as_string";
-    static FunctionPtr create(const Context &) { return std::make_shared<FunctionsCastVectorFloat32AsString>(); }
+    static FunctionPtr create(const Context & context)
+    {
+        return std::make_shared<FunctionsCastVectorFloat32AsString>(context);
+    }
+
+    explicit FunctionsCastVectorFloat32AsString(const Context & context_)
+        : context(context_)
+    {}
+
+    void setOutputTiDBFieldType(const tipb::FieldType & tp) { flen = tp.has_flen() ? tp.flen() : -1; }
+
+    bool canThrow() const override
+    {
+        const auto * dag = context.getDAGContext();
+        return flen >= 0 && (!dag || dag->canThrowOnTruncate());
+    }
+
+    bool useDefaultImplementationForNulls() const override { return false; }
 
     String getName() const override { return name; }
 
@@ -53,30 +73,56 @@ public:
 
     DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
     {
-        if unlikely (!checkDataTypeArray<DataTypeFloat32>(arguments[0].get()))
+        if (arguments[0]->onlyNull())
+            return arguments[0];
+        if unlikely (!checkDataTypeArray<DataTypeFloat32>(removeNullable(arguments[0]).get()))
             throw Exception(
                 "Illegal type " + arguments[0]->getName() + " of argument of function " + getName(),
                 ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
 
-        return std::make_shared<DataTypeString>();
+        auto type = std::make_shared<DataTypeString>();
+        return arguments[0]->isNullable() ? makeNullable(type) : type;
     }
 
     void executeImpl(Block & block, const ColumnNumbers & arguments, size_t result) const override
     {
-        auto col_a = block.safeGetByPosition(arguments[0]).column;
-        auto col_result = ColumnString::create();
-        col_result->reserve(block.rows());
-
-        for (size_t i = 0; i < block.rows(); ++i)
+        const auto & input = block.getByPosition(arguments[0]).column;
+        if (input->onlyNull())
         {
-            RUNTIME_CHECK(!col_a->isNullAt(i));
-            auto data = col_a->getDataAt(i);
-            auto v = VectorFloat32Ref(data);
-            col_result->insert(v.toString());
+            block.getByPosition(result).column = input;
+            return;
         }
 
-        block.safeGetByPosition(result).column = std::move(col_result);
+        const auto [nested, null_map] = removeNullable(input.get());
+        auto output = ColumnString::create();
+        output->reserve(input->size());
+        for (size_t i = 0; i < input->size(); ++i)
+        {
+            if (null_map && (*null_map)[i])
+            {
+                output->insertDefault();
+                continue;
+            }
+            auto text = VectorFloat32Ref(nested->getDataAt(i)).toString();
+            // The vector representation only contains ASCII characters.
+            if (flen >= 0 && text.size() > static_cast<size_t>(flen))
+            {
+                context.getDAGContext()->handleTruncateError("Data Too Long");
+                text.resize(flen);
+            }
+            output->insert(text);
+        }
+        if (null_map)
+            block.getByPosition(result).column = ColumnNullable::create(
+                std::move(output),
+                static_cast<const ColumnNullable &>(*input).getNullMapColumnPtr());
+        else
+            block.getByPosition(result).column = std::move(output);
     }
+
+private:
+    const Context & context;
+    Int32 flen = -1;
 };
 
 class FunctionsCastVectorFloat32AsVectorFloat32 : public IFunction
@@ -91,33 +137,47 @@ public:
 
     bool useDefaultImplementationForConstants() const override { return true; }
 
+    void setOutputTiDBFieldType(const tipb::FieldType & tp) { dimensions = tp.has_flen() ? tp.flen() : -1; }
+
+    // TiDB's CheckDimsFitColumn fails independently of the truncation policy.
+    bool canThrow() const override { return dimensions >= 0; }
+    bool useDefaultImplementationForNulls() const override { return false; }
+
     DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
     {
-        if unlikely (!checkDataTypeArray<DataTypeFloat32>(arguments[0].get()))
+        if unlikely (
+            !arguments[0]->onlyNull() && !checkDataTypeArray<DataTypeFloat32>(removeNullable(arguments[0]).get()))
             throw Exception(
                 "Illegal type " + arguments[0]->getName() + " of argument of function " + getName(),
                 ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
 
-        return std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>());
+        return arguments[0];
     }
 
     void executeImpl(Block & block, const ColumnNumbers & arguments, size_t result) const override
     {
-        auto col_a = block.safeGetByPosition(arguments[0]).column;
-        auto col_result = ColumnArray::create(ColumnFloat32::create());
-        col_result->reserve(block.rows());
-
-        for (size_t i = 0; i < block.rows(); ++i)
+        const auto & input = block.getByPosition(arguments[0]).column;
+        if (dimensions >= 0 && !input->onlyNull())
         {
-            RUNTIME_CHECK(!col_a->isNullAt(i));
-            auto data = col_a->getDataAt(i);
-            auto v = VectorFloat32Ref(data); // Still construct a VectorFloat32Ref to do sanity checks
-            UNUSED(v);
-            col_result->insertData(data.data, data.size);
+            const auto [nested, null_map] = removeNullable(input.get());
+            for (size_t i = 0; i < input->size(); ++i)
+            {
+                if (null_map && (*null_map)[i])
+                    continue;
+                const auto size = VectorFloat32Ref(nested->getDataAt(i)).size();
+                if (size != static_cast<size_t>(dimensions))
+                    throw Exception(
+                        ErrorCodes::BAD_ARGUMENTS,
+                        "Vector has {} dimensions, does not fit VECTOR({})",
+                        size,
+                        dimensions);
+            }
         }
-
-        block.safeGetByPosition(result).column = std::move(col_result);
+        block.getByPosition(result).column = input;
     }
+
+private:
+    Int32 dimensions = -1;
 };
 
 class FunctionsVecAsText : public IFunction

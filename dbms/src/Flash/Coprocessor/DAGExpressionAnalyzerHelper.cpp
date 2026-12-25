@@ -25,7 +25,9 @@
 #include <Functions/FunctionsGrouping.h>
 #include <Functions/FunctionsJson.h>
 #include <Functions/FunctionsTiDBConversion.h>
+#include <Functions/FunctionsVector.h>
 #include <TiDB/Decode/TypeMapping.h>
+#include <tipb/metadata.pb.h>
 
 namespace DB
 {
@@ -256,7 +258,8 @@ String DAGExpressionAnalyzerHelper::buildCastFunctionInternal(
 {
     static const String tidb_cast_name = "tidb_cast";
 
-    String result_name = genFuncString(tidb_cast_name, argument_names, {nullptr}, {&field_type});
+    String result_name
+        = genFuncString(in_union ? "tidb_cast_in_union" : tidb_cast_name, argument_names, {nullptr}, {&field_type});
     if (actions->getSampleBlock().has(result_name))
         return result_name;
 
@@ -288,11 +291,13 @@ String DAGExpressionAnalyzerHelper::buildCastFunction(
     tipb::Expr type_expr = constructStringLiteralTiExpr(expected_type->getName());
     auto type_expr_name = analyzer->getActions(type_expr, actions);
 
-    // todo extract in_union from tipb::Expr
-    return buildCastFunctionInternal(analyzer, {name, type_expr_name}, false, expr.field_type(), actions);
+    tipb::InUnionMetadata metadata;
+    if (!expr.val().empty() && !metadata.ParseFromString(expr.val()))
+        throw TiFlashException("Invalid CAST metadata", Errors::Coprocessor::BadRequest);
+    return buildCastFunctionInternal(analyzer, {name, type_expr_name}, metadata.in_union(), expr.field_type(), actions);
 }
 
-String DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions(
+String DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType(
     DAGExpressionAnalyzer * analyzer,
     const tipb::Expr & expr,
     const ExpressionActionsPtr & actions)
@@ -347,14 +352,22 @@ String DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions(
         {
             function_cast_json_as_string->setOutputTiDBFieldType(expr.field_type());
         }
+        else if (auto * cast_vector_as_string = dynamic_cast<FunctionsCastVectorFloat32AsString *>(function_impl))
+        {
+            cast_vector_as_string->setOutputTiDBFieldType(expr.field_type());
+        }
+        else if (auto * cast_vector = dynamic_cast<FunctionsCastVectorFloat32AsVectorFloat32 *>(function_impl))
+        {
+            cast_vector->setOutputTiDBFieldType(expr.field_type());
+        }
         else
         {
-            throw Exception(fmt::format("Unexpected func {} in buildSingleParamJsonRelatedFunctions", func_name));
+            throw Exception(fmt::format("Unexpected func {} in buildUnaryFunctionWithFieldType", func_name));
         }
     }
     else
     {
-        throw Exception(fmt::format("Unexpected func {} in buildSingleParamJsonRelatedFunctions", func_name));
+        throw Exception(fmt::format("Unexpected func {} in buildUnaryFunctionWithFieldType", func_name));
     }
 
     const ExpressionAction & action = ExpressionAction::applyFunction(ifunction_builder, {arg}, result_name, collator);
@@ -580,11 +593,13 @@ DAGExpressionAnalyzerHelper::FunctionBuilderMap DAGExpressionAnalyzerHelper::fun
      {"ifNull", DAGExpressionAnalyzerHelper::buildIfNullFunction},
      {"multiIf", DAGExpressionAnalyzerHelper::buildMultiIfFunction},
      {"tidb_cast", DAGExpressionAnalyzerHelper::buildCastFunction},
-     {"cast_int_as_json", DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions},
-     {"cast_string_as_json", DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions},
-     {"cast_time_as_json", DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions},
-     {"cast_json_as_string", DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions},
-     {"json_unquote", DAGExpressionAnalyzerHelper::buildSingleParamJsonRelatedFunctions},
+     {"cast_int_as_json", DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType},
+     {"cast_string_as_json", DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType},
+     {"cast_time_as_json", DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType},
+     {"cast_json_as_string", DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType},
+     {"cast_vector_float32_as_string", DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType},
+     {"cast_vector_float32_as_vector_float32", DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType},
+     {"json_unquote", DAGExpressionAnalyzerHelper::buildUnaryFunctionWithFieldType},
      {"and", DAGExpressionAnalyzerHelper::buildLogicalFunction},
      {"two_value_and", DAGExpressionAnalyzerHelper::buildLogicalFunction},
      {"or", DAGExpressionAnalyzerHelper::buildLogicalFunction},

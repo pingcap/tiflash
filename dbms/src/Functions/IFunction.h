@@ -43,6 +43,16 @@ struct NullPresence
 
 NullPresence getNullPresense(const Block &, const ColumnNumbers &);
 
+/// Evaluate a unary conversion on the non-NULL rows of its unwrapped argument.
+/// The conversion must produce a nullable result so skipped rows expand to NULL.
+void executeOnNonNullRows(
+    const String & name,
+    Block & block,
+    const ColumnNumbers & arguments,
+    size_t result,
+    const IColumn::Filter & null_map,
+    const std::function<void(Block &, const ColumnNumbers &, size_t)> & execute);
+
 /// The simplest executable object.
 /// Motivation:
 ///  * Prepare something heavy once before main execution loop instead of doing it for each block.

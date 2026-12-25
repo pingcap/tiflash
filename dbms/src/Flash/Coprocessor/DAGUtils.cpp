@@ -527,7 +527,7 @@ const std::unordered_map<tipb::ScalarFuncSig, String> scalar_func_map({
     //{tipb::ScalarFuncSig::AddDateDurationInt, "cast"},
     //{tipb::ScalarFuncSig::AddDateDurationDecimal, "cast"},
 
-    {tipb::ScalarFuncSig::Date, "toMyDate"},
+    {tipb::ScalarFuncSig::Date, "tidbDate"},
     {tipb::ScalarFuncSig::Hour, "hour"},
     {tipb::ScalarFuncSig::Minute, "minute"},
     {tipb::ScalarFuncSig::Second, "second"},

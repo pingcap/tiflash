@@ -19,12 +19,17 @@
 #include <DataTypes/DataTypeMyDuration.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <Flash/Coprocessor/DAGExpressionAnalyzer.h>
+#include <Flash/Coprocessor/DAGExpressionAnalyzerHelper.h>
+#include <Functions/FunctionFactory.h>
 #include <Functions/FunctionHelpers.h>
 #include <Functions/FunctionsTiDBConversion.h>
+#include <TestUtils/ColumnsToTiPBExpr.h>
 #include <TestUtils/FunctionTestUtils.h>
 #include <common/logger_useful.h>
 #include <common/types.h>
 #include <gtest/gtest.h>
+#include <tipb/metadata.pb.h>
 
 namespace DB
 {
@@ -372,6 +377,569 @@ using DecimalField32 = DecimalField<Decimal32>;
 using DecimalField64 = DecimalField<Decimal64>;
 using DecimalField128 = DecimalField<Decimal128>;
 using DecimalField256 = DecimalField<Decimal256>;
+
+class StrictCast : public FunctionTest
+{
+protected:
+    static constexpr UInt64 loose_mode
+        = TiDBSQLMode::NO_ZERO_DATE | TiDBSQLMode::NO_ZERO_IN_DATE | TiDBSQLMode::ERROR_FOR_DIVISION_BY_ZERO;
+    static constexpr UInt64 strict_mode = loose_mode | TiDBSQLMode::STRICT_TRANS_TABLES;
+    static constexpr UInt64 insert = TiDBSQLFlags::IN_INSERT_STMT;
+    static constexpr UInt64 loose_flags
+        = insert | TiDBSQLFlags::TRUNCATE_AS_WARNING | TiDBSQLFlags::IGNORE_ZERO_IN_DATE;
+    tipb::DAGRequest request;
+
+    void initializeDAGContext() override
+    {
+        request.set_flags(insert);
+        request.set_sql_mode(strict_mode);
+        request.set_max_allowed_packet(8192);
+        auto * root = request.mutable_root_executor();
+        root->set_tp(tipb::ExecType::TypeTableScan);
+        root->set_executor_id("scan");
+        root->mutable_tbl_scan()->add_columns()->set_tp(TiDB::TypeLongLong);
+        request.add_output_offsets(0);
+        request.set_encode_type(tipb::EncodeType::TypeCHBlock);
+        dag_context_ptr = std::make_unique<DAGContext>(request, "StrictCast", 1);
+        context->setDAGContext(dag_context_ptr.get());
+    }
+
+    void policy(UInt64 mode, UInt64 flags)
+    {
+        getDAGContext().setSQLMode(mode);
+        getDAGContext().setFlags(flags);
+        getDAGContext().clearWarnings();
+    }
+
+    ColumnWithTypeAndName cast(
+        const ColumnWithTypeAndName & input,
+        const String & target,
+        const tipb::FieldType & tp = {},
+        bool in_union = false)
+    {
+        FunctionBuilderTiDBCast builder(*context);
+        builder.setTiDBFieldType(tp);
+        builder.setInUnion(in_union);
+        ColumnsWithTypeAndName args{input, createConstColumn<String>(input.column->size(), target, "target")};
+        auto function = builder.build(args);
+        const auto warnings = getDAGContext().getWarningCount();
+        if (getDAGContext().canThrowOnTruncate() || !removeNullable(input.type)->isMyDateOrMyDateTime())
+            EXPECT_EQ(function->canThrow(), getDAGContext().canThrowOnTruncate());
+        EXPECT_EQ(warnings, getDAGContext().getWarningCount());
+        Block block(args);
+        block.insert({nullptr, function->getReturnType(), "result"});
+        function->execute(block, {0, 1}, 2);
+        return block.getByPosition(2);
+    }
+};
+
+TEST_F(StrictCast, Constants)
+{
+    auto text = createConstColumn<String>(3, "12");
+    ASSERT_COLUMN_EQ(createConstColumn<Int64>(3, 12), cast(text, "Int64"));
+    ASSERT_COLUMN_EQ(createConstColumn<Float64>(3, 12), cast(text, "Float64"));
+    ASSERT_COLUMN_EQ(createConstColumn<Decimal32>(std::make_tuple(4, 1), 3, {"12.0"}), cast(text, "Decimal(4,1)"));
+    ASSERT_COLUMN_EQ(text, cast(createConstColumn<Int64>(3, 12), DataTypeString::getDefaultName()));
+    auto date = cast(createConstColumn<String>(3, "2024-02-29"), "Nullable(MyDateTime(0))");
+    ASSERT_TRUE(date.column->isColumnConst());
+    ASSERT_EQ(date.column->size(), 3);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({{{2024, 2, 29, 0, 0, 0, 0}}}, 0),
+        cast(createColumn<String>({"2024-02-29"}), "Nullable(MyDateTime(0))"));
+    EXPECT_EQ((*date.column)[0], Field(MyDateTime(2024, 2, 29, 0, 0, 0, 0).toPackedUInt()));
+}
+
+TEST_F(StrictCast, IntegerText)
+{
+    for (const String text : {"", " ", "-", "+", "2x", "1.25", "1e2", "-9223372036854775809", "18446744073709551616"})
+    {
+        SCOPED_TRACE(text);
+        EXPECT_THROW(cast(createColumn<String>({text}), "Int64"), TiFlashException);
+        EXPECT_THROW(cast(createConstColumn<String>(2, text), "Int64"), TiFlashException);
+    }
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Int64>>({{}, -1, MIN_INT64, MIN_INT64, MAX_INT64, 42}),
+        cast(
+            createColumn<Nullable<String>>(
+                {{},
+                 "18446744073709551615",
+                 "9223372036854775808",
+                 "-9223372036854775808",
+                 "9223372036854775807",
+                 " +42 "}),
+            "Nullable(Int64)"));
+    ASSERT_COLUMN_EQ(createColumn<UInt64>({MAX_UINT64}), cast(createColumn<String>({"-1"}), "UInt64"));
+    ASSERT_COLUMN_EQ(createColumn<UInt64>({0}), cast(createColumn<String>({"-1"}), "UInt64", {}, true));
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(
+        createColumn<Int64>({0, 0, 2, 1, 1, -1, MIN_INT64}),
+        cast(
+            createColumn<String>({"", "+", "2x", "1.25", "1e2", "18446744073709551616", "-9223372036854775809"}),
+            "Int64"));
+}
+
+TEST_F(StrictCast, RealTextBeforePartialSum)
+{
+    for (const String text : {"2x", "2e+", "1e2e", "not numeric", "0x10", ".", "1e309"})
+    {
+        SCOPED_TRACE(text);
+        EXPECT_THROW(cast(createColumn<String>({text}), "Float64"), TiFlashException);
+        EXPECT_THROW(cast(createConstColumn<String>(2, text), "Float64"), TiFlashException);
+    }
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Float64>>({{}, 0, 0, 2, -125, 0.5, 2}),
+        cast(createColumn<Nullable<String>>({{}, "", "  ", "2e", " -1.25E+2 ", "+.5", "2."}), "Nullable(Float64)"));
+    for (UInt64 flags :
+         {loose_flags,
+          TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING,
+          insert | TiDBSQLFlags::IGNORE_TRUNCATE})
+    {
+        policy(flags == loose_flags ? loose_mode : strict_mode, flags);
+        ASSERT_COLUMN_EQ(
+            createColumn<Float64>({2, 2, 0, 0, MAX_FLOAT64}),
+            cast(createColumn<String>({"2x", "2e+", ".", "abc", "1e309"}), "Float64"));
+    }
+}
+
+TEST_F(StrictCast, CastMetadata)
+{
+    auto input = createColumn<String>({"-1"}, "input");
+    Block block({input});
+    DAGExpressionAnalyzer analyzer(block, *context);
+    ExpressionActionsChain chain;
+    auto & step = analyzer.initAndGetLastStep(chain);
+    auto expr = columnsToTiPBExpr("tidb_cast", {0, 1}, {input, createCastTypeConstColumn("UInt64")}, nullptr, "");
+    expr.set_sig(tipb::ScalarFuncSig::CastStringAsInt);
+    const auto normal = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+    tipb::InUnionMetadata metadata;
+    metadata.set_in_union(true);
+    expr.set_val(metadata.SerializeAsString());
+    const auto in_union = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+    ASSERT_NE(normal, in_union);
+    step.required_output = {normal, in_union};
+    chain.finalize();
+    step.actions->execute(block);
+    ASSERT_COLUMN_EQ(createColumn<UInt64>({MAX_UINT64}), block.getByName(normal));
+    ASSERT_COLUMN_EQ(createColumn<UInt64>({0}), block.getByName(in_union));
+}
+
+TEST_F(StrictCast, UnionUnsigned)
+{
+    tipb::FieldType tp;
+    tp.set_flag(TiDB::ColumnFlagUnsigned);
+    auto ints = createColumn<Int64>({-1, 2});
+    ASSERT_COLUMN_EQ(createColumn<UInt64>({MAX_UINT64, 2}), cast(ints, "UInt64", tp));
+    ASSERT_COLUMN_EQ(createColumn<Float64>({static_cast<Float64>(MAX_UINT64), 2}), cast(ints, "Float64", tp));
+    for (const auto & input : ColumnsWithTypeAndName{
+             ints,
+             createColumn<Float64>({-1, 2}),
+             createColumn<String>({"-1", "2"}),
+             createColumn<Decimal32>(std::make_tuple(4, 0), {"-1", "2"})})
+    {
+        ASSERT_COLUMN_EQ(createColumn<UInt64>({0, 2}), cast(input, "UInt64", tp, true));
+        ASSERT_COLUMN_EQ(createColumn<Float64>({0, 2}), cast(input, "Float64", tp, true));
+    }
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Float64>>({0, {}, 2}),
+        cast(createColumn<Nullable<Float64>>({-1, {}, 2}), "Nullable(Float64)", tp, true));
+}
+
+TEST_F(StrictCast, DecimalWordLimit)
+{
+    // MyDecimal.FromString uses at most nine groups of nine digits before applying an exponent.
+    const auto input = createColumn<String>({
+        "1" + String(80, '0') + "4",
+        String(73, '0') + ".8",
+        "0." + String(77, '0') + "8e78",
+        String(72, '0') + ".8",
+    });
+    EXPECT_THROW(cast(input, "Decimal(4,1)"), TiFlashException);
+    policy(loose_mode, loose_flags);
+    const auto decimals = cast(input, "Decimal(4,1)");
+    ASSERT_COLUMN_EQ(createColumn<Decimal32>(std::make_tuple(4, 1), {"4.0", "0.0", "0.0", "0.8"}), decimals);
+    // TiFlash keeps the declared scale even when MyDecimal discards the fraction on overflow.
+    ASSERT_COLUMN_EQ(
+        createColumn<String>({"4.0", "0.0", "0.0", "0.8"}),
+        cast(decimals, DataTypeString::getDefaultName()));
+}
+
+TEST_F(StrictCast, DecimalLimitsAndUnsigned)
+{
+    policy(loose_mode | TiDBSQLMode::STRICT_ALL_TABLES, insert);
+    EXPECT_THROW(cast(createColumn<String>({"1e-82"}), "Decimal(4,1)"), TiFlashException);
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(std::make_tuple(4, 1), {"0.0", "2.0"}),
+        cast(createColumn<String>({"1e-81", "　2　"}), "Decimal(4,1)"));
+    ASSERT_COLUMN_EQ(createColumn<Int64>({2}), cast(createColumn<String>({"　2　"}), "Int64"));
+    ASSERT_COLUMN_EQ(createColumn<Float64>({2}), cast(createColumn<String>({"　2　"}), "Float64"));
+    tipb::FieldType tp;
+    tp.set_flag(TiDB::ColumnFlagUnsigned);
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal128>(std::make_tuple(20, 0), {"18446744073709551615"}),
+        cast(createColumn<Int64>({-1}), "Decimal(20,0)", tp));
+    for (const auto & input : ColumnsWithTypeAndName{
+             createColumn<Int64>({-1000}),
+             createColumn<Float64>({-1000}),
+             createColumn<String>({"-1000"}),
+             createColumn<Decimal32>(std::make_tuple(4, 0), {"-1000"})})
+    {
+        EXPECT_THROW(cast(input, "Decimal(4,1)", tp), TiFlashException);
+        ASSERT_COLUMN_EQ(
+            createColumn<Decimal32>(std::make_tuple(4, 1), {"0.0"}),
+            cast(input, "Decimal(4,1)", tp, true));
+    }
+    policy(0, loose_flags);
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(std::make_tuple(4, 1), {"0.0", "0.0", "999.9"}),
+        cast(createColumn<String>({"-1.25", "1e-9999999999999", "0e9999999999999"}), "Decimal(4,1)", tp));
+}
+
+TEST_F(StrictCast, RoundToInteger)
+{
+    const auto decimal = [](const String & value) {
+        return createColumn<Decimal128>(std::make_tuple(25, 1), {value});
+    };
+    ASSERT_COLUMN_EQ(
+        createColumn<Int64>({0, 2, -2, 2, -2, MAX_INT64}),
+        cast(createColumn<Float64>({-0.5, 1.5, -1.5, 2.5, -2.5, 0x1p63}), "Int64"));
+    ASSERT_COLUMN_EQ(createColumn<Int64>({-3}), cast(decimal("-2.5"), "Int64"));
+    ASSERT_COLUMN_EQ(createColumn<UInt64>({0}), cast(decimal("-0.4"), "UInt64"));
+    EXPECT_THROW(cast(decimal("-0.5"), "UInt64"), TiFlashException);
+    EXPECT_THROW(cast(decimal("9223372036854775807.5"), "Int64"), TiFlashException);
+    EXPECT_THROW(cast(decimal("-9223372036854775808.5"), "Int64"), TiFlashException);
+    EXPECT_THROW(cast(decimal("18446744073709551615.5"), "UInt64"), TiFlashException);
+    EXPECT_THROW(cast(createColumn<Float64>({0x1p64}), "UInt64"), TiFlashException);
+    EXPECT_THROW(cast(createColumn<Float64>({-1.5}), "UInt64"), TiFlashException);
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(createColumn<Int64>({MIN_INT64}), cast(decimal("-9223372036854775808.5"), "Int64"));
+    ASSERT_COLUMN_EQ(createColumn<UInt64>({0, MAX_UINT64}), cast(createColumn<Float64>({-1.5, 0x1p64}), "UInt64"));
+}
+
+TEST_F(StrictCast, RoundBeforeCheckingDecimalPrecision)
+{
+    const auto meta = std::make_tuple(4, 2);
+    for (const auto & input : ColumnsWithTypeAndName{
+             createColumn<Nullable<String>>({"1.25", "-1.25", {}}),
+             createColumn<Nullable<Float64>>({1.25, -1.25, {}}),
+             createColumn<Nullable<Decimal32>>(meta, {"1.25", "-1.25", {}})})
+    {
+        policy(strict_mode, insert);
+        ASSERT_COLUMN_EQ(
+            createColumn<Nullable<Decimal32>>(std::make_tuple(4, 1), {"1.3", "-1.3", {}}),
+            cast(input, "Nullable(Decimal(4,1))"));
+        EXPECT_THROW(cast(input, "Nullable(Decimal(1,1))"), TiFlashException);
+        policy(loose_mode, loose_flags);
+        ASSERT_COLUMN_EQ(
+            createColumn<Nullable<Decimal32>>(std::make_tuple(1, 1), {"0.9", "-0.9", {}}),
+            cast(input, "Nullable(Decimal(1,1))"));
+    }
+    policy(strict_mode, insert);
+    for (const String text : {"", ".", "+", "2x", "2e+", "1e999999999999", "0.95"})
+        EXPECT_THROW(cast(createConstColumn<String>(2, text), "Decimal(1,1)"), TiFlashException);
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(std::make_tuple(1, 1), {"0.9", "0.1", "0.0"}),
+        cast(createColumn<String>({"0.94", "  +.01e+1 ", "1e-5"}), "Decimal(1,1)"));
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(std::make_tuple(1, 1), {"0.9"}),
+        cast(createColumn<Float64>({0.94}), "Decimal(1,1)"));
+    EXPECT_THROW(cast(createColumn<Float64>({0.95}), "Decimal(1,1)"), TiFlashException);
+    EXPECT_THROW(cast(createColumn<Int64>({1000}), "Decimal(4,1)"), TiFlashException);
+    auto time = createDateTimeColumn({{{2024, 1, 2, 3, 4, 5, 0}}, {}}, 0);
+    EXPECT_THROW(cast(time, "Nullable(Decimal(4,1))"), TiFlashException);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Decimal64>>(std::make_tuple(15, 1), {"20240102030405.0", {}}),
+        cast(time, "Nullable(Decimal(15,1))"));
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(std::make_tuple(4, 1), {"2.0", "2.0", "999.9"}),
+        cast(createColumn<String>({"2x", "2e+", "999.95"}), "Decimal(4,1)"));
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Decimal32>>(std::make_tuple(4, 1), {"999.9", {}}),
+        cast(time, "Nullable(Decimal(4,1))"));
+}
+
+TEST_F(StrictCast, TemporalPolicies)
+{
+    const String target = "Nullable(MyDateTime(0))";
+    const MyDateTime zero(0);
+    const MyDateTime partial(2024, 1, 0, 0, 0, 0, 0);
+    const MyDateTime feb31(2024, 2, 31, 0, 0, 0, 0);
+    for (const auto & input : ColumnsWithTypeAndName{
+             createColumn<Nullable<String>>({"2024-02-31", {}}),
+             createColumn<Nullable<Int64>>({20240231, {}}),
+             createColumn<Nullable<Float64>>({20240231, {}}),
+             createColumn<Nullable<Decimal64>>(std::make_tuple(12, 1), {"20240231.0", {}})})
+    {
+        policy(strict_mode, insert);
+        EXPECT_THROW(cast(input, target), TiFlashException);
+        policy(loose_mode, loose_flags);
+        ASSERT_COLUMN_EQ(createDateTimeColumn({{}, {}}, 0), cast(input, target));
+        policy(strict_mode | TiDBSQLMode::ALLOW_INVALID_DATES, insert | TiDBSQLFlags::IGNORE_ZERO_IN_DATE);
+        ASSERT_COLUMN_EQ(createDateTimeColumn({feb31, {}}, 0), cast(input, target));
+    }
+    EXPECT_THROW(cast(createColumn<String>({"2024-13-01"}), target), TiFlashException);
+    EXPECT_THROW(cast(createColumn<String>({"0000-00-00"}), target), TiFlashException);
+    auto stored = createColumn<Nullable<UInt64>>({partial.toPackedUInt(), 0, {}});
+    stored.type = makeNullable(std::make_shared<DataTypeMyDate>());
+    ASSERT_COLUMN_EQ(createDateTimeColumn({partial, zero, {}}, 0), cast(stored, target));
+    policy(strict_mode, insert);
+    EXPECT_THROW(cast(stored, target), TiFlashException);
+    ASSERT_COLUMN_EQ(stored, cast(stored, "Nullable(MyDate)"));
+    auto stored_datetime = createDateTimeColumn({partial, zero, {}}, 6);
+    ASSERT_COLUMN_EQ(createDateTimeColumn({partial, zero, {}}, 0), cast(stored_datetime, target));
+    EXPECT_THROW(cast(stored_datetime, "Nullable(MyDate)"), TiFlashException);
+    for (const String text :
+         {"bad", "0000-00-00", "2024-01-00", "2024-01-01x", "2024-01-01 00:00:00x", "2024-01-01 25:00:00"})
+        EXPECT_THROW(cast(createConstColumn<String>(2, text), target), TiFlashException);
+    ASSERT_COLUMN_EQ(createDateTimeColumn({zero}, 0), cast(createColumn<Int64>({0}), target));
+    ASSERT_COLUMN_EQ(createDateTimeColumn({zero}, 0), cast(createColumn<Float64>({0}), target));
+    ASSERT_COLUMN_EQ(createDateTimeColumn({zero}, 0), cast(createDateTimeColumn({zero}, 6), target));
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({{}, {}, partial}, 0),
+        cast(createColumn<String>({"bad", "0000-00-00", "2024-01-00"}), target));
+    policy(TiDBSQLMode::STRICT_TRANS_TABLES, insert | TiDBSQLFlags::IGNORE_ZERO_IN_DATE);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({zero, partial}, 0),
+        cast(createColumn<String>({"0000-00-00", "2024-01-00"}), target));
+}
+
+TEST_F(StrictCast, DateAfterIntegerCast)
+{
+    // Replay the projection and inputs in fullstack-test/expr/date.test, plus a NULL row.
+    const auto input = createColumn<Nullable<Int64>>(
+        {0, 1, -1, 111111, 11111111111111, 20201212, 20201212111111, -20201212, -20201212111111, 99999999999999, {}},
+        "col_int");
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::ScalarFunc);
+    expr.set_sig(tipb::ScalarFuncSig::Date);
+    expr.mutable_field_type()->set_tp(TiDB::TypeDate);
+    auto * child = expr.add_children();
+    *child = columnsToTiPBExpr(
+        "tidb_cast",
+        {0, 1},
+        {input, createCastTypeConstColumn("Nullable(MyDateTime(0))")},
+        nullptr,
+        "");
+    child->set_sig(tipb::ScalarFuncSig::CastIntAsTime);
+    const auto evaluate = [&]() {
+        Block block({input});
+        DAGExpressionAnalyzer analyzer(block, *context);
+        ExpressionActionsChain chain;
+        auto & step = analyzer.initAndGetLastStep(chain);
+        const auto result = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+        step.required_output = {result};
+        chain.finalize();
+        step.actions->execute(block);
+        return block.getByName(result);
+    };
+    const auto short_date = MyDate(2011, 11, 11).toPackedUInt();
+    const auto long_date = MyDate(1111, 11, 11).toPackedUInt();
+    const auto valid = MyDate(2020, 12, 12).toPackedUInt();
+    const auto expected
+        = createColumn<Nullable<MyDate>>({{}, {}, {}, short_date, long_date, valid, valid, {}, {}, {}, {}});
+    constexpr auto flags = TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING;
+
+    policy(strict_mode, flags);
+    ASSERT_COLUMN_EQ(expected, evaluate());
+    ASSERT_EQ(getDAGContext().getWarningCount(), 6);
+
+    policy(0, flags);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<MyDate>>({0, {}, {}, short_date, long_date, valid, valid, {}, {}, {}, {}}),
+        evaluate());
+    ASSERT_EQ(getDAGContext().getWarningCount(), 5);
+
+    request.clear_sql_mode();
+    request.set_flags(flags);
+    dag_context_ptr = std::make_unique<DAGContext>(request, "LegacyDate", 1);
+    context->setDAGContext(dag_context_ptr.get());
+    ASSERT_FALSE(getDAGContext().hasSQLMode());
+    ASSERT_COLUMN_EQ(expected, evaluate());
+    ASSERT_EQ(getDAGContext().getWarningCount(), 5);
+}
+
+TEST_F(StrictCast, DateZeroModes)
+{
+    const MyDateTime zero(0);
+    const MyDateTime zero_with_time(0, 0, 0, 1, 0, 0, 0);
+    const MyDateTime zero_month(2024, 0, 15, 0, 0, 0, 0);
+    const MyDateTime zero_day(2024, 7, 0, 0, 0, 0, 0);
+    const MyDateTime year_zero(0, 5, 1, 12, 30, 1, 123456);
+    const auto input = createDateTimeColumn({zero, zero_with_time, zero_month, zero_day, year_zero, {}}, 6);
+    const auto valid = MyDate(0, 5, 1).toPackedUInt();
+    policy(TiDBSQLMode::NO_ZERO_DATE, loose_flags);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<MyDate>>({{}, 0, zero_month.toPackedUInt(), zero_day.toPackedUInt(), valid, {}}),
+        executeFunction("tidbDate", input));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 1);
+
+    policy(TiDBSQLMode::NO_ZERO_IN_DATE, loose_flags);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<MyDate>>({0, {}, {}, {}, valid, {}}), executeFunction("tidbDate", input));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 3);
+
+    policy(strict_mode, insert);
+    EXPECT_THROW(executeFunction("tidbDate", createDateTimeColumnConst(2, zero, 0)), TiFlashException);
+    EXPECT_THROW(executeFunction("tidbDate", createColumn<MyDate>({zero_day.toPackedUInt()})), TiFlashException);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<MyDate>>({valid, {}}),
+        executeFunction("tidbDate", createDateTimeColumn({year_zero, {}}, 6)));
+
+    policy(strict_mode, insert | TiDBSQLFlags::IGNORE_TRUNCATE);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<MyDate>>({{}, {}, {}, {}, valid, {}}), executeFunction("tidbDate", input));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 0);
+}
+
+TEST_F(StrictCast, DateSkipsUnselectedErrors)
+{
+    const auto valid = MyDate(2024, 5, 1).toPackedUInt();
+    const auto input = createColumn<MyDate>({0, valid});
+    const auto function = FunctionFactory::instance().get("tidbDate", *context)->build({input});
+    ASSERT_TRUE(function->canThrow());
+    Block block({input, {nullptr, function->getReturnType(), "result"}});
+    function->executeWithMask(block, {0}, 1, IColumn::Filter{0, 1});
+    ASSERT_COLUMN_EQ(createColumn<Nullable<MyDate>>({{}, valid}), block.getByPosition(1));
+    policy(loose_mode, loose_flags);
+    ASSERT_FALSE(function->canThrow());
+    policy(0, insert);
+    ASSERT_FALSE(function->canThrow());
+}
+
+TEST_F(StrictCast, ParseTimeWithCarry)
+{
+    const String target = "Nullable(MyDateTime(0))";
+    for (const String text : {"2024-02-31 23:59:59.6", "2024-01-00 23:59:59.5", "9999-12-31 23:59:59.9"})
+    {
+        SCOPED_TRACE(text);
+        const auto input = createColumn<String>({text});
+        policy(strict_mode, insert);
+        EXPECT_THROW(cast(input, target), TiFlashException);
+        policy(strict_mode | TiDBSQLMode::ALLOW_INVALID_DATES, insert | TiDBSQLFlags::IGNORE_ZERO_IN_DATE);
+        EXPECT_THROW(cast(input, target), TiFlashException);
+        policy(loose_mode, loose_flags);
+        ASSERT_COLUMN_EQ(createDateTimeColumn({{}}, 0), cast(input, target));
+    }
+    policy(strict_mode, insert);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({{{2024, 3, 1, 0, 0, 0, 0}}}, 0),
+        cast(createColumn<String>({"2024-02-29 23:59:59.5"}), target));
+    for (const auto & input :
+         ColumnsWithTypeAndName{createColumn<Float64>({0.5}), createColumn<Decimal32>(std::make_tuple(2, 1), {"0.5"})})
+        EXPECT_THROW(cast(input, target), TiFlashException);
+}
+
+TEST_F(StrictCast, TemporalRounding)
+{
+    const auto input = createDateTimeColumn({{{2024, 2, 29, 23, 59, 59, 600000}}, {}}, 6);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({20240301000000, {}}), cast(input, "Nullable(Int64)"));
+    ASSERT_COLUMN_EQ(createDateTimeColumn({{{2024, 3, 1, 0, 0, 0, 0}}, {}}, 0), cast(input, "Nullable(MyDateTime(0))"));
+    // ToNumber rounds the decimal representation, without a calendar carry.
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Decimal64>>(std::make_tuple(16, 0), {"20240229235960", {}}),
+        cast(input, "Nullable(Decimal(16,0))"));
+    const auto last = createDateTimeColumn({{{9999, 12, 31, 23, 59, 59, 900000}}}, 6);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({100000101000000}), cast(last, "Nullable(Int64)"));
+    // TiDB can retain year 10000. TiFlash cannot safely format that DATETIME.
+    EXPECT_THROW(cast(last, "Nullable(MyDateTime(0))"), TiFlashException);
+    const auto invalid = createDateTimeColumn({{{2024, 1, 0, 23, 59, 59, 600000}}}, 6);
+    policy(loose_mode, loose_flags);
+    EXPECT_THROW(cast(invalid, "Nullable(Int64)"), TiFlashException);
+    EXPECT_THROW(cast(invalid, "Nullable(MyDateTime(0))"), TiFlashException);
+}
+
+TEST_F(StrictCast, StringLengthAndBinaryPadding)
+{
+    const auto target = DataTypeString::getNullableDefaultName();
+    const auto nonnull = DataTypeString::getDefaultName();
+    tipb::FieldType tp;
+    tp.set_tp(TiDB::TypeVarString);
+    tp.set_charset("utf8mb4");
+    tp.set_flen(1);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<String>>({"你", {}}),
+        cast(createColumn<Nullable<String>>({"你", {}}), target, tp));
+    EXPECT_THROW(cast(createConstColumn<String>(2, "a "), nonnull, tp), TiFlashException);
+    for (const auto & input : ColumnsWithTypeAndName{
+             createColumn<String>({"23"}),
+             createColumn<Int64>({23}),
+             createColumn<Float64>({2.3}),
+             createColumn<Decimal32>(std::make_tuple(4, 1), {"2.3"}),
+             createDateTimeColumn({{{2024, 1, 2, 3, 4, 5, 0}}}, 0)})
+    {
+        policy(strict_mode, insert);
+        EXPECT_THROW(cast(input, target, tp), TiFlashException);
+        policy(loose_mode, loose_flags);
+        ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"2"}), cast(input, target, tp));
+    }
+    ASSERT_COLUMN_EQ(createColumn<String>({"你"}), cast(createColumn<String>({"你好"}), nonnull, tp));
+    tp.set_tp(TiDB::TypeVarchar);
+    policy(strict_mode, insert);
+    ASSERT_COLUMN_EQ(createColumn<String>({"a"}), cast(createColumn<String>({"a "}), nonnull, tp));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 1);
+    tp.set_tp(TiDB::TypeString);
+    tp.set_collate(TiDB::ITiDBCollator::BINARY);
+    tp.set_charset("binary");
+    policy(strict_mode, insert);
+    auto input = createColumn<Nullable<String>>({"x", {}});
+    tp.set_flen(8192);
+    String padded = "x";
+    padded.resize(8192, 0);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({padded, {}}), cast(input, target, tp));
+    tp.set_flen(8193);
+    EXPECT_THROW(cast(input, target, tp), TiFlashException);
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({{}, {}}), cast(input, target, tp));
+}
+
+TEST_F(StrictCast, VectorOutputMetadata)
+{
+    auto input = createColumn<Array>(std::make_tuple(std::make_shared<DataTypeFloat32>()), {Array{1.0, 2.0}}, "v");
+    Block block({input});
+    DAGExpressionAnalyzer analyzer(block, *context);
+    ExpressionActionsChain chain;
+    auto & step = analyzer.initAndGetLastStep(chain);
+    auto expr = columnsToTiPBExpr("cast_vector_float32_as_string", {0}, {input}, nullptr, "");
+    expr.mutable_field_type()->set_tp(TiDB::TypeVarString);
+    expr.mutable_field_type()->set_flen(1);
+    const auto narrow = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+    expr.mutable_field_type()->set_flen(5);
+    const auto wide = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+    ASSERT_NE(narrow, wide);
+    step.required_output = {narrow, wide};
+    chain.finalize();
+    Block strict = block;
+    EXPECT_THROW(step.actions->execute(strict), TiFlashException);
+    policy(loose_mode, loose_flags);
+    step.actions->execute(block);
+    ASSERT_COLUMN_EQ(createColumn<String>({"["}), block.getByName(narrow));
+    ASSERT_COLUMN_EQ(createColumn<String>({"[1,2]"}), block.getByName(wide));
+}
+
+TEST_F(StrictCast, NullAndMaskedRows)
+{
+    const auto all_null = createColumn<Nullable<String>>({{}, {}});
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({{}, {}}), cast(all_null, "Nullable(Int64)"));
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Decimal32>>(
+            std::make_tuple(4, 1),
+            InferredLiteralInitializerList<Nullable<Decimal32>>{{}, {}}),
+        cast(all_null, "Nullable(Decimal(4,1))"));
+    ASSERT_COLUMN_EQ(createDateTimeColumn({{}, {}}, 0), cast(all_null, "Nullable(MyDateTime(0))"));
+    auto input = createColumn<Nullable<String>>({{}, "3"});
+    input.column = ColumnNullable::create(createColumn<String>({"2x", "3"}).column, createColumn<UInt8>({1, 0}).column);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Float64>>({{}, 3}), cast(input, "Nullable(Float64)"));
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({{}, 3}), cast(input, "Nullable(Int64)"));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 0);
+    ColumnsWithTypeAndName args{
+        createColumn<String>({"2x", "3"}, "input"),
+        createConstColumn<String>(2, "Float64", "type")};
+    auto function = FunctionBuilderTiDBCast(*context).build(args);
+    Block block(args);
+    block.insert({nullptr, function->getReturnType(), "result"});
+    function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{0, 1});
+    ASSERT_COLUMN_EQ(createColumn<Float64>({0, 3}), block.getByPosition(2));
+    EXPECT_THROW(function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{1, 0}), TiFlashException);
+}
 
 TEST_F(TestTidbConversion, castIntAsInt)
 try
@@ -1038,6 +1606,7 @@ CATCH
 TEST_F(TestTidbConversion, castIntAsTime)
 try
 {
+    getDAGContext().setFlags(TiDBSQLFlags::TRUNCATE_AS_WARNING | TiDBSQLFlags::IGNORE_ZERO_IN_DATE);
     ASSERT_COLUMN_EQ(
         createDateTimeColumn({{}, {{2021, 10, 26, 16, 8, 59, 0}}}, 6),
         executeFunction(
@@ -1066,11 +1635,13 @@ try
         executeFunction(
             func_name,
             {createColumn<Nullable<UInt32>>({MAX_UINT32}), createCastTypeConstColumn("Nullable(MyDateTime(6))")}));
-    ASSERT_COLUMN_EQ(
-        createDateTimeColumn({{}}, 6),
-        executeFunction(
-            func_name,
-            {createColumn<Nullable<UInt64>>({0}), createCastTypeConstColumn("Nullable(MyDateTime(6))")}));
+    const ColumnsWithTypeAndName zero_args{
+        createColumn<Nullable<UInt64>>({0}),
+        createCastTypeConstColumn("Nullable(MyDateTime(6))")};
+    ASSERT_FALSE(getDAGContext().hasSQLMode());
+    ASSERT_COLUMN_EQ(createDateTimeColumn({{}}, 6), executeFunction(func_name, zero_args));
+    getDAGContext().setSQLMode(0);
+    ASSERT_COLUMN_EQ(createDateTimeColumn({MyDateTime(0)}, 6), executeFunction(func_name, zero_args));
     ASSERT_COLUMN_EQ(
         createDateTimeColumn({{}, {}}, 6),
         executeFunction(
@@ -1206,10 +1777,6 @@ try
     testOnlyNull<Float64, Decimal128>();
     testOnlyNull<Float64, Decimal256>();
 
-    // TODO fix:
-    // for tidb, cast(12.213f as decimal(x, x)) throw warnings: Truncated incorrect DECIMAL value: '-12.21300029754638.
-    // tiflash is same as mysql, don't throw warnings.
-
     testNotOnlyNull<Float32, Decimal32>(0, DecimalField32(0, 0), std::make_tuple(9, 0));
     testNotOnlyNull<Float32, Decimal32>(12.213f, DecimalField32(12213, 3), std::make_tuple(9, 3));
     testNotOnlyNull<Float32, Decimal32>(-12.213f, DecimalField32(-12213, 3), std::make_tuple(9, 3));
@@ -1280,10 +1847,6 @@ try
 
 
     // test round
-    // TODO fix:
-    // in default mode
-    // for round test, tidb throw warnings: Truncated incorrect DECIMAL value: xxx
-    // tiflash is same as mysql, don't throw warnings.
     auto & dag_context = getDAGContext();
     UInt64 ori_flags = dag_context.getFlags();
     dag_context.addFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING);
@@ -1347,31 +1910,23 @@ try
         DecimalField256(static_cast<Int256>(-1222), 2),
         std::make_tuple(65, 2));
 
-    // Not compatible with MySQL/TiDB.
-    // MySQL/TiDB: 34028199169636080000000000000000000000.00
-    // TiFlash:    34028199169636079590747176440761942016.00
+    // TiDB rounds the shortest representation of the promoted double.
     testNotOnlyNull<Float32, Decimal256>(
         3.40282e+37f,
-        DecimalField256(Decimal256(Int256("3402819916963607959074717644076194201600")), 2),
+        DecimalField256(Decimal256(Int256("3402819916963608000000000000000000000000")), 2),
         std::make_tuple(50, 2));
-    // MySQL/TiDB: 34028200000000000000000000000000000000.00
-    // TiFlash:    34028200000000004441521809130870213181.44
     testNotOnlyNull<Float64, Decimal256>(
         3.40282e+37,
-        DecimalField256(Decimal256(Int256("3402820000000000444152180913087021318144")), 2),
+        DecimalField256(Decimal256(Int256("3402820000000000000000000000000000000000")), 2),
         std::make_tuple(50, 2));
 
-    // MySQL/TiDB: 123.12345886230469000000
-    // TiFlash:    123.12345886230470197248
     testNotOnlyNull<Float32, Decimal256>(
         123.123456789123456789f,
-        DecimalField256(Decimal256(Int256("12312345886230470197248")), 20),
+        DecimalField256(Decimal256(Int256("12312345886230469000000")), 20),
         std::make_tuple(50, 20));
-    // MySQL/TiDB: 123.12345886230469000000
-    // TiFlash:    123.12345678912344293376
     testNotOnlyNull<Float64, Decimal256>(
         123.123456789123456789,
-        DecimalField256(Decimal256(Int256("12312345678912344293376")), 20),
+        DecimalField256(Decimal256(Int256("12312345678912345000000")), 20),
         std::make_tuple(50, 20));
 
     dag_context.setFlags(ori_flags);
@@ -1382,6 +1937,7 @@ CATCH
 TEST_F(TestTidbConversion, castRealAsTime)
 try
 {
+    getDAGContext().setFlags(TiDBSQLFlags::TRUNCATE_AS_WARNING | TiDBSQLFlags::IGNORE_ZERO_IN_DATE);
     testOnlyNull<Float32, MyDateTime>();
     testOnlyNull<Float64, MyDateTime>();
 
@@ -1389,7 +1945,7 @@ try
     testReturnNull<Float32, MyDateTime>(12.213, 6);
     testReturnNull<Float32, MyDateTime>(-12.213, 6);
     testReturnNull<Float32, MyDateTime>(MAX_FLOAT32, 6);
-    testReturnNull<Float32, MyDateTime>(MIN_FLOAT32, 6);
+    testNotOnlyNull<Float32, MyDateTime>(MIN_FLOAT32, MyDateTime(0), 6);
 
     testNotOnlyNull<Float32, MyDateTime>(0, {0, 0, 0, 0, 0, 0, 0}, 6);
     testNotOnlyNull<Float32, MyDateTime>(111, {2000, 1, 11, 0, 0, 0, 0}, 6);
@@ -1399,7 +1955,7 @@ try
     testReturnNull<Float64, MyDateTime>(12.213, 6);
     testReturnNull<Float64, MyDateTime>(-12.213, 6);
     testReturnNull<Float64, MyDateTime>(MAX_FLOAT64, 6);
-    testReturnNull<Float64, MyDateTime>(MIN_FLOAT64, 6);
+    testNotOnlyNull<Float64, MyDateTime>(MIN_FLOAT64, MyDateTime(0), 6);
     testReturnNull<Float64, MyDateTime>(1.1, 6);
     testReturnNull<Float64, MyDateTime>(48.1, 6);
     testReturnNull<Float64, MyDateTime>(100.1, 6);
@@ -1433,6 +1989,7 @@ CATCH
 TEST_F(TestTidbConversion, castDecimalAsTime)
 try
 {
+    getDAGContext().setFlags(TiDBSQLFlags::TRUNCATE_AS_WARNING | TiDBSQLFlags::IGNORE_ZERO_IN_DATE);
     testReturnNull<Decimal64, MyDateTime>(DecimalField64(11, 1), std::make_tuple(19, 1), 6);
     testReturnNull<Decimal64, MyDateTime>(DecimalField64(481, 1), std::make_tuple(19, 1), 6);
     testReturnNull<Decimal64, MyDateTime>(DecimalField64(1001, 1), std::make_tuple(19, 1), 6);
@@ -2496,7 +3053,7 @@ TEST_F(TestTidbConversion, castStringAsDateTime3595)
 try
 {
     auto & dag_context = getDAGContext();
-    dag_context.addFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING);
+    dag_context.addFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING | TiDBSQLFlags::IGNORE_ZERO_IN_DATE);
     auto to_datetime_column = createConstColumn<String>(1, "Nullable(MyDateTime(6))");
     ColumnWithTypeAndName expect_datetime_column(
         createColumn<Nullable<DataTypeMyDateTime::FieldType>>({{}}).column,

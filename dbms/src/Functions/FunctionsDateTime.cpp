@@ -200,6 +200,89 @@ public:
     }
 };
 
+// DATE(expr) checks the original time before dropping its time of day.
+// Keep these SQL-mode checks separate from the generic toMyDate conversion.
+class FunctionTiDBDate final : public IFunction
+{
+public:
+    static constexpr auto name = "tidbDate";
+    explicit FunctionTiDBDate(const Context & context_)
+        : context(context_)
+    {}
+    static FunctionPtr create(const Context & context) { return std::make_shared<FunctionTiDBDate>(context); }
+
+    String getName() const override { return name; }
+    size_t getNumberOfArguments() const override { return 1; }
+    bool useDefaultImplementationForConstants() const override { return true; }
+    bool useDefaultImplementationForNulls() const override { return false; }
+
+    bool canThrow() const override
+    {
+        const auto * dag = context.getDAGContext();
+        return dag && dag->hasSQLMode(TiDBSQLMode::NO_ZERO_DATE | TiDBSQLMode::NO_ZERO_IN_DATE)
+            && dag->canThrowOnTruncate();
+    }
+
+    DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
+    {
+        if (!arguments[0]->onlyNull() && !removeNullable(arguments[0])->isMyDateOrMyDateTime())
+            throw Exception("DATE requires a MyDate or MyDateTime argument", ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
+        return makeNullable(std::make_shared<DataTypeMyDate>());
+    }
+
+    void executeImpl(Block & block, const ColumnNumbers & arguments, size_t result) const override
+    {
+        const auto & input = block.getByPosition(arguments[0]);
+        auto & output = block.getByPosition(result);
+        if (input.type->onlyNull())
+        {
+            output.column = output.type->createColumnConst(input.column->size(), Null());
+            return;
+        }
+
+        auto * dag = context.getDAGContext();
+        const bool no_zero_date = dag && dag->hasSQLMode(TiDBSQLMode::NO_ZERO_DATE);
+        const bool no_zero_in_date = dag && dag->hasSQLMode(TiDBSQLMode::NO_ZERO_IN_DATE);
+        const auto * datetime = checkAndGetDataType<DataTypeMyDateTime>(removeNullable(input.type).get());
+        const auto * nullable = checkAndGetColumn<ColumnNullable>(input.column.get());
+        const auto & nested = nullable ? nullable->getNestedColumn() : *input.column;
+        const auto & values = assert_cast<const ColumnUInt64 &>(nested).getData();
+        auto dates = ColumnUInt64::create(values.size(), 0);
+        auto nulls = ColumnUInt8::create(values.size(), 0);
+        auto & result_dates = dates->getData();
+        auto & null_map = nulls->getData();
+        for (size_t i = 0; i < values.size(); ++i)
+        {
+            if (nullable && nullable->isNullAt(i))
+            {
+                null_map[i] = 1;
+                continue;
+            }
+
+            const auto packed = values[i];
+            if (packed == 0 ? no_zero_date : no_zero_in_date && hasZeroMonthOrDay(packed))
+            {
+                const auto text
+                    = datetime ? MyDateTime(packed).toString(datetime->getFraction()) : MyDate(packed).toString();
+                dag->handleInvalidTime(fmt::format("Incorrect datetime value: '{}'", text), Errors::Types::WrongValue);
+                null_map[i] = 1;
+                continue;
+            }
+            result_dates[i] = packed & MyTimeBase::YMD_MASK;
+        }
+        output.column = ColumnNullable::create(std::move(dates), std::move(nulls));
+    }
+
+private:
+    static bool hasZeroMonthOrDay(UInt64 packed)
+    {
+        const MyDate date(packed);
+        return date.month == 0 || date.day == 0;
+    }
+
+    const Context & context;
+};
+
 void registerFunctionsDateTime(FunctionFactory & factory)
 {
     factory.registerFunction<FunctionMyTimeZoneConverter<true>>();
@@ -267,6 +350,7 @@ void registerFunctionsDateTime(FunctionFactory & factory)
     factory.registerFunction<FunctionTiDBTimestampDiff>();
     factory.registerFunction<FunctionExtractMyDateTime>();
     factory.registerFunction<FunctionExtractMyDateTimeFromString>();
+    factory.registerFunction<FunctionTiDBDate>();
     factory.registerFunction<FunctionTiDBDateDiff>();
     factory.registerFunction<FunctionToTiDBDayOfWeek>();
     factory.registerFunction<FunctionToTiDBDayOfYear>();

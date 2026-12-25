@@ -169,7 +169,7 @@ struct MyDate : public MyTimeBase
     }
 };
 
-bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate = true);
+bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate = true, bool allowInvalidDate = false);
 
 struct MyDateTimeFormatter
 {
@@ -221,7 +221,8 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     const String & str,
     int8_t fsp = DefaultFsp,
     CheckTimeFunc checkTimeFunc = DefaultCheckTimeFunc,
-    bool isFloat = DefaultIsFloat);
+    bool isFloat = DefaultIsFloat,
+    bool allowInvalidDate = false);
 
 Field parseMyDuration(const String & str, int8_t fsp = DefaultFsp);
 

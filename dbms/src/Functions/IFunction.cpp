@@ -218,6 +218,23 @@ void executeWithMaskDefault(
 }
 } // namespace
 
+void executeOnNonNullRows(
+    const String & name,
+    Block & block,
+    const ColumnNumbers & arguments,
+    size_t result,
+    const IColumn::Filter & null_map,
+    const std::function<void(Block &, const ColumnNumbers &, size_t)> & execute)
+{
+    IColumn::Filter mask(null_map.size());
+    for (size_t i = 0; i < mask.size(); ++i)
+        mask[i] = !null_map[i];
+    executeWithMaskDefault(name, true, block, arguments, result, mask, execute);
+    auto & column = block.getByPosition(result).column;
+    if (auto materialized = column->convertToFullColumnIfConst())
+        column = std::move(materialized);
+}
+
 NullPresence getNullPresense(const Block & block, const ColumnNumbers & args)
 {
     NullPresence res;
