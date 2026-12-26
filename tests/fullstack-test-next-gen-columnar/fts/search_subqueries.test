@@ -1,0 +1,161 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+mysql> drop table if exists test.fts_ci_parents, test.fts_ci_notes;
+mysql> create table test.fts_ci_parents (
+    id int primary key, region int, body text, fulltext index ft(body) with parser standard);
+mysql> create table test.fts_ci_notes (
+    id int primary key, pid int, bucket int, enabled int, title text, body text,
+    fulltext index ft(title,body) with parser standard);
+func> wait_table test fts_ci_parents fts_ci_notes
+mysql> insert into test.fts_ci_parents values
+    (1,1,'cat target'), (2,1,'dog target'), (3,2,'cat dog target'), (4,2,'other'), (5,1,'cat outside');
+mysql> insert into test.fts_ci_notes values
+    (10,1,1,1,'blue','sky'), (11,1,1,1,'sea','blue'), (12,1,1,0,'blue','sky'),
+    (20,2,1,1,'red','sky'), (30,3,2,1,'blue','ink'), (31,3,2,1,'red','ink'),
+    (40,4,2,0,'lake','blue'), (50,null,2,1,'sea','blue');
+
+# QRY-033. Two joined rows belong to one parent. Two matching parents
+# expand to four rows. Grouping before LIMIT also changes the second ID.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select p.id,n.id as note from test.fts_ci_parents p join test.fts_ci_notes n on p.id=n.pid where fts_match_word('target',p.body) order by p.id,n.id limit 2;
+    select p.id,n.id as note from (select id from test.fts_ci_parents where fts_match_word('target',body) order by id limit 2) p join test.fts_ci_notes n on p.id=n.pid order by p.id,n.id;
+id	note
+1	10
+1	11
+id	note
+1	10
+1	11
+1	12
+2	20
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select p.id,count(*) as cnt from test.fts_ci_parents p join test.fts_ci_notes n on p.id=n.pid where fts_match_word('target',p.body) group by p.id order by cnt desc,p.id limit 2;
+    select p.id,count(*) as cnt from (select id from test.fts_ci_parents where fts_match_word('target',body) order by id limit 2) p join test.fts_ci_notes n on p.id=n.pid group by p.id order by cnt desc,p.id;
+id	cnt
+1	3
+3	2
+id	cnt
+1	3
+2	1
+
+# QRY-034. Multiple matching notes yield a single parent. Rebinding
+# returns to the first region after checking that note 40 is disabled.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    prepare q from 'select p.id from test.fts_ci_parents p where p.region=? and exists (select 1 from test.fts_ci_notes n where n.pid=p.id and n.enabled=1 and fts_match_word(''blue'',n.title,n.body)) order by p.id';
+    set @a=1, @b=2;
+    execute q using @a;
+    execute q using @b;
+    execute q using @a;
+    deallocate prepare q;
+id
+1
+id
+3
+id
+1
+
+# Note 50 has a NULL parent. Including it makes NOT IN unknown for all
+# otherwise unmatched rows, unlike a correlated NOT EXISTS.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select p.id from test.fts_ci_parents p where not exists (select 1 from test.fts_ci_notes n where n.pid=p.id and n.enabled=1 and fts_match_word('blue',n.title,n.body)) order by p.id;
+    select count(*) as cnt from test.fts_ci_parents where id not in (select pid from test.fts_ci_notes where fts_match_word('blue',title,body));
+    select id from test.fts_ci_parents where id not in (select pid from test.fts_ci_notes where fts_match_word('blue',title,body) and pid is not null) order by id;
+id
+2
+4
+5
+cnt
+0
+id
+2
+5
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select p.id,(select fts_match_word('blue',n.title,n.body) from test.fts_ci_notes n where n.pid=p.id limit 1) from test.fts_ci_parents p;
+{#REGEXP}^ERROR 1221 .*in SELECT requires a matching.*
+
+# TiDB #73577. Restore the outer search scope after a subquery, with
+# either predicate order. ID 5 matches the term but has no notes.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_parents where id in (select pid from test.fts_ci_notes) and fts_match_word('cat',body);
+    select id from test.fts_ci_parents where id in (select pid from test.fts_ci_notes) and fts_match_word('cat',body) order by id;
+    select id from test.fts_ci_parents where fts_match_word('cat',body) and id in (select pid from test.fts_ci_notes) order by id;
+TiDB_JSON
+{#REGEXP}^.*mpp\[tiflash\].*(?:ftsIndex|textSearch):.*
+id
+1
+3
+id
+1
+3
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    prepare q from 'select id from test.fts_ci_parents where id in (select pid from test.fts_ci_notes where bucket=?) and fts_match_word(''cat'',body) order by id';
+    set @bucket=1;
+    execute q using @bucket;
+    set @bucket=2;
+    execute q using @bucket;
+    execute q using @bucket;
+    deallocate prepare q;
+id
+1
+id
+3
+id
+3
+
+# Both scopes use the same physical index with different words.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_parents where id in (select id from test.fts_ci_parents where fts_match_word('dog',body)) and fts_match_word('cat',body) order by id;
+id
+3
+
+mysql> drop table test.fts_ci_parents, test.fts_ci_notes;
+
+# QRY-035. NGRAM pages and two readers of the same materialized CTE
+# must preserve the multibyte text and the duplicate payload.
+mysql> drop table if exists test.fts_ci_words;
+mysql> create table test.fts_ci_words (
+    id int primary key, body text, fulltext index ft(body) with parser ngram(min_gram=2,max_gram=2,granularity='char'));
+func> wait_table test fts_ci_words
+mysql> insert into test.fts_ci_words values (1,'台灣啤酒'), (2,'台灣茶'), (3,'啤酒花'), (4,'台灣啤酒'), (5,null), (6,'黑啤酒');
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,body from test.fts_ci_words where fts_match_word('啤酒',body) order by id limit 2;
+    select id,body from test.fts_ci_words where fts_match_word('啤酒',body) order by id limit 2 offset 2;
+    select id,body from test.fts_ci_words where fts_match_word('啤酒',body) order by id limit 2 offset 4;
+id	body
+1	台灣啤酒
+3	啤酒花
+id	body
+4	台灣啤酒
+6	黑啤酒
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' with hits as (select id,body from test.fts_ci_words where fts_match_word('啤酒',body) limit 10)
+    select h.id,h.body,t.n from hits h join (select body,count(*) as n from hits group by body) t on h.body=t.body order by h.id;
+TiDB_JSON
+{#REGEXP}^(?=.*CTEFullScan.*CTE:hits\b).*mpp\[tiflash\].*(?:ftsIndex|textSearch):.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    with hits as (select id,body from test.fts_ci_words where fts_match_word('啤酒',body) limit 10)
+    select h.id,h.body,t.n from hits h join (select body,count(*) as n from hits group by body) t on h.body=t.body order by h.id;
+id	body	n
+1	台灣啤酒	2
+3	啤酒花	1
+4	台灣啤酒	2
+6	黑啤酒	1
+
+mysql> drop table test.fts_ci_words;

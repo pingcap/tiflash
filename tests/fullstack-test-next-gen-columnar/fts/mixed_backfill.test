@@ -1,0 +1,106 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FTS-DDL-031. Preserve separate committed versions before ADD FULLTEXT.
+# IDs 70 and 140 are rewritten twice. ID 210 is rewritten twice and deleted.
+mysql> drop table if exists test.fts_ci_mixed_docs;
+mysql> create table test.fts_ci_mixed_docs (id int primary key, body text, category int);
+for> base 0 60 120 180
+mysql> insert into test.fts_ci_mixed_docs (id,body,category) with recursive seq(n) as (select {base}+1 union all select n+1 from seq where n<{base}+60) select n,
+    concat('doc ',lpad(n,3,'0'),' ',elt(mod(n,4)+1,'banana alpha','banana beta','kiwi gamma','mango delta')),mod(n,3)+1 from seq;
+endfor>
+mysql> update test.fts_ci_mixed_docs set body=concat('doc ',lpad(id,3,'0'),' banana refreshed') where mod(id,10)=0;
+mysql> update test.fts_ci_mixed_docs set body=concat('doc ',lpad(id,3,'0'),' kiwi rewritten') where mod(id,14)=0;
+mysql> delete from test.fts_ci_mixed_docs where mod(id,15)=0;
+
+# Derive the current version from the key, with the last change taking priority.
+mysql> set session tidb_isolation_read_engines='tikv';
+    select count(*) as live_rows,sum(mod(id,15)=0 or category<>mod(id,3)+1 or body<>concat('doc ',lpad(id,3,'0'),' ',
+    case when mod(id,14)=0 then 'kiwi rewritten' when mod(id,10)=0 then 'banana refreshed' else elt(mod(id,4)+1,'banana alpha','banana beta','kiwi gamma','mango delta') end)) as mismatches from test.fts_ci_mixed_docs;
+live_rows	mismatches
+224	0
+
+mysql> alter table test.fts_ci_mixed_docs set tiflash replica 1;
+func> wait_table test fts_ci_mixed_docs
+mysql> alter table test.fts_ci_mixed_docs add fulltext index ft(body);
+func> wait_table test fts_ci_mixed_docs
+
+# The common term checks all live keys. Individual terms catch stale postings
+# even when the lookup returns the right version of the document.
+for> term doc banana kiwi mango alpha beta gamma delta refreshed rewritten
+mysql> set session group_concat_max_len=16384;
+    set session tidb_isolation_read_engines='tikv';
+    set @expected=(select group_concat(concat_ws(':',id,body,category) order by id) from test.fts_ci_mixed_docs where concat(' ',body,' ') like '% {term} %');
+    set session tidb_isolation_read_engines='tiflash';
+    select group_concat(concat_ws(':',id,body,category) order by id)=@expected as same_rows from test.fts_ci_mixed_docs where fts_match_word('{term}',body);
+same_rows
+1
+endfor>
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select group_concat(id order by id) as matching_ids from test.fts_ci_mixed_docs where fts_match_word('banana',body) and category=1;
+matching_ids
+9,12,21,24,33,36,48,57,69,72,81,93,96,108,117,129,132,141,144,153,156,177,189,192,201,204,213,216,228,237
+mysql> drop table test.fts_ci_mixed_docs;
+
+# FTS-DDL-011. Replace two independent indexes with one covering both
+# columns. A document with hits in both columns must only appear once.
+mysql> drop table if exists test.fts_ci_rebuild_pair;
+mysql> create table test.fts_ci_rebuild_pair (id int primary key, title text, body text, fulltext index ft_title(title), fulltext index ft_body(body));
+func> wait_table test fts_ci_rebuild_pair
+mysql> insert into test.fts_ci_rebuild_pair values (1,'pear','apple'),(2,'pear','pear'),(3,'apple','apple');
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_rebuild_pair where fts_match_word('apple',title);
+    select id from test.fts_ci_rebuild_pair where fts_match_word('apple',body) order by id;
+id
+3
+id
+1
+3
+
+mysql> alter table test.fts_ci_rebuild_pair drop index ft_title, drop index ft_body;
+mysql> create fulltext index ft_pair on test.fts_ci_rebuild_pair(title,body);
+func> wait_table test fts_ci_rebuild_pair
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,title,body from test.fts_ci_rebuild_pair where fts_match_word('apple',title,body) order by id;
+id	title	body
+1	pear	apple
+3	apple	apple
+
+mysql> drop index ft_pair on test.fts_ci_rebuild_pair;
+mysql> create fulltext index ft_pair on test.fts_ci_rebuild_pair(title,body) with parser standard;
+func> wait_table test fts_ci_rebuild_pair
+mysql> select index_name as idx,column_name as col,seq_in_index as pos from information_schema.statistics where table_schema='test' and table_name='fts_ci_rebuild_pair' and index_name<>'PRIMARY' order by seq_in_index;
+idx	col	pos
+ft_pair	title	1
+ft_pair	body	2
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,title,body from test.fts_ci_rebuild_pair where fts_match_word('apple',title,body) order by id;
+id	title	body
+1	pear	apple
+3	apple	apple
+mysql> drop index ft_pair on test.fts_ci_rebuild_pair;
+
+# Reuse the old title index name. The former body coverage must be gone.
+mysql> create fulltext index ft_title on test.fts_ci_rebuild_pair(title);
+func> wait_table test fts_ci_rebuild_pair
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,title,body from test.fts_ci_rebuild_pair where fts_match_word('apple',title);
+id	title	body
+3	apple	apple
+for> fields body title,body
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_rebuild_pair where fts_match_word('apple',{fields});
+{#REGEXP}^ERROR 1221 .*does not cover column.*
+endfor>
+mysql> drop table test.fts_ci_rebuild_pair;

@@ -1,0 +1,122 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Use one index for both searchable fields. The group is deliberately
+# absent from the index, so an OR on grp cannot use this search alone.
+mysql> drop table if exists test.fts_ci_terms, test.fts_ci_replies;
+mysql> create table test.fts_ci_terms (
+    id int primary key, body text, title text, grp int, fulltext index ft(body,title) with parser standard);
+mysql> create table test.fts_ci_replies (
+    id int primary key, parent int, body text, fulltext index ft(body) with parser standard);
+func> wait_table test fts_ci_terms fts_ci_replies
+mysql> insert into test.fts_ci_terms values
+    (1,'alpha beta','beta',1), (2,'alpha','other',1), (3,'beta','beta',2),
+    (4,'delta','beta',2), (5,null,'other',3), (6,'alpha delta','beta',4);
+mysql> insert into test.fts_ci_replies values (10,1,'alpha'), (11,1,'other'), (12,3,'alpha'), (13,4,'other');
+
+# QRY-005/007. One search scan handles both disjuncts, including the
+# document that matches both. Reordering or repeating terms preserves IDs.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_terms where fts_match_word('alpha',body) or fts_match_word('beta',body);
+TiDB_JSON
+{#REGEXP}^(?!.*(?:ftsIndex|textSearch):.*(?:ftsIndex|textSearch):).*mpp\[tiflash\].*(?:ftsIndex|textSearch):.*\bOR\b.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_terms where fts_match_word('alpha',body) or fts_match_word('beta',body) order by id;
+    select id from test.fts_ci_terms where fts_match_word('beta',body) or fts_match_word('alpha',body) or fts_match_word('beta',body) order by id;
+id
+1
+2
+3
+6
+id
+1
+2
+3
+6
+
+# Two independent top-level matches require separate search branches.
+for> field body title
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_terms where fts_match_word('alpha',body) and fts_match_word('beta',{field});
+{#REGEXP}^ERROR 1221 .*
+endfor>
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_terms where fts_match_word('alpha',body) intersect select id from test.fts_ci_terms where fts_match_word('beta',title) order by id;
+    select id from test.fts_ci_terms where fts_match_word('alpha',body) except select id from test.fts_ci_terms where fts_match_word('beta',body) order by id;
+id
+1
+6
+id
+2
+6
+
+# QRY-037. AND binds before OR. Requiring alpha in both branches excludes
+# row 4. Negating beta in the first branch swaps row 1 for row 2.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_terms where fts_match_word('alpha',body) and fts_match_word('beta',body) or fts_match_word('delta',body) order by id;
+    select id from test.fts_ci_terms where (fts_match_word('alpha',body) and fts_match_word('delta',body)) or (fts_match_word('alpha',body) and fts_match_word('beta',body)) order by id;
+    select id from test.fts_ci_terms where (fts_match_word('alpha',body) and not fts_match_word('beta',body)) or fts_match_word('delta',body) order by id;
+id
+1
+4
+6
+id
+1
+6
+id
+2
+4
+6
+
+# Duplicating a disjunct must preserve the multiplicity of the join.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select h.id,d.id as peer from (select id,grp from test.fts_ci_terms where fts_match_word('alpha',body) or fts_match_word('alpha',body)) h join test.fts_ci_terms d on h.grp=d.grp order by h.id,d.id;
+id	peer
+1	1
+1	2
+2	1
+2	2
+6	6
+
+# PLAN-008. The ordinary branch is the only source of IDs 3 and 4.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_terms where fts_match_word('alpha',body) or grp=2;
+{#REGEXP}^ERROR 1221 .*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_terms where fts_match_word('alpha',body) union select id from test.fts_ci_terms where grp=2 order by id;
+id
+1
+2
+3
+4
+6
+
+# QRY-038. Each side of the join contributes an exclusive hit and both
+# contribute (1,10). A single search cannot evaluate this cross-table OR.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select l.id,r.id from test.fts_ci_terms l join test.fts_ci_replies r on l.id=r.parent where fts_match_word('alpha',l.body) or fts_match_word('alpha',r.body);
+{#REGEXP}^ERROR 1221 .*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select l.id,r.id as reply from test.fts_ci_terms l join test.fts_ci_replies r on l.id=r.parent where fts_match_word('alpha',l.body)
+    union select l.id,r.id from test.fts_ci_terms l join test.fts_ci_replies r on l.id=r.parent where fts_match_word('alpha',r.body) order by 1,2;
+id	reply
+1	10
+1	11
+3	12
+
+mysql> drop table test.fts_ci_terms, test.fts_ci_replies;

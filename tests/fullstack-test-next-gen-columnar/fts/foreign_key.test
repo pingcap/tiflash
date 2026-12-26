@@ -1,0 +1,138 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FTS-DML-021. Two tenants share a term. Change only one parent's composite
+# key and compare the two referential actions with the corresponding TiKV rows.
+mysql> drop table if exists test.fts_ci_cascade, test.fts_ci_set_null;
+mysql> drop table if exists test.fts_ci_topics;
+mysql> create table test.fts_ci_topics (tenant int, label varchar(40), primary key (tenant,label));
+mysql> set foreign_key_checks=1;
+    create table test.fts_ci_cascade (id int primary key, tenant int, label varchar(40),
+    foreign key (tenant,label) references test.fts_ci_topics(tenant,label) on update cascade on delete cascade);
+    create table test.fts_ci_set_null (id int primary key, tenant int, label varchar(40),
+    foreign key (tenant,label) references test.fts_ci_topics(tenant,label) on update set null on delete set null);
+mysql> insert into test.fts_ci_topics values (1,'sunshine'),(2,'sunshine'),(2,'lollipops');
+
+for> action cascade set_null
+mysql> alter table test.fts_ci_{action} set tiflash replica 1;
+func> wait_table test fts_ci_{action}
+mysql> alter table test.fts_ci_{action} add fulltext index ft(label);
+mysql> insert into test.fts_ci_{action} values (1,1,'sunshine'),(2,2,'sunshine'),(3,2,'lollipops');
+func> fts_state prepare_backfill indexed fts_ci_{action} "id=2" label
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_{action} where fts_match_word('sunshine',label) order by id;
+id
+1
+2
+endfor>
+
+mysql> set foreign_key_checks=1; update test.fts_ci_topics set label='rainbows' where tenant=2 and label='sunshine';
+mysql> set session tidb_isolation_read_engines='tikv';
+    select id,tenant,label from test.fts_ci_cascade order by id;
+    select id,tenant,label from test.fts_ci_set_null order by id;
+id	tenant	label
+1	1	sunshine
+2	2	rainbows
+3	2	lollipops
+id	tenant	label
+1	1	sunshine
+2	NULL	NULL
+3	2	lollipops
+
+for> action cascade set_null
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_{action} where fts_match_word('sunshine',label);
+    select id from test.fts_ci_{action} where fts_match_word('lollipops',label);
+id
+1
+id
+3
+endfor>
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_cascade where fts_match_word('rainbows',label);
+    select count(*) as hits from test.fts_ci_set_null where fts_match_word('rainbows',label);
+id
+2
+hits
+0
+
+mysql> set foreign_key_checks=1; delete from test.fts_ci_topics where tenant=2 and label='lollipops';
+mysql> set session tidb_isolation_read_engines='tikv';
+    select id,tenant,label from test.fts_ci_cascade order by id;
+    select id,tenant,label from test.fts_ci_set_null order by id;
+id	tenant	label
+1	1	sunshine
+2	2	rainbows
+id	tenant	label
+1	1	sunshine
+2	NULL	NULL
+3	NULL	NULL
+
+for> action cascade set_null
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_{action} where fts_match_word('lollipops',label);
+    select id from test.fts_ci_{action} where fts_match_word('sunshine',label);
+hits
+0
+id
+1
+endfor>
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_cascade where fts_match_word('rainbows',label);
+id
+2
+mysql> drop table test.fts_ci_cascade, test.fts_ci_set_null;
+mysql> drop table test.fts_ci_topics;
+
+# FTS-DML-022. Cascading the primary key must move the posting even though
+# the indexed text is unchanged. Move it back to a previously used handle.
+mysql> drop table if exists test.fts_ci_fk_docs;
+mysql> drop table if exists test.fts_ci_fk_ids;
+mysql> create table test.fts_ci_fk_ids (id bigint unsigned primary key);
+mysql> set foreign_key_checks=1;
+    create table test.fts_ci_fk_docs (id bigint unsigned primary key clustered, body varchar(200),
+    foreign key (id) references test.fts_ci_fk_ids(id) on update cascade);
+mysql> alter table test.fts_ci_fk_docs set tiflash replica 1;
+func> wait_table test fts_ci_fk_docs
+mysql> alter table test.fts_ci_fk_docs add fulltext index ft(body);
+mysql> insert into test.fts_ci_fk_ids values (1),(2);
+mysql> insert into test.fts_ci_fk_docs values (1,'shared sunshine'),(2,'shared lollipops');
+func> fts_state prepare_backfill indexed fts_ci_fk_docs "id=1" body
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,body from test.fts_ci_fk_docs where fts_match_word('shared',body) order by id;
+    select id from test.fts_ci_fk_docs where fts_match_word('sunshine',body);
+id	body
+1	shared sunshine
+2	shared lollipops
+id
+1
+
+for> new_id 3 1
+mysql> set foreign_key_checks=1; update test.fts_ci_fk_ids set id={new_id} where id<>2;
+mysql> set session tidb_isolation_read_engines='tikv';
+    select id,body from test.fts_ci_fk_docs order by body;
+    set session tidb_isolation_read_engines='tiflash';
+    select id,body from test.fts_ci_fk_docs where fts_match_word('shared',body) order by body;
+    select id from test.fts_ci_fk_docs where fts_match_word('sunshine',body);
+id	body
+2	shared lollipops
+{new_id}	shared sunshine
+id	body
+2	shared lollipops
+{new_id}	shared sunshine
+id
+{new_id}
+endfor>
+mysql> drop table test.fts_ci_fk_docs;
+mysql> drop table test.fts_ci_fk_ids;

@@ -35,11 +35,11 @@ import time
 from urllib.request import urlopen
 
 
-def mysql(query):
+def mysql(query, timeout=10):
     # run-test.py appends the suite's mysql command (ending in -e) to each func>.
     command = shlex.split(sys.argv[-1])
     # Use the same timezone for TIMESTAMP handles as the backfill fixture.
-    output = subprocess.check_output(command + ["set time_zone='+00:00'; " + query], timeout=10, encoding="utf-8")
+    output = subprocess.check_output(command + ["set time_zone='+00:00'; " + query], timeout=timeout, encoding="utf-8")
     return [line.split("\t") for line in output.splitlines()[1:]]
 
 

@@ -138,12 +138,9 @@ id
 # Apply ordering and filtering to the combined result of two searches.
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from (select id from test.fts_ci_docs where fts_match_word('red', body) union all select id from test.fts_ci_links where fts_match_word('red', body)) as hits order by id desc limit 2;
-+----+
-| id |
-+----+
-| 3  |
-| 4  |
-+----+
+id
+4
+3
 
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from (select id from test.fts_ci_docs where fts_match_word('red', body) union select id from test.fts_ci_links where fts_match_word('red', body)) as hits where id>=3;
 +----+

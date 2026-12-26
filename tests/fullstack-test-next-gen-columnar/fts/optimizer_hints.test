@@ -1,0 +1,127 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CSE #2719. Parameterize the ordinary predicate in both EXPLAIN and the
+# scored TopN query. Rebind it without re-preparing the statement.
+mysql> drop table if exists test.fts_ci_prepared_topn;
+mysql> create table test.fts_ci_prepared_topn (
+    id bigint primary key, fs_id bigint not null, body text,
+    fulltext index ft(body with (standard),fs_id with (exact)));
+func> wait_table test fts_ci_prepared_topn
+mysql> insert into test.fts_ci_prepared_topn values (1,10,'hello world'), (2,11,'hello there'), (3,10,'unrelated');
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    prepare p from 'explain select id, fts_match_word(''hello'',body) as score from test.fts_ci_prepared_topn where fs_id=? and fts_match_word(''hello'',body) order by score desc limit 10';
+    deallocate prepare p;
+    prepare q from 'select id from test.fts_ci_prepared_topn where fs_id=? and fts_match_word(''hello'',body) order by fts_match_word(''hello'',body) desc limit 10';
+    set @fs=10;
+    execute q using @fs;
+    set @fs=11;
+    execute q using @fs;
+    deallocate prepare q;
+id
+1
+id
+2
+
+mysql> drop table test.fts_ci_prepared_topn;
+
+# PLAN-009. Only the NGRAM index can match the substring in row 3.
+mysql> drop table if exists test.fts_ci_hint;
+mysql> create table test.fts_ci_hint (id int primary key, body text,
+    fulltext index ft_std(body) with parser standard,
+    fulltext index ft_ng(body) with parser ngram(min_gram=3,max_gram=3));
+func> wait_table test fts_ci_hint
+mysql> insert into test.fts_ci_hint values (1,'hint needle'), (2,'other'), (3,'hayneedlestack');
+
+for> idx ft_std ft_ng
+mysql> set session tidb_isolation_read_engines='tikv,tiflash,tidb', session tidb_enforce_mpp=1;
+    explain format='tidb_json' select /*+ USE_INDEX(fts_ci_hint, {idx}) */ id from test.fts_ci_hint where fts_match_word('needle',body);
+TiDB_JSON
+{#REGEXP}^(?=.*mpp\[tiflash\]).*index:{idx}\b.*ftsIndex:.*
+endfor>
+
+mysql> set session tidb_isolation_read_engines='tikv,tiflash,tidb', session tidb_enforce_mpp=1;
+    select /*+ USE_INDEX(fts_ci_hint, ft_std) */ id from test.fts_ci_hint where fts_match_word('needle',body) order by id;
+    show warnings;
+    select /*+ USE_INDEX(fts_ci_hint, ft_ng) */ id from test.fts_ci_hint where fts_match_word('needle',body) order by id;
+    show warnings;
+    select /*+ USE_INDEX(fts_ci_hint, no_such_index) */ id from test.fts_ci_hint where fts_match_word('hint',body);
+id
+1
+id
+1
+3
+id
+1
+
+mysql> drop table test.fts_ci_hint;
+
+# PLAN-014. Ignoring one of two matching indexes still permits a full-text
+# scan. Matching the title in the remaining index must not search the body.
+mysql> drop table if exists test.fts_ci_ignore;
+mysql> create table test.fts_ci_ignore (id int primary key, title text, body text,
+    fulltext index ft_title(title) with parser standard,
+    fulltext index ft_combo(title,body) with parser standard);
+func> wait_table test fts_ci_ignore
+mysql> insert into test.fts_ci_ignore values (1,'needle title','needle body'), (2,'other','needle body');
+
+mysql> set session tidb_isolation_read_engines='tikv,tiflash', session tidb_enforce_mpp=1;
+    explain format='tidb_json' select /*+ IGNORE_INDEX(fts_ci_ignore, ft_title) */ id from test.fts_ci_ignore where fts_match_word('needle',title);
+    select /*+ IGNORE_INDEX(fts_ci_ignore, ft_title) */ id from test.fts_ci_ignore where fts_match_word('needle',title);
+TiDB_JSON
+{#REGEXP}^(?=.*mpp\[tiflash\]).*index:ft_combo\b.*ftsIndex:.*
+id
+1
+
+mysql> set session tidb_isolation_read_engines='tikv,tiflash', session tidb_enforce_mpp=1;
+    select /*+ IGNORE_INDEX(fts_ci_ignore, ft_title, ft_combo) */ id from test.fts_ci_ignore where fts_match_word('needle',title);
+{#REGEXP}^ERROR 1221 .*
+
+mysql> drop table test.fts_ci_ignore;
+
+# Q11. Row a contains both grams in reverse order. Without residual LIKE
+# before TopN it would displace b, returning b instead of c at offset 1.
+mysql> drop table if exists test.fts_ci_like;
+mysql> create table test.fts_ci_like (
+    tenant bigint, id varchar(16), rank_value int, anchor text, txt text,
+    primary key(tenant,id) clustered) default charset=utf8mb4 collate=utf8mb4_bin;
+mysql> insert into test.fts_ci_like values
+    (1,'a',100,'foo','wxyz--abcd'), (1,'b',90,'foo','abcd--wxyz'), (1,'c',80,'foo','abcd-wxyz'),
+    (1,'d',70,'foo','ABCD--WXYZ'), (1,'e',60,'foo',null), (1,'f',50,'foo','abcd%wxyz'), (2,'a',110,'foo','abcd--wxyz');
+mysql> alter table test.fts_ci_like set tiflash replica 1;
+func> wait_table test fts_ci_like
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_like where tenant=1 and rank_value>55 and txt like 'abcd%wxyz' order by rank_value desc,id limit 1 offset 1;
+id
+c
+
+mysql> alter table test.fts_ci_like add fulltext index ft(
+    tenant with (exact), rank_value with (exact), anchor with (standard),
+    txt with (ngram(min_gram=2,max_gram=3,granularity='char')));
+func> wait_table test fts_ci_like
+
+# Redacted plans still need both filters on txt, in addition to the anchor.
+mysql> set session tidb_isolation_read_engines='tiflash', session tidb_enforce_mpp=1;
+    explain format='tidb_json' select id from test.fts_ci_like where tenant=1 and fts_match_word('foo',anchor) and rank_value>55 and txt like 'abcd%wxyz' order by rank_value desc,id limit 1 offset 1;
+TiDB_JSON
+{#REGEXP}^(?=.*like\().*(?:ftsIndex|textSearch):.*(?:filter\([^()]*\.txt\).*?){2}.*
+
+mysql> set session tidb_isolation_read_engines='tiflash', session tidb_enforce_mpp=1;
+    select id from test.fts_ci_like where tenant=1 and fts_match_word('foo',anchor) and rank_value>55 and txt like 'abcd%wxyz' order by rank_value desc,id limit 1 offset 1;
+id
+c
+
+mysql> drop table test.fts_ci_like;

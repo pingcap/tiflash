@@ -1,0 +1,125 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TiDB #73513 and TiFlash #11364. Contrast whole words and character bigrams
+# on the same rows. U+2063 (E281A3) is an invisible separator around some terms.
+mysql> drop table if exists test.fts_ci_tokens;
+mysql> create table test.fts_ci_tokens (
+    id int primary key, body text collate utf8mb4_general_ci, grams text collate utf8mb4_unicode_ci,
+    grams_bin text collate utf8mb4_bin, grams_ci text collate utf8mb4_general_ci, grams_uca9 text collate utf8mb4_0900_ai_ci,
+    fulltext index ft_words(body) with parser standard,
+    fulltext index ft_grams_bin(grams_bin) with parser ngram(min_gram=2,max_gram=2,granularity='char'),
+    fulltext index ft_grams_ci(grams_ci) with parser ngram(min_gram=2,max_gram=2,granularity='char'),
+    fulltext index ft_grams_uca9(grams_uca9) with parser ngram(min_gram=2,max_gram=2,granularity='char'),
+    fulltext index ft_grams(grams) with parser ngram(min_gram=2,max_gram=2,granularity='char')) charset utf8mb4;
+func> wait_table test fts_ci_tokens
+func> fts_state pause fts_ci_tokens
+mysql> set @sep=convert(x'e281a3' using utf8mb4);
+    insert into test.fts_ci_tokens (id,body,grams) values (1,'cat',concat(@sep,'4',@sep)),(2,'category',concat(@sep,'45',@sep)),
+    (3,'concatenate',concat(@sep,'14',@sep)),(4,'the cat sleeps','4'),(5,'dog','45'),(6,null,concat(@sep,'12',@sep)),
+    (7,'CAT',concat(@sep,'123',@sep)),(8,null,concat(@sep,'中',@sep)),(9,null,'中x'),(10,null,null);
+    update test.fts_ci_tokens set grams_bin=grams, grams_ci=grams, grams_uca9=grams;
+    insert into test.fts_ci_tokens values (11,'grams','xy',null,null,null),(12,'grams_bin',null,'xy',null,null),
+    (13,'grams_ci',null,null,'xy',null),(14,'grams_uca9',null,null,null,'xy');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_tokens "id in (2,4)" body grams
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_tokens where body ilike '%cat%' order by id;
+    select id from test.fts_ci_tokens where fts_match_word('cat',body) order by id;
+    select id from test.fts_ci_tokens where fts_match_word('category',body);
+id
+1
+2
+3
+4
+7
+id
+1
+4
+7
+id
+2
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_tokens where fts_match_word('4',grams);
+    select id from test.fts_ci_tokens where fts_match_word('45',grams) order by id;
+hits
+0
+id
+2
+5
+
+func> fts_state check {phase} fts_ci_tokens "id in (2,4)" body grams
+endfor>
+# The sentinel 'xy' occurs in a different row for each collation.
+func> fts_state prepare indexed fts_ci_tokens "id in (2,4)" grams grams_bin grams_ci grams_uca9
+for> field grams grams_bin grams_ci grams_uca9
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_tokens where fts_match_word('45',{field}) order by id;
+TiDB_JSON
+{#REGEXP}^(?=.*mpp\[tiflash\]).*index:ft_{field}\b.*ftsIndex:.*
+
+# A single code point is too short even if its UTF-8 encoding spans multiple bytes.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_tokens where fts_match_word('4',{field});
+    select count(*) as hits from test.fts_ci_tokens where fts_match_word('中',{field});
+    select id from test.fts_ci_tokens where fts_match_word('45',{field}) order by id;
+    select id from test.fts_ci_tokens where fts_match_word('中x',{field});
+    select id,hex({field}) as term_hex from test.fts_ci_tokens where fts_match_word('⁣4⁣',{field});
+    select id from test.fts_ci_tokens where fts_match_word('12',{field}) order by id;
+    select body from test.fts_ci_tokens where fts_match_word('xy',{field});
+hits
+0
+hits
+0
+id
+2
+5
+id
+9
+id	term_hex
+1	E281A334E281A3
+id
+6
+7
+body
+{field}
+endfor>
+
+# The search term must be constant. Ordinary filters can be rebound.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    prepare dynamic_term from 'select id from test.fts_ci_tokens where fts_match_word(?,body)';
+{#REGEXP}^ERROR 1235 .*constant.*
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_tokens where fts_match_word(null,grams);
+{#REGEXP}^ERROR 1235 .*constant.*
+mysql> set session tidb_isolation_read_engines='tiflash';
+    prepare token_q from 'select id from test.fts_ci_tokens where fts_match_word(''cat'',body) and id > ? order by id';
+    set @bound=0; execute token_q using @bound;
+    set @bound=4; execute token_q using @bound;
+    set @bound=0; execute token_q using @bound;
+    deallocate prepare token_q;
+id
+1
+4
+7
+id
+7
+id
+1
+4
+7
+mysql> drop table test.fts_ci_tokens;
