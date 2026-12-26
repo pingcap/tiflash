@@ -1,0 +1,305 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Use the rows and IDs from pingcap/ticse#7332 with JAPANESE in place of MULTILINGUAL.
+mysql> drop table if exists test.fts_ci_ja_lang, test.fts_ci_ja_stopw, test.fts_ci_ja_norm;
+mysql> create table test.fts_ci_ja_lang (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
+mysql> create table test.fts_ci_ja_stopw (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
+mysql> create table test.fts_ci_ja_norm (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
+
+func> wait_table test fts_ci_ja_lang fts_ci_ja_stopw fts_ci_ja_norm
+func> fts_state pause fts_ci_ja_lang fts_ci_ja_stopw fts_ci_ja_norm
+mysql> insert into test.fts_ci_ja_lang values
+    (1,'東京都天気予報'), (2,'東京都天気予報の'), (3,'の東京都天気予報'), (4,'東京都天気予報東京都天気予報東京都天気予報の'),
+    (5,'Tokyo weather forecast 東京'), (6,'Tokyo weather forecast 東京です'),
+    (7,'도쿄 날씨 東京'), (8,'东京天气预报'), (9,'京都の観光ガイド');
+mysql> insert into test.fts_ci_ja_stopw values
+    (1,'The runner was running a fast marathon'),
+    (2,'A database is a collection of data'), (3,'私はデータベースが好きです'), (4,'これはテストです'),
+    (5,'東京都の天気予報');
+mysql> insert into test.fts_ci_ja_norm values
+    (11,'徳島と德島'), (12,'行なうと行う'), (13,'㈱テスト・カンパニー'), (14,'徳島に行きました'), (15,'德島に行きました'),
+    (16,'行なうことにした'), (17,'行うことにした');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_ja_lang "id in (2,4,6,9)" body
+func> fts_state prepare {phase} fts_ci_ja_stopw "id in (3,5)" body
+func> fts_state prepare {phase} fts_ci_ja_norm "id in (11,12,13)" body
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_lang where fts_match_word('天気予報', body) order by id;
+id
+1
+2
+3
+4
+
+# CSE matches 東京 OR 都. The Lake reference in #7332 only returns 1–4.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_lang where fts_match_word('東京都', body) order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_lang where fts_match_word('東京', body) order by id;
+id
+1
+2
+3
+4
+5
+6
+7
+
+# 京都 must not match across the 東京 / 都 token boundary.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_lang where fts_match_word('京都', body) order by id;
+id
+9
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_stopw where fts_match_word('天気予報', body) order by id;
+id
+5
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_stopw where fts_match_word('東京都', body) order by id;
+id
+5
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_stopw where fts_match_word('データベース', body) order by id;
+id
+3
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_stopw where fts_match_word('テスト', body) order by id;
+id
+4
+
+# Keep the two spellings distinct, including rows containing both forms.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('徳島', body) order by id;
+id
+11
+14
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('德島', body) order by id;
+id
+11
+15
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('行なう', body) order by id;
+id
+12
+16
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('行う', body) order by id;
+id
+12
+17
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('テスト', body) order by id;
+id
+13
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('カンパニー', body) order by id;
+id
+13
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('㈱', body) order by id;
+id
+13
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_norm where fts_match_word('テスト・カンパニー', body) order by id;
+id
+13
+
+func> fts_state check {phase} fts_ci_ja_lang "id in (2,4,6,9)" body
+func> fts_state check {phase} fts_ci_ja_stopw "id in (3,5)" body
+func> fts_state check {phase} fts_ci_ja_norm "id in (11,12,13)" body
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_ja_lang, test.fts_ci_ja_stopw, test.fts_ci_ja_norm;
+
+# Exercise the word queries from pingcap/ticse#7326 across all three read paths.
+mysql> drop table if exists test.fts_ci_ja_index, test.fts_ci_ja_query, test.fts_ci_ja_tokens;
+mysql> create table test.fts_ci_ja_index (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
+mysql> create table test.fts_ci_ja_query (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
+mysql> create table test.fts_ci_ja_tokens (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
+
+func> wait_table test fts_ci_ja_index fts_ci_ja_query fts_ci_ja_tokens
+func> fts_state pause fts_ci_ja_index fts_ci_ja_query fts_ci_ja_tokens
+mysql> insert into test.fts_ci_ja_index values
+    (0,'東京都の天気予報'), (1,'東京です'), (2,'京都の観光ガイド');
+mysql> insert into test.fts_ci_ja_query values
+    (0,'東京　京都'), (1,'東京・京都'), (2,'大阪。'), (3,'서울'), (4,'㈱'), (5,'㈱。'), (6,'（株）東京'),
+    (7,'العربية'), (8,'العربية،'), (9,'العربية،لغة'), (10,'العربية لغة'),
+    (11,'لغة العربية'), (12,'カフェ・オ・レ'), (13,'カフェ オ レ');
+mysql> insert into test.fts_ci_ja_tokens values
+    (1,'Tokyo 東京です'), (2,''), (3,'かな'), (4,'カタカナ'), (5,'汉字'), (6,'Café'), (7,'１２３'),
+    (8,' \t　「」、。・！？…،؟'), (9,'عَرَبِيّ،لغة'), (10,'हिन्दी।'), (11,'アイ・オー・データ'),
+    (12,'東京　、京都'), (13,'،العربية،،لغة؟'), (14,'東京'), (15,'東京都');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_ja_index "id=1" body
+func> fts_state prepare {phase} fts_ci_ja_query "id in (0,3,5,8,9,12)" body
+func> fts_state prepare {phase} fts_ci_ja_tokens "id in (1,3,5,7,9,11,13)" body
+
+# clara_fts/src/index_reader.rs checks the same documents with and without kana.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_index where fts_match_word('東京', body) order by id;
+id
+0
+1
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_index where fts_match_word('天気予報', body) order by id;
+id
+0
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_index where fts_match_word('京都', body with parser japanese) order by id;
+id
+2
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_index where fts_match_word('天気予報。', body) order by id;
+id
+0
+
+# All FtsMatchWord cases from clara_fts/src/query/mod.rs, with the original document IDs.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('東京。', body) order by id;
+id
+0
+1
+6
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_ja_query where fts_match_word('。', body);
+hits
+0
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('서울', body) order by id;
+id
+3
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('㈱', body) order by id;
+id
+4
+5
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('㈱。', body) order by id;
+id
+4
+5
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('（株）', body) order by id;
+id
+6
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('العربية', body) order by id;
+id
+7
+8
+9
+10
+11
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('العربية،', body) order by id;
+id
+7
+8
+9
+10
+11
+
+# IPADIC keeps the middle dots in this dictionary entry.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('カフェ・オ・レ', body) order by id;
+id
+12
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('カフェ', body) order by id;
+id
+13
+
+# SQL-visible token boundaries from clara_fts/src/tokenizer/japanese_v1.rs.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('tokyo', body) order by id;
+id
+1
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('東京', body) order by id;
+id
+1
+12
+14
+15
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('都', body) order by id;
+id
+15
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('です', body) order by id;
+id
+1
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('京都', body) order by id;
+id
+12
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_ja_tokens where fts_match_word('', body);
+hits
+0
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select count(*) as hits from test.fts_ci_ja_tokens where fts_match_word(' \t　「」、。・！？…،؟', body);
+hits
+0
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('かな', body) order by id;
+id
+3
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('カタカナ', body) order by id;
+id
+4
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('汉字', body) order by id;
+id
+5
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('café', body) order by id;
+id
+6
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('１２３', body) order by id;
+id
+7
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('عَرَبِيّ', body) order by id;
+id
+9
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('لغة', body) order by id;
+id
+9
+13
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('हिन्दी', body) order by id;
+id
+10
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_tokens where fts_match_word('オー', body) order by id;
+id
+11
+
+func> fts_state check {phase} fts_ci_ja_index "id=1" body
+func> fts_state check {phase} fts_ci_ja_query "id in (0,3,5,8,9,12)" body
+func> fts_state check {phase} fts_ci_ja_tokens "id in (1,3,5,7,9,11,13)" body
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_ja_index, test.fts_ci_ja_query, test.fts_ci_ja_tokens;
