@@ -1,0 +1,150 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TiDB #75298 (CSE #2737). The single-column FULLTEXT index must not
+# turn a clustered primary key prefix into a point lookup. Strict locking
+# reads need the TiKV path even when the optimizer also sees TiFlash.
+mysql> drop table if exists test.fts_ci_lock_prefix;
+mysql> create table test.fts_ci_lock_prefix (
+    context varchar(64) not null, id bigint not null, payload bigint,
+    primary key(context,id) clustered);
+mysql> alter table test.fts_ci_lock_prefix set tiflash replica 1;
+func> wait_table test fts_ci_lock_prefix
+mysql> alter table test.fts_ci_lock_prefix add fulltext index ft(context) with parser multilingual;
+func> wait_table test fts_ci_lock_prefix
+mysql> insert into test.fts_ci_lock_prefix values ('hello',1,10), ('hello',2,20);
+
+mysql> set session sql_mode='STRICT_TRANS_TABLES', session tidb_isolation_read_engines='tikv,tiflash,tidb';
+    begin;
+    select payload from test.fts_ci_lock_prefix where context='hello' for update;
+    rollback;
++---------+
+| payload |
++---------+
+| 10      |
+| 20      |
++---------+
+
+mysql> set session sql_mode='STRICT_TRANS_TABLES', session tidb_isolation_read_engines='tikv,tiflash,tidb';
+    begin;
+    select payload from test.fts_ci_lock_prefix where context='hello' and id=1 for update;
+    rollback;
+payload
+10
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_lock_prefix where fts_match_word('hello',context) order by id;
+id
+1
+2
+
+mysql> drop table test.fts_ci_lock_prefix;
+
+# Q06 and U06. Neither columnar index overlaps the primary key.
+mysql> drop table if exists test.fts_ci_lock_docs;
+mysql> create table test.fts_ci_lock_docs (
+    tenant int, id int, body text, embedding vector(2), category char(1), code int, tag int,
+    primary key(tenant,id) clustered, unique key(category,id), unique key(code), unique key(tag));
+mysql> insert into test.fts_ci_lock_docs values
+    (1,10,'hello','[1,0]','x',1,null), (1,20,'world','[0,1]','x',2,null), (2,30,'hello','[1,1]','y',3,3);
+mysql> alter table test.fts_ci_lock_docs set tiflash replica 1;
+func> wait_table test fts_ci_lock_docs
+mysql> alter table test.fts_ci_lock_docs add fulltext index ft(body);
+mysql> alter table test.fts_ci_lock_docs add vector index vl ((vec_l2_distance(embedding)));
+func> wait_table test fts_ci_lock_docs
+
+mysql> set session sql_mode='STRICT_TRANS_TABLES', session tidb_isolation_read_engines='tikv,tiflash';
+    begin;
+    select l.id,r.body from test.fts_ci_lock_docs l left join test.fts_ci_lock_docs r on l.tenant=r.tenant and l.id=r.id where l.tenant=1 for update;
+    rollback;
++----+-------+
+| id | body  |
++----+-------+
+| 10 | hello |
+| 20 | world |
++----+-------+
+
+mysql> set session sql_mode='STRICT_TRANS_TABLES', session tidb_isolation_read_engines='tikv,tiflash';
+    begin;
+    select id from test.fts_ci_lock_docs where code=1 for update;
+    select id from test.fts_ci_lock_docs where category='x' order by id for update;
+    select id from test.fts_ci_lock_docs where tag is null order by id for update;
+    rollback;
+id
+10
+id
+10
+20
+id
+10
+20
+
+# ORDER BY bypasses the point-get fast path. The regular optimizer must
+# retain Point_Get even when the columnar index is listed before PRIMARY.
+for> idx ft vl
+mysql> set session sql_mode='STRICT_TRANS_TABLES', session tidb_isolation_read_engines='tikv,tiflash,tidb';
+    begin;
+    select id from test.fts_ci_lock_docs use index ({idx},primary) where tenant=1 and id=10 for update;
+    select id from test.fts_ci_lock_docs use index (primary,{idx}) where tenant=1 and id=10 order by id for update;
+    select id from test.fts_ci_lock_docs use index ({idx},primary) where tenant=1 and id=10 order by id for update;
+    explain format='tidb_json' select id from test.fts_ci_lock_docs use index ({idx},primary) where tenant=1 and id=10 order by id for update;
+    rollback;
+id
+10
+id
+10
+id
+10
+TiDB_JSON
+{#REGEXP}^.*Point_Get.*
+endfor>
+
+mysql> drop table test.fts_ci_lock_docs;
+
+# Q12. The same tenant condition is a primary key prefix in both tables,
+# but only one table uses that key as the row handle.
+mysql> drop table if exists test.fts_ci_lock_triple, test.fts_ci_lock_nonclustered;
+mysql> create table test.fts_ci_lock_triple (
+    tenant int, id varchar(16), n int, body text, primary key(tenant,id,n) clustered, fulltext index ft(body));
+mysql> create table test.fts_ci_lock_nonclustered (
+    tenant int, id varchar(16), n int, body text, primary key(tenant,id) nonclustered, fulltext index ft(body));
+func> wait_table test fts_ci_lock_triple fts_ci_lock_nonclustered
+
+for> handle triple nonclustered
+mysql> insert into test.fts_ci_lock_{handle} values (1,'a',1,'hello'), (1,'b',2,'world'), (2,'c',3,'hello');
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select n from test.fts_ci_lock_{handle} where tenant=1 order by n;
+    select n from test.fts_ci_lock_{handle} where tenant=1 and id='a' and n=1;
+    select n from test.fts_ci_lock_{handle} where tenant=1 and n>1;
+n
+1
+2
+n
+1
+n
+2
+
+mysql> set session sql_mode='STRICT_TRANS_TABLES', session tidb_isolation_read_engines='tikv,tiflash';
+    begin;
+    select n from test.fts_ci_lock_{handle} where tenant=1 for update;
+    rollback;
++---+
+| n |
++---+
+| 1 |
+| 2 |
++---+
+endfor>
+
+mysql> drop table test.fts_ci_lock_triple, test.fts_ci_lock_nonclustered;

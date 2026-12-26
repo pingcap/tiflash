@@ -1,0 +1,63 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Check each limited result against a client-side sort of the full FTS scan.
+# Keep the index state stable throughout each set of score comparisons.
+for> kind skew ties deep versions history
+mysql> drop table if exists test.fts_ci_rank_{kind};
+mysql> create table test.fts_ci_rank_{kind} (id int primary key clustered, body text, fulltext index ft(body) with parser standard);
+endfor>
+
+# QRY-042. The rare term has 2, 4, 10 and 1000 hits in four different Regions.
+mysql> split table test.fts_ci_rank_skew by (2500), (5000), (7500);
+{#REGEXP}^TOTAL_SPLIT_REGION\tSCATTER_FINISH_RATIO$
+{#REGEXP}^3\t[0-9.]+$
+func> wait_table test fts_ci_rank_skew fts_ci_rank_ties fts_ci_rank_deep fts_ci_rank_versions fts_ci_rank_history
+func> fts_state pause fts_ci_rank_skew fts_ci_rank_ties fts_ci_rank_deep fts_ci_rank_versions fts_ci_rank_history
+
+mysql> insert into test.fts_ci_rank_skew (id, body) with recursive seq(n) as (
+    select 0 union all select n+1 from seq where n<999) select k,
+    case when k<2500 then if(k<2,'rareword','needle')
+    when k<5000 then if(k<2504,'rareword',if(k<2800,'needle needle','other'))
+    when k<7500 then if(k<5010,'rareword','needle needle needle')
+    else if(k<8500,'rareword','needle other') end from (
+    select a.n*1000+b.n as k from seq a cross join seq b where a.n<10) as ids;
+
+# QRY-044. Eight complete pages of tied scores followed by one final hit.
+mysql> insert into test.fts_ci_rank_ties (id, body) with recursive seq(n) as (
+    select 0 union all select n+1 from seq where n<999) select k,'needle filler' from (
+    select a.n*1000+b.n as k from seq a cross join seq b where a.n<2) as ids where k<1025;
+
+# QRY-045. Offsets beyond 10000, including the last hit and two empty pages.
+mysql> insert into test.fts_ci_rank_deep (id, body) with recursive seq(n) as (
+    select 0 union all select n+1 from seq where n<999) select k,
+    if(mod(k,3)=0,'needle needle','needle filler') from (
+    select a.n*1000+b.n as k from seq a cross join seq b where a.n<13) as ids where k<12053;
+mysql> insert into test.fts_ci_rank_versions select id, body from test.fts_ci_rank_deep where id<2048;
+
+# DML-026. Keep the same scoring path for the reference, the current
+# versions and the historical TSO throughout the changes.
+mysql> insert into test.fts_ci_rank_history select id, body from test.fts_ci_rank_versions;
+func> fts_rank historical
+
+for> kind skew ties deep
+func> fts_state prepare indexed fts_ci_rank_{kind} "id=1" body
+func> fts_rank {kind}
+endfor>
+
+# DDL-044. Compare all scores and the top 100 across a same-name rebuild.
+func> fts_state prepare indexed fts_ci_rank_versions "id=1" body
+func> fts_rank rebuild
+
+mysql> drop table test.fts_ci_rank_skew, test.fts_ci_rank_ties, test.fts_ci_rank_deep, test.fts_ci_rank_versions, test.fts_ci_rank_history;

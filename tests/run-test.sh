@@ -26,6 +26,18 @@ function fts_state()
 }
 export -f fts_state
 
+function fts_rank()
+{
+	${PY} -B fullstack-test-next-gen-columnar/fts/ranking.py "$@"
+}
+export -f fts_rank
+
+function fts_session()
+{
+	${PY} fullstack-test-next-gen-columnar/fts/sessions.py "$@"
+}
+export -f fts_session
+
 # The FTS build switch is shared by all Regions on the test store. Restore
 # its original value even when the runner fails a match or hits its timeout.
 function run_fts_file()

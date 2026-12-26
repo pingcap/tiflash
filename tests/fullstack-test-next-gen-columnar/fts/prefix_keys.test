@@ -1,0 +1,55 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FTS-DDL-045. A clustered handle contains only the first two characters
+# of a TEXT key or two bytes of a BLOB key. FTS must return the entire key.
+mysql> drop table if exists test.fts_ci_prefix_text, test.fts_ci_prefix_blob;
+mysql> create table test.fts_ci_prefix_text (k text character set utf8mb4 collate utf8mb4_bin not null, body text, primary key(k(2)) clustered);
+mysql> insert into test.fts_ci_prefix_text values ('甲一文档','needle'),('乙二文档','other');
+mysql> alter table test.fts_ci_prefix_text set tiflash replica 1;
+mysql> create table test.fts_ci_prefix_blob (k blob not null, body text, primary key(k(2)) clustered);
+mysql> insert into test.fts_ci_prefix_blob values (x'00ff6100','needle'),(x'fe0062ff','other');
+mysql> alter table test.fts_ci_prefix_blob set tiflash replica 1;
+func> wait_table test fts_ci_prefix_text fts_ci_prefix_blob
+
+for> kind text blob
+mysql> alter table test.fts_ci_prefix_{kind} add fulltext index ft(body);
+func> wait_table test fts_ci_prefix_{kind}
+endfor>
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select hex(k) as key_hex,body from test.fts_ci_prefix_text where fts_match_word('needle',body);
+    select hex(k) as key_hex,body from test.fts_ci_prefix_blob where fts_match_word('needle',body);
+key_hex	body
+E794B2E4B880E69687E6A1A3	needle
+key_hex	body
+00FF6100	needle
+
+# Distinct suffixes still collide on the indexed prefix.
+mysql> insert into test.fts_ci_prefix_text values ('甲一另外','needle');
+{#REGEXP}^ERROR 1062 .*
+mysql> insert into test.fts_ci_prefix_blob values (x'00ff7a7a','needle');
+{#REGEXP}^ERROR 1062 .*
+
+for> kind text blob
+mysql> update test.fts_ci_prefix_{kind} set body=if(body='needle','other','needle');
+endfor>
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select hex(k) as key_hex,body from test.fts_ci_prefix_text where fts_match_word('needle',body);
+    select hex(k) as key_hex,body from test.fts_ci_prefix_blob where fts_match_word('needle',body);
+key_hex	body
+E4B999E4BA8CE69687E6A1A3	needle
+key_hex	body
+FE0062FF	needle
+mysql> drop table test.fts_ci_prefix_text, test.fts_ci_prefix_blob;

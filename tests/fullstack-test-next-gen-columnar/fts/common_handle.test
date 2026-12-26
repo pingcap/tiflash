@@ -1,0 +1,61 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CSE #2721. A regular table scan uses the clustered key (fs_id,node_id).
+# Using (fs_id,path) as the range would lose both matching documents.
+mysql> drop table if exists test.fts_ci_path_multi;
+mysql> create table test.fts_ci_path_multi (
+    fs_id bigint not null, node_id varchar(64) not null, path text not null,
+    primary key(fs_id,node_id) clustered,
+    fulltext index ft(fs_id with (exact), path with (ngram(min_gram=2,max_gram=4,granularity='char'),exact))
+    ) default charset=utf8mb4 collate=utf8mb4_bin;
+func> wait_table test fts_ci_path_multi
+mysql> insert into test.fts_ci_path_multi values
+    (1,'n-docs-dir','/docs'), (1,'n-d1','/docs/d1.txt'), (1,'n-other','/other/o1.txt'), (2,'n-d2','/docs/d2.txt');
+
+for> engine tikv tiflash
+mysql> set session tidb_isolation_read_engines='{engine}';
+    select path from test.fts_ci_path_multi where fs_id=1 and (path='/docs' or path like '/docs/%') order by path;
+path
+/docs
+/docs/d1.txt
+endfor>
+
+mysql> set session tidb_isolation_read_engines='tiflash', session tidb_enforce_mpp=1;
+    explain format='tidb_json' select path from test.fts_ci_path_multi where fs_id=1 and (path='/docs' or path like '/docs/%') order by path;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection.*eq\([^()]*\.path,)(?=.*mpp\[tiflash\]).*TableRangeScan.*range:\[(?:1,1|\?,\?|‹1›,‹1›)\].*
+
+mysql> drop table test.fts_ci_path_multi;
+
+# With a single-column FULLTEXT index, path still belongs in Selection.
+mysql> drop table if exists test.fts_ci_path_single;
+mysql> create table test.fts_ci_path_single (
+    fs_id bigint not null, node_id bigint not null, path text not null,
+    primary key(fs_id,node_id) clustered) default charset=utf8mb4 collate=utf8mb4_bin;
+mysql> insert into test.fts_ci_path_single values (1,10,'/docs'), (1,11,'/other'), (2,12,'/docs');
+mysql> alter table test.fts_ci_path_single set tiflash replica 1;
+func> wait_table test fts_ci_path_single
+mysql> alter table test.fts_ci_path_single add fulltext index ft(path);
+func> wait_table test fts_ci_path_single
+
+mysql> set session tidb_isolation_read_engines='tiflash', session tidb_enforce_mpp=1;
+    select path from test.fts_ci_path_single where fs_id=1 and path='/docs';
+    explain format='tidb_json' select path from test.fts_ci_path_single where fs_id=1 and path='/docs';
+path
+/docs
+TiDB_JSON
+{#REGEXP}^(?=.*Selection.*eq\([^()]*\.path,)(?=.*mpp\[tiflash\]).*TableRangeScan.*range:\[(?:1,1|\?,\?|‹1›,‹1›)\].*
+
+mysql> drop table test.fts_ci_path_single;
