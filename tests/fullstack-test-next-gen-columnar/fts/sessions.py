@@ -19,7 +19,12 @@ import shlex
 import signal
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+
+
+def on_timeout(signum, frame):
+    # Unwind both sessions so each one can reap its mysql process.
+    sys.exit("Timed out waiting for FTS mysql sessions")
 
 
 @contextmanager
@@ -30,8 +35,9 @@ def session(engines):
     if cmd.pop() != "-e":
         sys.exit("Expected mysql command ending in -e")
     cmd.extend(["--batch", "--raw", "--skip-column-names", "--unbuffered", "--force", "test"])
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, encoding="utf-8") as client:
+    client = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, encoding="utf-8")
+    try:
         def check(sql, expected=(), error=None):
             # A marker lets the writer wait for the reader without sleeps.
             client.stdin.write(sql + ";\nselect 'fts_done';\n")
@@ -52,6 +58,16 @@ def session(engines):
 
         check(f"set session tidb_isolation_read_engines='{engines}'")
         yield check
+        client.stdin.close()
+        client.wait(timeout=3)
+    finally:
+        # A blocked query may never read EOF. Popen.__exit__ would wait forever.
+        if client.poll() is None:
+            client.kill()
+            client.wait(timeout=3)
+        client.stdout.close()
+        with suppress(BrokenPipeError):
+            client.stdin.close()
 
 
 def reprepare():
@@ -115,5 +131,9 @@ def visibility():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGALRM, on_timeout)
     signal.alarm(90)
-    {"reprepare": reprepare, "visibility": visibility}[sys.argv[1]]()
+    try:
+        {"reprepare": reprepare, "visibility": visibility}[sys.argv[1]]()
+    finally:
+        signal.alarm(0)

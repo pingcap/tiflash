@@ -139,6 +139,8 @@ def rebuild():
     topk(sql, before)
     mysql("alter table test.fts_ci_rank_versions drop index ft", timeout=60)
     mysql("alter table test.fts_ci_rank_versions add fulltext index ft(body) with parser standard", timeout=60)
+    # The fixture was fully indexed before DROP and has no concurrent writes.
+    # ADD waits for historical backfill, so check the first read without polling.
     after = full_ranking(sql, range(2048))
     compare("after rebuilding ft", after, before)
     topk(sql, after)
