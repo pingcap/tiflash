@@ -20,6 +20,7 @@
 #include <Interpreters/Context.h>
 #include <Poco/DirectoryIterator.h>
 #include <Storages/DeltaMerge/DMContext.h>
+#include <Storages/DeltaMerge/DMDecoratorStreams.h>
 #include <Storages/DeltaMerge/DeltaMergeStore.h>
 #include <Storages/DeltaMerge/File/DMFileBlockInputStream.h>
 #include <Storages/DeltaMerge/File/DMFileBlockOutputStream.h>
@@ -2179,6 +2180,142 @@ try
                 createNullableColumn<Int32>(nullable_coldata, null_map),
             }));
     }
+}
+CATCH
+
+TEST_P(DMFileTest, FastScanCleanReadWithAllDeletedPack)
+try
+{
+    auto cols = DMTestEnv::getDefaultColumns();
+
+    const size_t num_insert_rows = 128;
+    const size_t num_deleted_rows = 64;
+    const size_t num_mismatch_rows = 32;
+
+    // Pack 0: 128 live rows, deleted_rows == 0, first_tag == 0.
+    // Pack 1: 64 deleted rows, deleted_rows == rows, first_tag == 1 (single pack case).
+    // Pack 2: 32 deleted rows whose property still says deleted_rows == 0, first_tag == 1
+    //         (pack meta and data disagree, as an old or migrated DMFile may have).
+    DMFileBlockOutputStream::BlockProperty insert_property{
+        .not_clean_rows = 0,
+        .deleted_rows = 0,
+        .effective_num_rows = num_insert_rows,
+        .gc_hint_version = 0,
+    };
+    DMFileBlockOutputStream::BlockProperty deleted_property{
+        .not_clean_rows = num_deleted_rows,
+        .deleted_rows = num_deleted_rows,
+        .effective_num_rows = 0,
+        .gc_hint_version = 0,
+    };
+    DMFileBlockOutputStream::BlockProperty mismatch_property{
+        .not_clean_rows = num_mismatch_rows,
+        .deleted_rows = 0,
+        .effective_num_rows = 0,
+        .gc_hint_version = 0,
+    };
+    {
+        Block insert_block = DMTestEnv::prepareSimpleWriteBlock(0, num_insert_rows, /*reversed*/ false, /*tso*/ 2);
+        Block deleted_block = DMTestEnv::prepareSimpleWriteBlock(
+            num_insert_rows,
+            num_insert_rows + num_deleted_rows,
+            /*reversed*/ false,
+            /*tso*/ 3,
+            DMTestEnv::pk_name,
+            MutSup::extra_handle_id,
+            MutSup::getExtraHandleColumnIntType(),
+            /*is_common_handle*/ false,
+            /*rowkey_column_size*/ 1,
+            /*with_internal_columns*/ true,
+            /*is_deleted*/ true);
+        Block mismatch_block = DMTestEnv::prepareSimpleWriteBlock(
+            num_insert_rows + num_deleted_rows,
+            num_insert_rows + num_deleted_rows + num_mismatch_rows,
+            /*reversed*/ false,
+            /*tso*/ 4,
+            DMTestEnv::pk_name,
+            MutSup::extra_handle_id,
+            MutSup::getExtraHandleColumnIntType(),
+            /*is_common_handle*/ false,
+            /*rowkey_column_size*/ 1,
+            /*with_internal_columns*/ true,
+            /*is_deleted*/ true);
+        auto stream = std::make_shared<DMFileBlockOutputStream>(dbContext(), dm_file, *cols);
+        stream->writePrefix();
+        stream->write(insert_block, insert_property);
+        stream->write(deleted_block, deleted_property);
+        stream->write(mismatch_block, mismatch_property);
+        stream->writeSuffix();
+    }
+
+    // Check the pack metadata that triggers the bug.
+    const auto & pack_stats = dm_file->getPackStats();
+    const auto & pack_properties = dm_file->getPackProperties();
+    ASSERT_EQ(pack_stats.size(), 3);
+    ASSERT_EQ(pack_properties.property_size(), 3);
+    ASSERT_EQ(static_cast<int>(pack_stats[0].first_tag), 0);
+    ASSERT_EQ(static_cast<size_t>(pack_properties.property(0).deleted_rows()), 0);
+    ASSERT_EQ(pack_stats[1].rows, num_deleted_rows);
+    ASSERT_EQ(static_cast<int>(pack_stats[1].first_tag), 1);
+    ASSERT_EQ(static_cast<size_t>(pack_properties.property(1).deleted_rows()), num_deleted_rows);
+    ASSERT_EQ(pack_stats[2].rows, num_mismatch_rows);
+    ASSERT_EQ(static_cast<int>(pack_stats[2].first_tag), 1);
+    ASSERT_EQ(static_cast<size_t>(pack_properties.property(2).deleted_rows()), 0);
+
+    auto count_rows_after_delete_filter = [&](const RowKeyRange & range) {
+        DMFileBlockInputStreamBuilder builder(dbContext());
+        SkippableBlockInputStreamPtr dmfile_stream
+            = builder.setColumnCache(column_cache)
+                  .enableCleanRead(
+                      /*enable_handle_clean_read*/ true,
+                      /*is_fast_scan*/ true,
+                      /*enable_del_clean_read*/ true,
+                      /*max_data_version*/ std::numeric_limits<UInt64>::max())
+                  .build(dm_file, *cols, RowKeyRanges{range}, std::make_shared<ScanContext>());
+        BlockInputStreamPtr input = dmfile_stream;
+        BlockInputStreamPtr filtered
+            = std::make_shared<DMDeleteFilterBlockInputStream>(input, *cols, "FastScanCleanReadWithAllDeletedPack");
+        filtered->readPrefix();
+        size_t rows = 0;
+        while (Block block = filtered->read())
+            rows += block.rows();
+        filtered->readSuffix();
+        return rows;
+    };
+
+    // Range that only covers pack 0: the clean pack keeps using clean read, its const del column
+    // is 0 and the 128 rows pass. Passes before and after the fix.
+    ASSERT_EQ(
+        count_rows_after_delete_filter(
+            RowKeyRange::fromHandleRange(HandleRange(0, static_cast<Int64>(num_insert_rows)))),
+        num_insert_rows);
+
+    // Whole range: all three packs are read in one ReadBlockInfo (224 rows < rows_threshold_per_read).
+    // Before the fix all packs are in del_column_clean_read_packs, ColumnCache merges them into one
+    // clean read range and the const del column takes pack 0's first_tag (0), so the 96 deleted rows
+    // are kept. After the fix only pack 0 is clean-read; packs 1 and 2 are read from disk and
+    // filtered out.
+    ASSERT_EQ(
+        count_rows_after_delete_filter(RowKeyRange::newAll(/*is_common_handle*/ false, /*rowkey_column_size*/ 1)),
+        num_insert_rows);
+
+    // Range that only covers pack 1: the all-deleted pack is read alone. Before the fix cleanRead
+    // returns ColumnConst(1) and DMDeleteFilterBlockInputStream treats any const del column as
+    // all-zero. After the fix the pack is read from disk and all 64 rows are filtered out.
+    ASSERT_EQ(
+        count_rows_after_delete_filter(RowKeyRange::fromHandleRange(
+            HandleRange(static_cast<Int64>(num_insert_rows), static_cast<Int64>(num_insert_rows + num_deleted_rows)))),
+        0);
+
+    // Range that only covers pack 2: deleted_rows == 0 but first_tag == 1. Before the fix the pack
+    // is clean-read as ColumnConst(1). If only deleted_rows == 0 is checked it is still clean-read
+    // as ColumnConst(1); checking first_tag == 0 as well reads it from disk and filters out all
+    // 32 rows.
+    ASSERT_EQ(
+        count_rows_after_delete_filter(RowKeyRange::fromHandleRange(HandleRange(
+            static_cast<Int64>(num_insert_rows + num_deleted_rows),
+            static_cast<Int64>(num_insert_rows + num_deleted_rows + num_mismatch_rows)))),
+        0);
 }
 CATCH
 

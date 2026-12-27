@@ -1457,4 +1457,181 @@ try
 }
 CATCH
 
+// A stable pack whose rows are all deleted: deleted_rows == pack rows and first_tag == 1.
+// Fast scan must not return these rows.
+TEST_P(DeltaMergeStoreRWTest, TestFastScanWithAllDeletedPack)
+try
+{
+    const size_t num_deleted_rows = 64;
+    {
+        // Only delete rows, no matching insert rows. After merge delta the whole pack is deleted.
+        Block block = DMTestEnv::prepareSimpleWriteBlock(
+            0,
+            num_deleted_rows,
+            /*reversed*/ false,
+            /*tso*/ 3,
+            DMTestEnv::pk_name,
+            MutSup::extra_handle_id,
+            MutSup::getExtraHandleColumnIntType(),
+            /*is_common_handle*/ false,
+            /*rowkey_column_size*/ 1,
+            /*with_internal_columns*/ true,
+            /*is_deleted*/ true);
+        switch (mode)
+        {
+        case TestMode::PageStorageV2_MemoryOnly:
+        case TestMode::Current_MemoryOnly:
+            store->write(*db_context, db_context->getSettingsRef(), block);
+            break;
+        default:
+        {
+            auto dm_context = store->newDMContext(*db_context, db_context->getSettingsRef());
+            auto [range, file_ids] = genDMFile(*dm_context, block);
+            store->ingestFiles(dm_context, range, file_ids, false);
+            break;
+        }
+        }
+    }
+
+    store->flushCache(*db_context, RowKeyRange::newAll(store->isCommonHandle(), store->getRowKeyColumnSize()));
+    store->compact(*db_context, RowKeyRange::newAll(store->isCommonHandle(), store->getRowKeyColumnSize()));
+    store->mergeDeltaAll(*db_context);
+
+    // The stable part must really be one all-deleted pack, otherwise the test would pass
+    // without exercising the bug.
+    ASSERT_EQ(store->segments.size(), 1);
+    const auto & dmfiles = store->segments.begin()->second->stable->getDMFiles();
+    ASSERT_EQ(dmfiles.size(), 1);
+    const auto & pack_stats = dmfiles[0]->getPackStats();
+    const auto & pack_properties = dmfiles[0]->getPackProperties();
+    ASSERT_EQ(pack_stats.size(), 1);
+    ASSERT_EQ(pack_properties.property_size(), 1);
+    ASSERT_EQ(pack_stats[0].rows, num_deleted_rows);
+    ASSERT_EQ(static_cast<int>(pack_stats[0].first_tag), 1);
+    ASSERT_EQ(static_cast<size_t>(pack_properties.property(0).deleted_rows()), num_deleted_rows);
+
+    // Before the fix: the all-deleted pack takes the del column clean read path, the del column
+    // comes back as ColumnConst(1), DMDeleteFilterBlockInputStream treats it as all-zero and the
+    // 64 rows are marked alive in the bitmap filter.
+    // After the fix: the pack is read from disk and the 64 rows are filtered out.
+    {
+        const auto & columns = store->getTableColumns();
+        BlockInputStreamPtr in = store->read(
+            *db_context,
+            db_context->getSettingsRef(),
+            columns,
+            {RowKeyRange::newAll(store->isCommonHandle(), store->getRowKeyColumnSize())},
+            /* num_streams= */ 1,
+            /* start_ts= */ std::numeric_limits<UInt64>::max(),
+            EMPTY_FILTER,
+            std::vector<RuntimeFilterPtr>{},
+            0,
+            TRACING_NAME,
+            DMReadOptions{
+                .is_fast_scan = true,
+            },
+            /* expected_block_size= */ 1024)[0];
+        ASSERT_INPUTSTREAM_NROWS(in, 0);
+    }
+}
+CATCH
+
+// A clean pack (deleted_rows == 0) followed by an all-deleted pack (deleted_rows == rows).
+// Covers both the single all-deleted pack case and the clean-read range merge case.
+TEST_P(DeltaMergeStoreRWTest, TestFastScanWithCleanReadAndAllDeletedPack)
+try
+{
+    const size_t num_insert_rows = dm_context->stable_pack_rows; // one full pack
+    const size_t num_deleted_rows = 64;
+    auto write_block = [&](Block block) {
+        switch (mode)
+        {
+        case TestMode::PageStorageV2_MemoryOnly:
+        case TestMode::Current_MemoryOnly:
+            store->write(*db_context, db_context->getSettingsRef(), block);
+            break;
+        default:
+        {
+            auto write_dm_context = store->newDMContext(*db_context, db_context->getSettingsRef());
+            auto [range, file_ids] = genDMFile(*write_dm_context, block);
+            store->ingestFiles(write_dm_context, range, file_ids, false);
+            break;
+        }
+        }
+    };
+
+    write_block(DMTestEnv::prepareSimpleWriteBlock(0, num_insert_rows, /*reversed*/ false, /*tso*/ 2));
+    write_block(DMTestEnv::prepareSimpleWriteBlock(
+        num_insert_rows,
+        num_insert_rows + num_deleted_rows,
+        /*reversed*/ false,
+        /*tso*/ 3,
+        DMTestEnv::pk_name,
+        MutSup::extra_handle_id,
+        MutSup::getExtraHandleColumnIntType(),
+        /*is_common_handle*/ false,
+        /*rowkey_column_size*/ 1,
+        /*with_internal_columns*/ true,
+        /*is_deleted*/ true));
+
+    store->flushCache(*db_context, RowKeyRange::newAll(store->isCommonHandle(), store->getRowKeyColumnSize()));
+    store->compact(*db_context, RowKeyRange::newAll(store->isCommonHandle(), store->getRowKeyColumnSize()));
+    // The large write may trigger a background flush that makes createSnapshot fail, so retry.
+    while (!store->mergeDeltaAll(*db_context))
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    // The stable part must be exactly pack 0 (clean) + pack 1 (all deleted), otherwise the cases
+    // below would not exercise the bug.
+    ASSERT_EQ(store->segments.size(), 1);
+    const auto & dmfiles = store->segments.begin()->second->stable->getDMFiles();
+    ASSERT_EQ(dmfiles.size(), 1);
+    const auto & pack_stats = dmfiles[0]->getPackStats();
+    const auto & pack_properties = dmfiles[0]->getPackProperties();
+    ASSERT_EQ(pack_stats.size(), 2);
+    ASSERT_EQ(pack_properties.property_size(), 2);
+    ASSERT_EQ(pack_stats[0].rows, num_insert_rows);
+    ASSERT_EQ(static_cast<int>(pack_stats[0].first_tag), 0);
+    ASSERT_EQ(static_cast<size_t>(pack_properties.property(0).deleted_rows()), 0);
+    ASSERT_EQ(pack_stats[1].rows, num_deleted_rows);
+    ASSERT_EQ(static_cast<int>(pack_stats[1].first_tag), 1);
+    ASSERT_EQ(static_cast<size_t>(pack_properties.property(1).deleted_rows()), num_deleted_rows);
+
+    const auto & columns = store->getTableColumns();
+    auto fast_scan_rows = [&](const RowKeyRange & range) {
+        BlockInputStreamPtr in = store->read(
+            *db_context,
+            db_context->getSettingsRef(),
+            columns,
+            {range},
+            /* num_streams= */ 1,
+            /* start_ts= */ std::numeric_limits<UInt64>::max(),
+            EMPTY_FILTER,
+            std::vector<RuntimeFilterPtr>{},
+            0,
+            TRACING_NAME,
+            DMReadOptions{
+                .is_fast_scan = true,
+            },
+            /* expected_block_size= */ 1024)[0];
+        size_t rows = 0;
+        in->readPrefix();
+        while (Block block = in->read())
+            rows += block.rows();
+        in->readSuffix();
+        return rows;
+    };
+
+    // Case 1: whole range. The clean pack is skipped by getSkippedRangeAndFilter and the
+    // all-deleted pack is read alone -> cleanRead returns ColumnConst(1).
+    ASSERT_EQ(
+        fast_scan_rows(RowKeyRange::newAll(store->isCommonHandle(), store->getRowKeyColumnSize())),
+        num_insert_rows);
+    // Case 2: range starts inside the clean pack. Both packs are read in one DMFileReader call,
+    // ColumnCache merges them into one Memory range and cleanRead uses pack 0's first_tag (0).
+    ASSERT_EQ(
+        fast_scan_rows(RowKeyRange::fromHandleRange(HandleRange(100, num_insert_rows + num_deleted_rows))),
+        num_insert_rows - 100);
+}
+CATCH
+
 } // namespace DB::DM::tests

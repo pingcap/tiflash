@@ -68,6 +68,9 @@ public:
 
             /// if the pack is do clean read for del column, the del column returned is a const column, with size 1.
             /// In this case, all the del_mark must be 0. Thus we don't need extra filter.
+            /// Note: DMFileReader only clean reads the del column of packs with deleted_rows == 0
+            /// and first_tag == 0, so the const value is 0. Do not relax that condition without
+            /// handling the const value here.
             if (block.getByPosition(delete_col_pos).column->isColumnConst())
             {
                 ++total_blocks;
