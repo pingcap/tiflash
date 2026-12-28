@@ -1,37 +1,37 @@
-# TiFlash MSLM Running Local TopN 设计
+# Running Local TopN for multi-stage late materialization in TiFlash
 
 - Author: xufei
 - Discussion PR: [#11005](https://github.com/pingcap/tiflash/pull/11005), [master port #11381](https://github.com/pingcap/tiflash/pull/11381)
 - Tracking Issue: [#11003](https://github.com/pingcap/tiflash/issues/11003)
 
-本扩展建立在 [selection MSLM](2026-07-25-multi-stage-late-materialization.md) 上。`dt_enable_multi_stage_late_materialization` 为 UInt64，默认 `2`；`0` 禁用 MSLM，`1` 只启用 selection 模式，`>= 2` 允许启用本扩展。扫描统计协议依赖 [pingcap/tipb#442](https://github.com/pingcap/tipb/pull/442)。
+Running Local TopN extends [multi-stage late materialization for Selection](2026-07-25-multi-stage-late-materialization.md) (MSLM). The UInt64 setting `dt_enable_multi_stage_late_materialization` defaults to `2`. A value of `0` disables MSLM, `1` enables selection-only mode, and `2` or higher allows this extension. The scan statistics use the protocol added in [pingcap/tipb#442](https://github.com/pingcap/tipb/pull/442).
 
-## 目录
+## Table of contents
 
-- [背景](#背景)
-- [目标](#目标)
-- [非目标](#非目标)
-- [MVP 范围](#mvp-范围)
-- [核心思路](#核心思路)
-- [正确性](#正确性)
-- [执行流程](#执行流程)
-- [ORDER BY 列对齐](#order-by-列对齐)
-- [Running Local TopN 状态](#running-local-topn-状态)
-- [Filter 坐标](#filter-坐标)
-- [启用规则](#启用规则)
-- [可观测性](#可观测性)
-- [实现计划](#实现计划)
-- [测试方案](#测试方案)
-- [性能评估](#性能评估)
-- [风险](#风险)
-- [备选方案](#备选方案)
-- [未解决问题](#未解决问题)
+- [Background](#background)
+- [Goals](#goals)
+- [Non-goals](#non-goals)
+- [Scope of the first version](#scope-of-the-first-version)
+- [Design overview](#design-overview)
+- [Correctness](#correctness)
+- [Execution](#execution)
+  - [Mapping ORDER BY columns](#mapping-order-by-columns)
+- [Running Local TopN state](#running-local-topn-state)
+- [Filter coordinates](#filter-coordinates)
+- [Eligibility](#eligibility)
+- [Observability](#observability)
+- [Implementation plan](#implementation-plan)
+- [Test plan](#test-plan)
+- [Performance evaluation](#performance-evaluation)
+- [Risks](#risks)
+- [Alternatives](#alternatives)
+- [Open questions](#open-questions)
 
-## 背景
+## Background
 
-TiFlash 现有 multi-stage late materialization (MSLM) 通过把 TableScan 上方的 residual Selection 下沉到 DeltaMerge scan 内部，先读取较少的 filter columns，再延迟读取最终输出所需的 final rest columns。
+TiFlash MSLM evaluates the residual Selection above TableScan inside the DeltaMerge scan. It reads a small set of filter columns first and defers the remaining output columns until it knows which rows pass.
 
-对于下面这类 SQL，MSLM 仍然存在进一步优化空间：
+Queries with a small limit offer another opportunity to reduce reads.
 
 ```sql
 SELECT payload_cols
@@ -41,173 +41,161 @@ ORDER BY order_key
 LIMIT k;
 ```
 
-如果 `payload_cols` 很宽，而 `ORDER BY ... LIMIT` 只需要少量 rows，理想情况下 TiFlash 可以先读取 selection columns 和 order-by columns，筛出 TopN 候选 rows，再读取这些候选 rows 的 payload columns。
+If `payload_cols` is wide and `ORDER BY ... LIMIT` needs only a few rows, TiFlash could read the filter and sort columns first, identify TopN candidates, and fetch the payload columns only for those candidates.
 
-更彻底的方案是让 storage 支持按 candidate row id 回读 rest columns。但当前 DeltaMerge storage 还没有提供这种能力。短期内可以在现有 MSLM 的 block lock-step 模型里做一个更保守的方案：在每个 MSLM stream 内维护 running local TopN，用它生成当前 block 的 candidate filter，只减少 final rest columns 的读取量。
+Ideally, storage could fetch the remaining columns later by candidate row ID. DeltaMerge does not yet support that operation. Running Local TopN works within the existing MSLM model, where the streams advance one block at a time in lockstep. Each MSLM stream maintains its own TopN and produces a candidate filter for the current block. That filter reduces reads of the remaining output columns.
 
-## 目标
+## Goals
 
-本设计希望在不引入 candidate row id 回读能力的前提下，减少 `TopN + Selection + TableScan` 场景中 final rest columns 的读取。
+Reduce the cost of reading the remaining columns for `TopN + Selection + TableScan` without requiring lookups by candidate row ID.
 
-目标：
+- Reuse MSLM and the existing block-level `read`, `skip`, and `readWithFilter` operations in DeltaMerge.
+- Read the residual filter and sort columns in Stage 1.
+- Maintain Running Local TopN state in each MSLM stream.
+- Generate a candidate filter for the current block from that state.
+- Combine the candidate filter with the filter used for the final read.
+- Keep the upper TopN executor responsible for the global result.
 
-- 复用现有 MSLM 框架，不改变 DeltaMerge storage 的 block-level read/skip/readWithFilter 能力。
-- 在 MSLM Stage 1 中读取 residual filter columns 和 order-by columns。
-- 在每个 MSLM stream 内维护 running local TopN 状态。
-- 使用 running local TopN 生成当前 block 的 candidate filter。
-- 将 candidate filter 合并到 final rest columns 的读取 filter 中。
-- 保留上层原有 TopN executor，由上层 TopN 负责最终全局结果。
+## Non-goals
 
-## 非目标
+The first version excludes the following changes.
 
-第一版不解决以下问题：
+- Random reads of the remaining columns by candidate row ID.
+- Removing or replacing the upper TopN executor.
+- A global TopN merge across streams inside storage.
+- Complex ORDER BY expressions.
+- Pushing TopN through joins, aggregations, windows, or other operators that can change row counts.
+- Supporting `TopN + TableScan` plans outside the existing MSLM path, including scans without pushed-down predicates or without a residual Selection.
+- Supporting the legacy DAG executor outside pipeline mode.
+- Choosing exactly the same physical rows as the unoptimized path when ORDER BY keys tie.
 
-- 不支持按 candidate row id 随机回读 rest columns。
-- 不移除或替换上层 TopN executor。
-- 不做跨 stream 的 storage 内全局 TopN merge。
-- 不支持复杂 ORDER BY expression。
-- 不支持 join、aggregation、window 或其他会改变 row cardinality 的算子下的 TopN 下推。
-- 第一版不支持没有进入现有 MSLM 路径的 `TopN + TableScan`。例如没有 TableScan pushed filter，或者没有 residual Selection 的查询，后续单独扩展。
-- 不对旧的非 pipeline DAG executor 路径做支持。
-- 不追求和未优化路径在 ORDER BY ties 下选择完全相同的物理 rows。
+## Scope of the first version
 
-## MVP 范围
+A scan must already qualify for MSLM. TableScan must have pushed-down filters for Stage 0 and a residual Selection for Stage 1. The TopN extension has these additional constraints.
 
-第一版只支持下面范围：
+- Each `ORDER BY` item must be a plain column. The TiPB `ByItem.expr` must be a direct `ColumnRef`.
+- TiDB must be able to push down a constant TopN limit. TiDB incorporates the SQL `OFFSET` into TiPB `TopN.limit`.
+- The TiPB plan must be a single-table `TopN -> Selection -> TableScan`. The TiFlash physical planner must have folded Selection into `PhysicalTableScan::filter_conditions`. The resulting pattern is `PhysicalTopN -> PhysicalTableScan(with filter_conditions and pushed_down_filters)`.
+- The first version stops at a separate `PhysicalFilter`. A remaining `PhysicalFilter -> PhysicalTableScan` means the residual Selection falls outside the current Stage 1 path, so the scan cannot use the TopN extension.
 
-- 只支持已经满足现有 MSLM 启用条件的查询。也就是说，TableScan 必须已有 pushed-down filters 作为 Stage 0，且 TableScan 上方必须有 residual Selection 作为 Stage 1。
-- 只支持 `ORDER BY` plain columns，即 TiPB `ByItem.expr` 必须直接是 `ColumnRef`。
-- 只支持 TiDB 已经能下发为 constant TopN limit 的查询。SQL 层的 `OFFSET` 会在 TiDB pushdown TopN 时合并进 TiPB `TopN.limit`。
-- 只支持 TiDB 下发的单表 `TopN -> Selection -> TableScan`。在 TiFlash physical plan 中，这一层 `Selection` 必须已经被合并到 `PhysicalTableScan::filter_conditions`，所以第一版实际只识别 `PhysicalTopN -> PhysicalTableScan(with filter_conditions and pushed_down_filters)`。
-- 第一版不穿透 `PhysicalFilter`。如果 TiFlash physical plan 中仍然存在独立的 `PhysicalFilter -> PhysicalTableScan`，说明 residual Selection 没有进入当前 MSLM Stage 1 识别范围，TopN-enhanced MSLM 直接禁用。
-- 不移除上层 TopN。
-- 只在 MSLM 已经满足启用条件时启用。
-- TopN filter 只用于减少 final rest columns 的读取。
+The upper TopN stays in the plan. Storage uses the candidate filter only to reduce the final reads.
 
-后续可以分阶段扩展：
+Two possible extensions would broaden the scope.
 
-- 阶段二支持有 TableScan pushed filter 但没有 residual Selection 的 `TopN -> TableScan`。这要求把 residual filter 变成 optional，Stage 1 只读取 order-by columns。
-- 阶段三支持完全没有 filter 的 `TopN -> TableScan`。这需要把 MSLM 从当前的 filter-driven 模型泛化为 order-by-column-driven 模型，Stage 1 order-by stream 需要成为 block driver，工程风险更高。
+1. Support `TopN -> TableScan` with pushed-down filters but no residual Selection. This requires making the residual filter optional and reading only sort columns in Stage 1.
+2. Support `TopN -> TableScan` without any filters. This carries more implementation risk because the Stage 1 sort column stream would have to drive block advancement in place of the filter stream.
 
-其中本地 TopN 使用的 K 为 TiPB `TopN.limit`：
+The local heap uses the limit supplied by TiPB.
 
 ```text
 K = tipb.TopN.limit
 ```
 
-对 SQL 层的 `LIMIT offset, count`，TiDB 下发 pushed-down TopN 前会把 `PhysicalTopN.Count` 改成 `offset + count`，所以 TiFlash 侧不再额外处理 offset。
+For SQL `LIMIT offset, count`, TiDB sets `PhysicalTopN.Count` to `offset + count` before pushing down TopN. TiFlash needs no further offset adjustment.
 
-## 核心思路
+## Design overview
 
-现有 MSLM 的逻辑可以简化为：
-
-```text
-Stage 0:
-  读取 pushed filter columns
-  执行 pushed filters
-  得到 stage0_filter
-
-Stage 1:
-  根据 stage0_filter 读取 residual filter columns
-  执行 residual filters
-  得到 residual_filter
-
-Final:
-  根据 stage0_filter/residual_filter 读取 final rest columns
-```
-
-加入 running local TopN 后，逻辑变为：
+Selection-only MSLM reads a block as follows.
 
 ```text
 Stage 0:
-  读取 pushed filter columns
-  执行 pushed filters
-  得到 stage0_filter
+  Read the pushed-down filter columns
+  Evaluate the pushed-down filters
+  Produce stage0_filter
 
 Stage 1:
-  根据 stage0_filter 读取 residual filter columns + order-by columns
-  执行 residual filters
-  执行 running local TopN
-  得到 topn_candidate_filter
+  Read the residual filter columns using stage0_filter
+  Evaluate the residual filters
+  Produce residual_filter
 
 Final:
-  根据 stage0_filter && residual_filter && topn_candidate_filter
-  读取 final rest columns
+  Read the remaining output columns using stage0_filter and residual_filter
 ```
 
-`topn_candidate_filter` 只用于减少 final rest columns 的读取。上层 TopN executor 仍然保留，因此 storage 内输出可以是全局 TopN 的 superset。
-
-selection MSLM 没有 residual 选择率采样或 50% 门槛。TopN-enhanced MSLM 同样按当前 block 的通过行数选择读取方式，保留下面三个分支：
-
-- `residual_filter && topn_candidate_filter` 全过滤时，skip final rest stream。
-- `residual_filter && topn_candidate_filter` 全通过时，final rest stream 按 Stage 0 filter 直接读取。
-- 其他部分通过场景，把 Stage 1 坐标的 filter compose 回 Stage 0 原始坐标，再用 combined filter 读取 final rest columns。
-
-上述逻辑 filter 仍通过 `readWithOptionalFilter` 应用：只有部分通过且过滤行数达到 `DEFAULT_MERGE_BLOCK_SIZE * 2` 时才调用 `readWithFilter()`，否则读取当前完整 block 后在内存中过滤。TopN 的 adaptive disable 只控制后续 TopN 裁剪，不为 residual Selection 增加采样或长期 DirectMode 状态。
-
-但是 running local TopN 本身有额外代价：Stage 1 需要读取 order-by columns，执行层需要做 comparator、heap 维护和 candidate filter 合并。如果 TopN 几乎不能减少 final rest columns 的读取，就可能带来性能回退。
-
-因此第一版增加一个运行时 one-way adaptive disable：
+Running Local TopN adds sort columns and candidate pruning to Stage 1.
 
 ```text
-开始时启用 running local TopN
-先用 warmup rows 建立初始 TopN 状态
-warmup 后，持续统计后续 `adaptive_post_warmup_input_rows` 和 `adaptive_post_warmup_candidate_rows`
-如果后续累计 input rows 达到最小检查门槛，且 candidate rows / input rows 过高
-  后续 blocks 禁用 TopN filter
-  后续 final rest 只使用 residual filter
-禁用后不再重新启用
+Stage 0:
+  Read the pushed-down filter columns
+  Evaluate the pushed-down filters
+  Produce stage0_filter
+
+Stage 1:
+  Read the residual filter and sort columns using stage0_filter
+  Evaluate the residual filters
+  Apply Running Local TopN
+  Produce topn_candidate_filter
+
+Final:
+  Combine stage0_filter, residual_filter, and topn_candidate_filter
+  Read the remaining output columns using the combined filter
 ```
 
-这个 adaptive 只做运行时止损，不改变正确性：禁用后输出的是 residual Selection 后的更多 rows，仍然是上层全局 TopN 的 superset。上层 TopN executor 保留，因此最终结果不变。
+`topn_candidate_filter` reduces the final reads. Because the upper TopN executor remains in the plan, storage can emit a superset of the global TopN.
 
-需要注意，这个 runtime disable 不能避免已经加入 Stage 1 的 order-by columns IO，因为 Stage 1 schema 在 stream 构建时已经固定。它主要减少后续 comparator、heap 维护和 TopN filter 处理成本。避免明显不划算的 order-by column 读取仍然依赖静态启发式 gating。
+Selection-only MSLM neither samples residual selectivity nor uses a 50% rejection threshold. With TopN enabled, the reader still decides how to read each block independently. It evaluates `residual_filter && topn_candidate_filter` for the Stage 1 rows.
 
-## 正确性
+- If no rows pass, skip the corresponding block in the final stream.
+- If all rows pass, read the final stream directly with the Stage 0 filter.
+- If some rows pass, map the Stage 1 filter back to the original Stage 0 row positions and use the combined filter for the final read.
 
-### Local TopK 覆盖 Global TopK
+`readWithOptionalFilter` applies the logical filter. For a partial match, it calls `readWithFilter()` only when at least `DEFAULT_MERGE_BLOCK_SIZE * 2` rows are rejected. Otherwise it reads the whole block and filters in memory. Disabling TopN pruning does not add sampling or a persistent DirectMode state to the residual Selection.
 
-如果没有 ties，对于任意一个 stream，如果某一行 `r` 是全局 TopK 结果中的一行，那么 `r` 必然属于它所在 stream 的 local TopK。
+Running Local TopN adds I/O for the Stage 1 sort columns and CPU work for comparisons, heap maintenance, and filter composition. If it saves few final reads, those costs can cause a regression. Each stream can therefore disable pruning for the rest of its lifetime.
 
-证明：
+```text
+Start with Running Local TopN enabled
+Build the initial TopN state during warmup
+After warmup, accumulate adaptive_post_warmup_input_rows
+  and adaptive_post_warmup_candidate_rows
+Once the input count reaches the observation threshold:
+  If the candidate-to-input ratio is too high:
+    Disable TopN filtering for subsequent blocks
+    Use only the residual filter after Stage 0 for subsequent final reads
+    Keep TopN filtering disabled for the rest of the stream
+```
 
-如果 `r` 不属于所在 stream 的 local TopK，说明这个 stream 中至少有 K 行按照相同 comparator 排在 `r` 前面。这 K 行在全局也排在 `r` 前面，因此 `r` 不可能是全局 TopK，矛盾。
+This decision only affects performance. Once pruning stops, the stream emits more rows that passed the residual Selection. The upper TopN still receives enough candidates to produce a valid global result.
 
-所以在没有 ties 时：
+The Stage 1 schema is fixed when the stream is built. Disabling pruning saves comparisons, heap maintenance, and candidate filter processing, but the stream still reads the sort columns in that schema. Static eligibility checks must rule out cases where the extra sort columns would clearly cost too much to read.
+
+## Correctness
+
+### Local TopK covers global TopK
+
+In the absence of ties, every row `r` in the global TopK belongs to the local TopK of its stream.
+
+Suppose `r` were outside that local TopK. At least K rows in its stream would rank ahead of `r` under the same comparator. Those rows would also rank ahead of `r` globally, contradicting the assumption that `r` belongs to the global TopK. This gives the following inclusion for distinct keys.
 
 ```text
 global TopK subset union(each stream local TopK)
 ```
 
-有 ties 时，local TopK 不一定保留和全局 TopK 完全相同的一组物理 rows，因为相同 sort key 的 rows 可以在不同执行路径中选择不同 tie winners。此时需要的正确性条件不是固定物理 rows 的严格 subset，而是每个 stream 输出足够多的 rows，且这些 rows 的 sort key 不劣于该 stream 内第 K 个 sort key。这样所有 stream 输出的 union 仍然包含足够多的 rows，其 sort key 不劣于全局第 K 个 sort key，上层 TopN 可以在 SQL ties 语义下得到合法结果。
+With ties, different execution paths may choose different physical rows with the same sort key. A stream with at least K rows must emit at least K candidates whose keys are no worse than its Kth key. A stream with fewer than K rows emits them all. The union then contains enough rows with keys no worse than the global Kth key for the upper TopN to return a valid result under SQL tie semantics.
 
-第一版保留上层全局 TopN executor，因此只要 storage 内输出包含上层 TopN 生成合法结果所需的 candidate rows，最终结果就是正确的。
+Keeping the upper global TopN executor makes this candidate coverage sufficient for correctness.
 
-### Running Local TopN 的 Streaming Superset
+### Streaming produces a superset
 
-MSLM stream 是 streaming 输出，不能撤回已经输出的 rows。Running local TopN 处理后续 blocks 时，可能会把之前已经输出的 candidate rows 挤出当前 local TopK。
+An MSLM stream cannot retract rows it has already emitted. As it processes later blocks, better rows can displace earlier candidates from the local TopK. The upper TopN sorts the candidates and removes any that fall outside the global TopK.
 
-这不会影响正确性，因为这些 rows 只是额外候选。上层 TopN 会再次排序并裁剪。
-
-因此 running local TopN 输出的是：
+The stream can therefore emit more than K rows while still satisfying the following condition.
 
 ```text
-final local TopK 的 superset
+candidates emitted by the stream include the final local TopK
 ```
 
-而不是严格等于 final local TopK。
+### A skipped row cannot improve its rank
 
-### 被跳过 rows 不会重新进入 TopK
+Once the heap is full, the stream can skip a row whose key is no better than the worst key in the heap. Every subsequent row adds competition. None can improve the skipped row's rank.
 
-当 local TopN heap 已满时，如果当前 row 按 comparator 不优于 heap worst row，则该 row 可以被跳过。原因是后续扫描只会增加竞争者，不会让这个 row 的排序位置变得更靠前。
+For a tie with the worst entry in a full heap, the first version keeps the existing entry and skips the new row. This prevents a large number of ties from inflating the candidate set and the final reads. Different plans may select different physical rows among ties. SQL permits this when `ORDER BY` omits a complete tie-breaker.
 
-对于和 heap worst row 相等的 ties，第一版不会继续输出这些相等 rows 作为 candidate，而是让 heap 中已有 entries 成为本 stream 的 local tie winners。这样可以避免 ties 大量扩展 candidate rows 和 final-rest IO。代价是 ties 下可能选择不同的物理 rows，但 SQL `ORDER BY` 未提供完整 tie-break key 时本来就不保证相同 sort key 内的物理 row 选择，这也属于本设计的非目标。
+## Execution
 
-## 执行流程
+### Recognizing the plan
 
-### 计划识别
-
-TiFlash 在构建 TableScan pipeline 时识别下面模式：
+When building the TableScan pipeline, TiFlash looks for the following pattern.
 
 ```text
 TopN
@@ -217,7 +205,7 @@ Selection
 TableScan
 ```
 
-识别成功后，生成一个 MSLM TopN 描述：
+A matching plan supplies an MSLM TopN description.
 
 ```text
 struct MSLMTopNDescription
@@ -228,11 +216,11 @@ struct MSLMTopNDescription
 };
 ```
 
-第一版 `order_by_columns` 只允许 plain columns，不构造复杂 expression actions。
+In the first version, `order_by_columns` contains only plain columns. The reader builds no expression actions for complex sort keys.
 
-Plan 识别建议在 `PhysicalTopN` 和 `PhysicalTableScan` 之间完成。`PhysicalTopN` 只在 child 直接是 `PhysicalTableScan` 时尝试生成 MSLM TopN 描述；如果 child 是 `PhysicalFilter`、Projection、Join、Aggregation、Window 等其他节点，则不启用该优化。上层 `PhysicalTopN` executor 仍然保留，storage 内描述只用于减少 final rest columns 的读取。
+`PhysicalTopN` attempts to build this description only when its immediate child is `PhysicalTableScan`. A `PhysicalFilter`, Projection, Join, Aggregation, Window, or any other child disables the optimization. The upper `PhysicalTopN` remains responsible for the final result. Storage uses the description only to reduce reads of the remaining columns.
 
-对于 TiPB DAG 中的单层 `TopN -> Selection -> TableScan`，TiFlash physical planner 会先尝试把 `Selection` 合并到 `PhysicalTableScan::filter_conditions`。因此第一版实际需要识别的 physical plan 形态是：
+Given a TiPB DAG with one `TopN -> Selection -> TableScan` chain, the TiFlash physical planner first tries to fold Selection into `PhysicalTableScan::filter_conditions`. The first version recognizes the resulting physical plan shown below.
 
 ```text
 PhysicalTopN
@@ -240,95 +228,84 @@ PhysicalTopN
 PhysicalTableScan(with filter_conditions and pushed_down_filters)
 ```
 
-这里的 `filter_conditions` 是 TiFlash physical planner 内部保存的 residual Selection。对于 TiPB DAG 中形态为 `Selection -> TableScan` 的单个 Selection，TiFlash 构建 physical plan 时会把它放入 `PhysicalTableScan::filter_conditions`，而不是保留一个单独的 `PhysicalFilter`。如果 Selection 的 child 不是 TableScan，或者同一个 TableScan 已经设置过 `filter_conditions`，则会保留普通 `PhysicalFilter`，第一版不处理这种情况。
+For a single `Selection -> TableScan` pair, the planner stores the residual `Selection` in `filter_conditions`. If the child is a different operator or the scan already has `filter_conditions`, the planner retains an ordinary `PhysicalFilter`. The first version excludes that case.
 
-需要注意，`PhysicalTableScan::filter_conditions` 不等于 TiPB `TableScan.pushed_down_filter_conditions`：
+The two sets of conditions serve different purposes, and the first version requires both.
 
-- `TableScan.pushed_down_filter_conditions` 是现有 MSLM 的 Stage 0 pushed filter。
-- `PhysicalTableScan::filter_conditions` 是 Stage 1 residual Selection。
-- 第一版 TopN-enhanced MSLM 要求这两者都存在。
+- TiPB `TableScan.pushed_down_filter_conditions` supplies the Stage 0 pushed-down filters.
+- `PhysicalTableScan::filter_conditions` supplies the Stage 1 residual Selection.
 
-### ORDER BY 列对齐
+### Mapping ORDER BY columns
 
-即使第一版只支持 plain column，也需要显式处理 TopN order-by column 和 DeltaMerge storage column 的对齐。
+Even plain sort columns need an explicit mapping from TopN to DeltaMerge.
 
-不要直接使用 `PhysicalTopN` 现有 `SortDescription.column_name` 去匹配 storage column。这个名字来自 TopN child schema，而 DeltaMerge Stage 1 block 使用的是 `ColumnDefine.name`。TableScan 后还有 schema projection、特殊列名和 cast-after-TS 等逻辑，直接按 name 对齐容易和 storage header 不一致。
+`PhysicalTopN` takes `SortDescription.column_name` from its child schema. DeltaMerge uses `ColumnDefine.name` in the Stage 1 block. Schema projection, special column names, and casts after TableScan can make a name lookup inconsistent with the storage header.
 
-第一版采用基于 column id 的对齐流程：
+The first version resolves each column by ID.
 
 ```text
-tipb::ByItem.expr() 必须是 ColumnRef
-  -> decode ColumnRef index
-  -> table_scan.getColumns()[index].id
-  -> 在 columns_to_read 或 table column defines 中按 column id 找到 ColumnDefine
-  -> 将该 ColumnDefine 加入 Stage 1 columns
-  -> 在 RunningLocalTopN 初始化时按 column id 定位 Stage 1 column position，并构造 typed comparator descriptor
+Require tipb::ByItem.expr() to be a ColumnRef
+  -> Decode the ColumnRef index
+  -> Read table_scan.getColumns()[index].id
+  -> Find the ColumnDefine by ID in columns_to_read or the table column definitions
+  -> Add the ColumnDefine to the Stage 1 columns
+  -> When initializing RunningLocalTopN, locate the Stage 1 position by ID
+     and build a typed comparator descriptor
 ```
 
-`MultiStageLateMaterializationTopNDescription::order_by_columns` 保存 storage column id 和排序方向，不保存 TopN child schema name。`RunningLocalTopN` 根据 column id 绑定实际 Stage 1 schema 中的位置和类型。
+`MultiStageLateMaterializationTopNDescription::order_by_columns` stores the storage column ID and sort direction. It needs no names from the TopN child schema. `RunningLocalTopN` uses each ID to bind the column's position and type in the actual Stage 1 schema.
 
-Stage 1 column union 和 final rest column subtraction 都必须按 `ColumnID` 去重：
+Both the union for Stage 1 and the subtraction for the final read must deduplicate columns by `ColumnID`.
 
 ```text
 stage1_columns = residual_filter_columns union order_by_columns
 final_rest_columns = final_columns_to_read - stage1_columns
 ```
 
-如果 order-by column 已经属于 residual filter columns，则 Stage 1 只读一次。如果 order-by column 也是最终输出列，则 final rest columns 中必须排除该列，避免重复读取。
+Stage 1 reads a sort column only once even if a residual filter also needs it. If a sort column belongs to the output, exclude it from the final read to avoid reading it twice.
 
-第一版不支持没有 residual Selection 的 `TopN -> TableScan`。这种场景需要将 candidate read 从 residual-filter-driven 扩展为 order-by-column-driven；scan context 的 `residual_filter` 已经按 optional 设计，可以兼容后续扩展。
+A `TopN -> TableScan` plan without a residual Selection would require the sort columns to drive the candidate read. The first version excludes these plans. The optional `residual_filter` in the scan context leaves room for this extension.
 
-plain column 还需要保证 storage 内比较语义和上层 TopN 一致。第一版建议保守禁用下面场景：
+Storage must compare even plain columns exactly as the upper TopN does. The conservative eligibility check rejects an item if any of these conditions holds.
 
-- order-by expr 不是 direct `ColumnRef`。
-- order-by column 是 generated column 或 virtual `_tidb_tid`。
-- order-by column 需要 TableScan 后的 extra cast 才能得到上层 TopN 的比较值。
-- order-by column 是 variable-length string 且暂未确认 collator 和 owned key 内存上界。
-- order-by column 不在第一版支持的类型白名单内。
+- Its expression is anything other than a direct `ColumnRef`.
+- It refers to a generated column or the virtual `_tidb_tid` column.
+- A cast after TableScan is needed to produce the value that the upper TopN compares.
+- It is a variable-length string for which the collator and memory bound for owned keys have yet to be established.
+- Its type falls outside the supported set.
 
-第一版 order-by column 类型白名单为：
+The first version supports integer, decimal, date, datetime, and floating-point types. It excludes the following types.
 
-- integer numeric types。
-- decimal types。
-- date/datetime types。
-- float types。
+- `String`, `FixedString`, and `Bytes` require collation handling and a bound on owned key memory.
+- `Timestamp` usually requires a time zone cast after TableScan, so the stored value can differ from the value compared by the upper TopN.
+- `Time` and `Duration` require confirmation that the underlying comparison representation matches the upper TopN exactly.
+- Other unsupported types include JSON, Enum, Set, Bit, Vector, Array, Tuple, and Map.
 
-第一版明确不支持：
+### Stage 1 column set
 
-- `String` / `FixedString` / `Bytes`，因为需要处理 collation 和 owned key 内存上界。
-- `Timestamp`，因为它通常需要 TableScan 后的 timezone extra cast，storage 内底层值不一定等于上层 TopN 的比较值。
-- `Time` / `Duration`，除非后续明确确认它和上层 TopN 使用完全一致的底层比较表示。
-- JSON、Enum/Set、Bit、Vector、Array、Tuple、Map 等其他类型。
-
-### Stage 1 列集合
-
-开启 TopN-enhanced MSLM 后，Stage 1 需要读取：
+With the TopN extension enabled, Stage 1 reads the following set.
 
 ```text
 stage1_columns = residual_filter_columns union order_by_columns
 ```
 
-如果某个 order-by column 已经属于 residual filter columns，则去重后只读一次。
+Deduplicate any sort column that is also a residual filter column. A sort column that belongs to the output can be read early in Stage 1 and reused. Remove it from the remaining output columns.
 
-如果 order-by column 也属于最终输出 columns，它仍然可以作为 Stage 1 column 提前读取，final rest columns 中需要排除该列，避免重复读取。
+### Processing a block
 
-### Running Local TopN 处理
+Each `MultiStageLateMaterializationBlockInputStream` owns a local TopN heap. For each block, the reader proceeds as follows.
 
-每个 `MultiStageLateMaterializationBlockInputStream` 持有一个 local TopN heap。
+1. Read the pushed-down filter columns in Stage 0 and produce `stage0_filter`.
+2. Use `stage0_filter` to read `stage1_columns`.
+3. Evaluate the residual predicates to produce `residual_filter`.
+4. Determine the sort key for each row that passed the residual filters.
+5. Update the local TopN heap using that key.
+6. Produce `topn_candidate_filter` for the current block.
+7. Use the combined filter to read the remaining output columns.
+8. Combine the Stage 1 columns and the remaining columns with `hstack`.
+9. Let the upper TopN executor compute the global TopN.
 
-处理一个 block 时：
-
-1. Stage 0 读取 pushed filter columns，得到 `stage0_filter`。
-2. Stage 1 根据 `stage0_filter` 读取 `stage1_columns`。
-3. 执行 residual filters，得到 `residual_filter`。
-4. 对 residual passed rows 计算 order key。
-5. 使用 order key 更新 local TopN heap。
-6. 为当前 block 生成 `topn_candidate_filter`。
-7. 使用 combined filter 读取 final rest columns。
-8. hstack Stage 1 columns 和 final rest columns。
-9. 上层 TopN executor 继续执行全局 TopN。
-
-伪代码：
+The following pseudocode shows where the reader can skip a block.
 
 ```text
 for each stage0 block:
@@ -355,13 +332,11 @@ for each stage0 block:
     return hstack(stage1_block, final_rest_block)
 ```
 
-### Current Block 内 Eviction
+### Eviction within the current block
 
-如果当前 block 的某个 row 先进入 heap，但随后在同一个 block 内被更优 row 挤出，第一版可以把它从当前 block 的 candidate filter 中清除。
+A row can enter the heap and then lose its place to a better row in the same block. The reader can still clear the evicted row's bit in the current candidate filter. Once the reader has emitted a block, it cannot retract any of its rows. The upper TopN handles those extra candidates.
 
-如果被挤出的 row 来自之前已经输出的 block，则不能撤回。该 row 会作为额外候选留给上层 TopN 过滤。
-
-Heap entry 只能记录轻量信息，不能持有 `Block` 或 column 引用：
+A heap entry holds only a key and enough information to identify a row in the current block. It must never retain a `Block` or a column reference.
 
 ```text
 struct HeapEntry
@@ -372,47 +347,37 @@ struct HeapEntry
 };
 ```
 
-`block_sequence` 用于判断被 eviction 的 entry 是否属于当前 block。`row_index_in_stage1_block` 只在 entry 属于当前 block 时有效。
+`block_sequence` identifies whether the evicted entry belongs to the current block. `row_index_in_stage1_block` is valid only in that case.
 
-如果 eviction 的 entry 来自当前 block，可以将 `topn_candidate_filter[row_index_in_stage1_block]` 置为 false，避免对该 row 读取 final rest columns。
+- For the current block, set `topn_candidate_filter[row_index_in_stage1_block]` to false. This avoids reading the remaining columns for the evicted row.
+- For an earlier block, leave the output unchanged. The upper TopN has already received that candidate.
 
-如果 eviction 的 entry 来自历史 block，则不做任何回撤。历史 block 已经输出给上层 TopN，该 row 只是额外候选。
+### Heap memory usage
 
-### Heap 内存模型
-
-Running local TopN 不能保存 `{Block, row_id}`。如果 heap entry 持有 `Block` 或 column memory 引用，会导致历史 blocks 被 retain，内存随扫描推进累积。
-
-Heap 中只保存排序需要的 owned key：
+Storing `{Block, row_id}` or a reference to column memory in a heap entry would keep past blocks alive and let memory usage grow throughout the scan. Each entry owns a copy of just the key needed for sorting.
 
 ```text
 heap memory = O(topk * order_key_size)
 current block filter memory = O(current_block_rows)
 ```
 
-不保存：
+The heap retains no earlier blocks, row payloads, column references, or row locators for a second read. Once an MSLM stream passes a candidate to the upper TopN, it no longer needs to keep the row. Eviction releases only the owned sort key.
 
-- 历史 block。
-- 历史 row payload。
-- 历史 column 引用。
-- 用于回读的 row locator。
+For the types supported in the first version, an owned key copies only fixed-size values and NULL flags. Variable-length keys such as strings can consume substantial memory and require collation handling. The first version excludes variable-length sort columns. Future support could use a per-stream memory limit or owned collation keys.
 
-历史 candidate rows 一旦输出给上层 TopN，MSLM stream 不再负责保存它们。Heap eviction 只释放 owned sort key。
-
-对于第一版支持的 order-by 类型，owned key 只拷贝 fixed-size value 和 NULL flag。对于 variable-length 类型，例如 String，owned key 可能带来较大内存开销，并且需要处理 collation。第一版禁用 variable-length order-by columns；后续如果要支持，可以再增加 per-stream memory guard 或 owned collation key。
-
-如果采用 memory guard，触发后应退化为普通 MSLM：
+If a future implementation hits a memory limit, the stream should fall back to selection-only MSLM.
 
 ```text
-后续 blocks 不再生成 TopN candidate filter。
-final rest columns 按现有 MSLM 逻辑读取。
-上层 TopN 保留，保证最终结果正确。
+Stop producing TopN candidate filters for subsequent blocks.
+Read the remaining columns using the existing MSLM logic.
+Keep the upper TopN executor to produce the correct final result.
 ```
 
-Ties 也需要避免破坏内存和 IO 上界。第一版 heap 仍最多保存 `topk` 个 entries；与 heap worst 相等的 rows 不插入 heap，也不作为当前 block candidate 输出。这样 ties 较多时 candidate rows 不会被 ties 放大，heap 内存保持 bounded，但不同执行路径可能选择不同的物理 tie winners。
+Ties must also respect the memory and I/O bounds. The heap holds at most `topk` entries. Once it is full, a row tied with the worst entry stays out of the heap and the current block's candidate set. This prevents ties from inflating the candidate count, at the cost of potentially choosing different physical rows across execution paths.
 
-## Running Local TopN 状态
+## Running Local TopN state
 
-每个 MSLM stream 维护独立状态：
+Each MSLM stream maintains its own state.
 
 ```text
 class RunningLocalTopN
@@ -428,17 +393,17 @@ private:
 };
 ```
 
-Heap 大小最多为 `topk`。如果 `topk` 超过启发式阈值，则禁用该优化。
+The heap holds at most `topk` entries. The optimization is disabled if `topk` exceeds the upper bound in the [eligibility rules](#eligibility).
 
-比较器必须和上层 TopN 使用的 comparator 保持一致。第一版只支持 plain order-by columns，减少 comparator 语义不一致风险。
+The comparator must agree with the upper TopN's comparator. Restricting the first version to plain sort columns reduces the risk of a mismatch.
 
-第一版不要求 heap entry 能定位历史 block。Heap entry 的 locator 只服务于 current block eviction。历史 entry 被 eviction 时只释放 key，不访问历史 block。
+Heap entries need a row locator only for eviction within the current block. Evicting an entry from an earlier block releases its key without accessing the block.
 
-### Sort Key 表示
+### Sort key representation
 
-第一版不使用 order-preserving bytes key。TiFlash 现有 sort 路径本身也是基于 `IColumn::compareAt()` / typed compare 直接比较 column values，而不是先构造可按 bytes 比较的 sort key。引入 bytes key 需要重新设计 signed integer、float、NaN、DESC、NULL、decimal 等类型的 order-preserving encoding，正确性风险较高。
+TiFlash's existing sort path compares column values directly with `IColumn::compareAt()` or typed comparisons. An order-preserving byte encoding would need to reproduce ordering for signed integers, floating-point values, NaNs, descending keys, NULLs, and decimals. The first version avoids the correctness risks of introducing such an encoding.
 
-第一版也不直接使用通用 `Field` 作为 heap key。`Field` 虽然已经是 owned variant，但它支持 String/Array/Tuple 等当前不需要的类型，大小和通用抽取路径都偏重；float 的 NaN 比较语义也需要额外绕开。为了降低 hot path 开销，第一版使用一个更窄的 typed sort key：
+The general-purpose `Field` variant owns its data but also supports types such as String, Array, and Tuple. Its size and generic extraction path add overhead, and floating-point NaN comparisons need special handling. A narrower typed key keeps the cost of the per-row path low.
 
 ```text
 static constexpr size_t max_sort_key_columns = 4;
@@ -471,9 +436,9 @@ struct OwnedSortKey
 };
 ```
 
-`TypedFixedSizeValue` 是 conceptual storage，实际实现可以使用 union 或其他 fixed-size typed storage。它只需要覆盖第一版白名单内的 fixed-size values，不支持 String/Array/Tuple。
+`TypedFixedSizeValue` represents storage for the supported fixed-size values. The implementation can use a union or another fixed-size typed representation. It does not need to support String, Array, or Tuple.
 
-`RunningLocalTopN` 本身不模板化。每个 order-by column 在初始化时生成一个 descriptor，descriptor 中保存 typed extractor 和 comparator：
+`RunningLocalTopN` is a non-template class. During initialization, each sort column gets a descriptor with a typed extractor and comparator.
 
 ```text
 struct SortKeyColumnDesc
@@ -489,11 +454,11 @@ struct SortKeyColumnDesc
 };
 ```
 
-模板只用于生成具体类型的 extractor/comparator。这样一个 `OwnedSortKey` 可以同时包含多个不同类型的 order-by columns，而不需要把整个 `RunningLocalTopN` 或 `SortKeyField` 做成模板。
+Templates generate only the type-specific extractors and comparators. One `OwnedSortKey` can then hold columns of different types without making `RunningLocalTopN` or `SortKeyField` a template.
 
-### Sort Key 比较语义
+### Comparison semantics
 
-NULL 在所有支持类型中统一处理：
+All supported types follow the same NULL ordering.
 
 ```text
 NULL is minimum before applying direction.
@@ -501,79 +466,73 @@ ASC  -> NULL first
 DESC -> NULL last
 ```
 
-非 NULL values 的比较规则：
+For non-NULL values, the comparison depends on the column type.
 
-- integer numeric、date、datetime 直接比较底层整数值。
-- decimal 直接比较底层 decimal value。因为 lhs/rhs 来自同一个 order-by column，decimal type 和 scale 一致。
-- float 使用 TiFlash 现有 `CompareHelper<Float32/Float64>::compare(..., nan_direction_hint=-1)` 语义，避免 NaN 行为和上层 sort 不一致。
+- Compare the underlying integers for integer, date, and datetime columns.
+- Compare the underlying decimal values directly. Both operands come from the same column and share a decimal type and scale.
+- Use the existing TiFlash `CompareHelper<Float32/Float64>::compare(..., nan_direction_hint=-1)` semantics for floating-point values so that NaNs sort consistently with the upper TopN.
 
-每个字段先得到不带 direction 的比较结果，再乘以 `SortKeyColumnDesc::direction`。多列 ORDER BY 按顺序比较，直到第一个非 0 结果。
+For each field, compute the comparison result before applying the sort direction, then multiply it by `SortKeyColumnDesc::direction`. For a multi-column ORDER BY, compare fields in order and stop at the first nonzero result.
 
-### Lazy Owned Key Materialization
+### Lazy materialization of owned keys
 
-第一版不对 residual passed 的每一行都构造 `OwnedSortKey`。处理当前 `stage1_block` 时，可以直接使用 order-by columns 参与比较；只有当前 row 真的需要进入 heap 时，才 lazy materialize owned key。
+During `update()`, the reader can compare the current row directly against an owned key using the sort columns in `stage1_block`. It constructs an `OwnedSortKey` only when a row enters the heap. This avoids copying keys for rows that pass the residual filters but cannot enter the local TopK.
 
-处理一个 block 前，先从 `stage1_block` 中收集 order-by column 指针：
+Collect the sort column pointers from `stage1_block` once before processing the block.
 
 ```text
 sort_columns[i] = stage1_block.getByPosition(desc[i].column_pos).column.get()
 ```
 
-per-row hot path 不再从 `Block` 里按 name 或 position 查找 column，而是直接使用预先收集好的 `IColumn *`：
+The per-row path uses these `IColumn *` pointers directly, avoiding a lookup by name or position in `Block` for every comparison.
 
 ```text
 compareRowWithOwnedKey(sort_columns, row, heap.worst().key)
 materializeOwnedKey(sort_columns, row)
 ```
 
-heap 中始终只保存 owned key，不保存 `Block`、`IColumn *` 或 historical row reference。当前 row 只有在 `update()` 函数内部比较时可以直接读 `stage1_block` column。这样既避免 retain historical blocks，又避免给明显不可能进入 local TopK 的 rows 做 key copy。
+Only comparisons inside `update()` can read the current block directly. The heap stores owned keys and never retains a `Block`, an `IColumn *`, or a reference to an earlier row.
 
-当前 block 内如果某个 entry 被后续更优 row eviction，可以通过 `block_sequence` 和 `row_index_in_stage1_block` 将对应的 `topn_candidate_filter` 置为 false。历史 block 的 entry 被 eviction 时不能回撤，因为 rows 已经输出给上层 TopN。
+If a better row in the same block evicts an entry, use `block_sequence` and `row_index_in_stage1_block` to clear that entry's bit in `topn_candidate_filter`. Entries from earlier blocks have already reached the upper TopN and cannot be retracted.
 
-## Filter 坐标
+## Filter coordinates
 
-MSLM 中存在多套 filter 坐标：
+The filter bitmaps use two different sets of row positions.
 
-- `stage0_filter`: 原始 Stage 0 block rows 坐标。
-- `residual_filter`: Stage 1 block rows 坐标，即 Stage 0 passed rows 坐标。
-- `topn_candidate_filter`: Stage 1 block rows 坐标。
-- `combined_filter`: 原始 Stage 0 block rows 坐标，用于读取 final rest columns。
+| Filter | Row positions |
+| --- | --- |
+| `stage0_filter` | Original Stage 0 block |
+| `residual_filter` | Stage 1 block, which contains only rows that passed Stage 0 |
+| `topn_candidate_filter` | Stage 1 block |
+| `combined_filter` | Original Stage 0 block, for reading the remaining output columns |
 
-组合规则：
+First combine the two filters that use Stage 1 positions. Then map the result back to the original block.
 
 ```text
 stage1_final_filter = residual_filter && topn_candidate_filter
 combined_filter = compose(stage0_filter, stage1_final_filter)
 ```
 
-当 `stage0_filter` 为 nullptr，即 Stage 0 全通过时，`combined_filter` 可以直接基于 `stage1_final_filter` 构造。
+- If `stage0_filter` is `nullptr`, every row passed Stage 0. The reader can construct `combined_filter` directly from `stage1_final_filter`.
+- If every row passes `stage1_final_filter`, use the existing MSLM read path.
+- If no row passes `stage1_final_filter`, skip the corresponding block in the final stream.
 
-当 `stage1_final_filter` 全通过时，可以退化为现有 MSLM 路径。
+## Eligibility
 
-当 `stage1_final_filter` 全过滤时，需要 skip final rest stream。
+The first version requires all of the following conditions.
 
-## 启用规则
+- `dt_enable_multi_stage_late_materialization >= 2` and the query already qualifies for MSLM.
+- The immediate child of TopN is a single-table `PhysicalTableScan` with both residual `filter_conditions` and TableScan pushed-down filters.
+- The upper TopN executor remains in the plan to produce the final result.
+- TiPB `TopN.limit` includes the SQL offset and falls within the supported range.
+- Stage 0 or Stage 1 evaluates every Selection predicate that precedes TopN.
+- Each ORDER BY item is a plain column referenced by a direct `ColumnRef`.
+- The `ColumnRef` index resolves to a column ID in `table_scan.getColumns()`, and that ID resolves to a DeltaMerge `ColumnDefine`.
+- No sort column needs an extra cast after TableScan.
+- Every sort column has a supported integer, decimal, date, datetime, or floating-point type and can join the Stage 1 column set.
+- The number of sort columns stays within the limit, and enough output columns remain to meet the MSLM width thresholds.
 
-第一版使用保守 rule-based 判断。
-
-必须满足：
-
-- `dt_enable_multi_stage_late_materialization >= 2`。
-- 当前查询已经满足 MSLM 启用条件。
-- 查询包含 TopN，且 TopN 的 child 直接是单表 `PhysicalTableScan`。
-- `PhysicalTableScan` 已经包含 residual `filter_conditions`，并且 TableScan 已经包含 pushed-down filters。
-- 保留上层原有 TopN executor，生成最终结果。
-- TiPB `TopN.limit` 已经包含 SQL 层 offset，并且未超过阈值。
-- TopN 之前的 Selection predicates 全部在 MSLM Stage 0 或 Stage 1 内执行。
-- ORDER BY 只包含 direct `ColumnRef` plain columns。
-- ORDER BY columns 能通过 `ColumnRef` index 映射到 `table_scan.getColumns()` 中的 column id，并能进一步映射到 DeltaMerge `ColumnDefine`。
-- ORDER BY columns 不需要 TableScan 后 extra cast。
-- ORDER BY columns 类型属于第一版白名单：integer numeric、decimal、date、datetime、float。
-- ORDER BY columns 可加入 Stage 1 column set。
-- ORDER BY columns 数量不超过阈值。
-- final rest columns 数量满足 MSLM 的宽列启发式要求。
-
-当前实现的阈值：
+The implementation uses the following thresholds.
 
 ```text
 1 <= topk <= 2048
@@ -585,39 +544,37 @@ after warmup, check only when adaptive_post_warmup_input_rows >= max(topk * 4, 8
 after warmup, disable if adaptive_post_warmup_candidate_rows / adaptive_post_warmup_input_rows >= 0.7
 ```
 
-这里的 `merged_stage1_col_cnt` 包括 residual filter columns 和去重后的 order-by columns。新增 order-by columns 后重新检查 final rest 宽度；不满足时回退到 selection MSLM。基础模式仍要求 residual filter columns 数量在 `[1, 10]` 范围内，后续可根据 benchmark 调整阈值。
+`merged_stage1_col_cnt` counts the union of residual filter and sort columns, with duplicates removed. Recheck the width of the remaining output after adding the sort columns. If the check fails, fall back to selection-only MSLM. The base mode still requires the number of residual filter columns to be in `[1, 10]`. Benchmarks can inform future threshold adjustments.
 
-禁用场景：
+The following cases disable the TopN extension.
 
-- ORDER BY expression 不是 plain column。
-- ORDER BY plain column 无法按 column id 映射到 storage column。
-- ORDER BY column 需要 TableScan 后 extra cast。
-- ORDER BY column 类型不在第一版白名单内，例如 String、FixedString、Timestamp、Time/Duration、JSON、Enum/Set、Bit、Vector、Array、Tuple、Map。
-- ORDER BY 依赖 generated column。
-- TopN 包含非常大的 offset。
-- TopN 之前仍有无法进入 MSLM 的 Selection。
-- TopN 的 child 是 `PhysicalFilter`，即 residual Selection 没有被合并到 `PhysicalTableScan::filter_conditions`。
-- 查询没有 residual Selection，或者没有 TableScan pushed-down filters。
-- 查询要求 keep order 且和 MSLM 现有限制冲突。
-- TopN 位于 join、aggregation、window 等算子之上。
+- An ORDER BY expression is more complex than a plain column reference, cannot be mapped to storage by ID, requires a cast after TableScan, or depends on a generated column.
+- A sort column has an unsupported type such as String, FixedString, Timestamp, Time, Duration, JSON, Enum, Set, Bit, Vector, Array, Tuple, or Map.
+- A large offset puts the TopN limit outside the supported range.
+- A Selection before TopN cannot run inside MSLM. In particular, a `PhysicalFilter` child means the planner could not fold the residual Selection into `PhysicalTableScan::filter_conditions`.
+- The query lacks a residual Selection or TableScan pushed-down filters.
+- The query requires preserving storage order in a way that conflicts with the existing MSLM restrictions.
+- TopN sits above a join, aggregation, window, or similar operator.
 
-## 可观测性
+## Observability
 
-`EXPLAIN ANALYZE` 中各 executor 的 `actRows` 语义保持现状：
+`EXPLAIN ANALYZE` reports `actRows` for each executor as follows.
 
-- TableScan executor 的 `actRows` 展示 Stage 0 pushed filter 之后的 rows。
-- 没有启用 running local TopN 时，Selection executor 的 `actRows` 展示 residual Selection 之后的 rows。
-- 启用 running local TopN 时，Selection executor 的 `actRows` 展示 MSLM 最终需要读取 final rest columns 的 rows。
+| Executor | Rows counted |
+| --- | --- |
+| TableScan | Rows that pass the Stage 0 pushed-down filters |
+| Selection without Running Local TopN | Rows that pass the residual Selection |
+| Selection with Running Local TopN | Rows for which MSLM needs to materialize the remaining output columns |
 
-MSLM 内部细节通过 TiFlash scan context 展示。原 single-stage late materialization 继续使用现有字段，不改变语义：
+The TiFlash scan context reports internal MSLM statistics. Single-stage late materialization keeps its existing fields and their original meanings.
 
 - `lm_skip_rows`
 - `dmfile_lm_filter_scanned_rows`
 - `dmfile_lm_filter_skipped_rows`
 
-MSLM 不复用这些旧 LM 字段，而是在 `TiFlashScanContext` 中新增独立的 `multi_stage_late_materialization` context。这样可以避免 single-stage LM 和 MSLM 的统计混在一起解释。
+MSLM uses a dedicated `multi_stage_late_materialization` context in `TiFlashScanContext`. This keeps the two sets of statistics separate.
 
-建议 TiPB 结构如下：
+The following TiPB sketch shows the structure of the new context.
 
 ```proto
 message TiFlashScanContext {
@@ -679,35 +636,35 @@ message TiFlashMSLMRunningTopNContext {
 }
 ```
 
-### Logical Reducer 语义
+### Logical row counts
 
-`pushed_filter` 表示 pushed filter 这个逻辑 reducer。只要 MSLM 中存在 pushed filter，就填该字段：
+`pushed_filter` describes the pushed-down filter. Populate it whenever MSLM has a pushed-down filter.
 
-- `input_rows`: 进入 pushed filter 的逻辑 rows。
-- `selected_rows`: pushed filter 之后留下、会进入后续 MSLM stage 的逻辑 rows。
-- `filtered_rows`: 被 pushed filter 过滤掉的逻辑 rows。
+- `input_rows` counts logical rows entering the filter.
+- `selected_rows` counts rows that pass and continue to the next MSLM stage.
+- `filtered_rows` counts rows rejected by the filter.
 
-`residual_filter` 表示 residual Selection 这个逻辑 reducer。没有 residual filter 时不填该字段，不用 `0` 表示不存在：
+`residual_filter` describes the residual Selection. Omit it when there is no residual filter. For example, `input_rows = 0` means the filter was present but received no rows.
 
-- `input_rows`: 进入 residual filter 的逻辑 rows。当前实现中通常等于 `pushed_filter.selected_rows`。
-- `selected_rows`: residual filter 之后留下、会进入后续 TopN 或 final rest 读取的逻辑 rows。
-- `filtered_rows`: 被 residual filter 过滤掉的逻辑 rows。
+- `input_rows` counts rows entering the residual filter. In the current implementation, it usually equals `pushed_filter.selected_rows`.
+- `selected_rows` counts rows that pass and proceed to TopN or the final read.
+- `filtered_rows` counts rows rejected by the residual filter.
 
-filter reducer 的 rows 满足：
+Both filters satisfy the same identity.
 
 ```text
 filter.input_rows = filter.selected_rows + filter.filtered_rows
 ```
 
-`running_topn` 表示 running local TopN 这个逻辑 reducer。没有 running local TopN 时不填该字段：
+`running_topn` describes Running Local TopN. Omit it when the stream has no local TopN.
 
-- `input_rows`: 进入 running local TopN 的逻辑 rows。
-- `selected_rows`: 被 running local TopN 选中、需要继续读取 final rest columns 的 rows。
-- `bypass_rows`: runtime adaptive disable 之后，不再经过 TopN filter、直接进入 final rest 读取的 rows。
-- `filtered_rows`: 被 running local TopN 过滤掉、因此不需要读取 final rest columns 的 rows。
-- `heap_size_sum`: 所有 streams 的 heap size 总和。它不是 `selected_rows`。
+- `input_rows` counts logical rows entering Running Local TopN.
+- `selected_rows` counts candidates selected for the final read.
+- `bypass_rows` counts rows that proceed directly to the final read after the stream disables pruning.
+- `filtered_rows` counts rows pruned by Running Local TopN, which no longer need the remaining output columns.
+- `heap_size_sum` sums heap sizes across all streams. It can differ from `selected_rows` because a stream can emit candidates that a later block displaces.
 
-`running_topn` 的 rows 满足：
+The TopN counts satisfy the following identity.
 
 ```text
 running_topn.input_rows
@@ -716,7 +673,7 @@ running_topn.input_rows
   + running_topn.filtered_rows
 ```
 
-`final_rest_input_rows` 表示最终需要读取 final rest columns 的逻辑 rows。它和物理读行数不同：
+`final_rest_input_rows` counts logical rows that need final materialization. The number of rows that storage physically reads can be larger.
 
 ```text
 with running_topn:
@@ -729,24 +686,26 @@ without running_topn and without residual_filter:
   final_rest_input_rows = pushed_filter.selected_rows
 ```
 
-如果未来支持没有 pushed filter、直接由 TopN 驱动的 MSLM，`pushed_filter` 和 `residual_filter` 可以都不存在，`running_topn.input_rows` 表示进入 TopN 的候选 rows，`final_rest_input_rows` 仍然等于 `running_topn.selected_rows + running_topn.bypass_rows`。
+A future TopN-driven scan without pushed-down predicates could omit both `pushed_filter` and `residual_filter`. In that case, `running_topn.input_rows` would count the candidates entering TopN. `final_rest_input_rows` would still equal `running_topn.selected_rows + running_topn.bypass_rows`.
 
-### Physical Read Stage 语义
+### Physical read stages
 
-`pushed_filter_read`、`candidate_read`、`final_rest_read` 只表示物理读成本，不承担 logical input/output rows 语义。因此 read stage 中不设置 `input_rows/output_rows` 字段。
+Physical read stages measure storage costs. Logical input and output counts belong to the filters and TopN, so read stages omit `input_rows` and `output_rows`.
 
-- `pushed_filter_read`: 为 pushed filter columns 做的物理读取。
-- `candidate_read`: 为产生 final-rest candidate row set 做的物理读取。当前实现中，它读取 residual filter columns 和 order-by columns；未来 topn-only 路径中，它可以只读取 order-by columns。
-- `final_rest_read`: 为最终输出所需 rest columns 做的物理读取。
+- `pushed_filter_read` measures reads of pushed-down filter columns.
+- `candidate_read` measures reads needed to identify candidates for final materialization. The current implementation reads residual filter and sort columns. A future TopN-only path could read just the sort columns.
+- `final_rest_read` measures reads of the remaining output columns.
 
-这些 read stage 的字段含义：
+Each stage reports four metrics.
 
-- `dmfile_scanned_rows`: DMFile 层实际 scan 的 rows。
-- `dmfile_skipped_rows`: DMFile 层跳过的 rows。
-- `read_bytes`: 该 read stage 实际读取的 bytes。
-- `read_time_ms`: 该 read stage 的读取耗时。
+| Metric | Meaning |
+| --- | --- |
+| `dmfile_scanned_rows` | Rows actually scanned by DMFile |
+| `dmfile_skipped_rows` | Rows skipped by DMFile |
+| `read_bytes` | Bytes read in this stage |
+| `read_time_ms` | Time spent reading in this stage, in milliseconds |
 
-`final_rest_input_rows` 和 `final_rest_read.dmfile_scanned_rows` 不能混用：
+Pack and block boundaries explain why the two final row counts can differ.
 
 ```text
 final_rest_input_rows:
@@ -757,9 +716,9 @@ final_rest_read.dmfile_scanned_rows:
   final_rest_input_rows because of pack/block-level read amplification.
 ```
 
-### ReadTag 拆分
+### Separate read tags
 
-为了让 MSLM 不污染原 single-stage LM 的统计，TiFlash 内部建议拆分 read tag：
+TiFlash uses separate read tags to keep MSLM reads out of the single-stage statistics.
 
 ```cpp
 ReadTag::LMFilter              // existing single-stage LM filter read
@@ -768,13 +727,15 @@ ReadTag::MSLMCandidate         // MSLM residual/order-by candidate read
 ReadTag::MSLMFinalRest         // MSLM final rest read
 ```
 
-其中 `ReadTag::LMFilter` 继续填旧字段；`MSLMPushedFilter`、`MSLMCandidate`、`MSLMFinalRest` 只填新的 `multi_stage_late_materialization` context。RU 统计上这些 MSLM read tags 仍然属于 query read。master 在 segment scan 构建时计算并共享一次 rough-set 结果，各 read stage 不重复加载。`rs_dmfile_read_with_all` 由 `MSLMPushedFilter` 记录，避免 candidate/final-rest 读取重复计数。
+`ReadTag::LMFilter` continues to populate the existing fields. `MSLMPushedFilter`, `MSLMCandidate`, and `MSLMFinalRest` populate only the new `multi_stage_late_materialization` context. All three MSLM tags still count as query reads for resource unit (RU) accounting.
 
-### Optional 字段规则
+On `master`, the segment scan computes the rough-set result once and shares it across stages. Each stage can reuse that result without loading it again. Only `MSLMPushedFilter` records `rs_dmfile_read_with_all`, preventing double counting in the candidate and final reads.
 
-不存在或无意义的字段不填，不用 `0` 表示不存在。`0` 只表示该阶段或 reducer 真实存在，但计数结果为 0。
+### Optional fields
 
-例如没有 residual filter 时：
+Omit fields that are absent or inapplicable. Use `0` only when the stage or operation exists and the measured count is zero.
+
+For example, a scan without a residual filter omits `residual_filter`.
 
 ```json
 {
@@ -789,7 +750,7 @@ ReadTag::MSLMFinalRest         // MSLM final rest read
 }
 ```
 
-而不是：
+The following representation would incorrectly imply that a residual filter ran and received zero rows.
 
 ```json
 {
@@ -803,245 +764,171 @@ ReadTag::MSLMFinalRest         // MSLM final rest read
 }
 ```
 
-## 实现计划
+## Implementation plan
 
-### Step 1: 文档和测试用例设计
+### Step 1. Document the scope and design the tests
 
-- 明确 MVP 范围。
-- 增加基于 DAG request 的单测设计。
-- 明确 ties、offset、NULL ordering、float NaN、以及 unsupported string/collation 的禁用测试覆盖。
+- Define the scope of the first version.
+- Design unit tests based on DAG requests.
+- Cover ties, offsets, NULL ordering, and floating-point NaNs. Verify that unsupported strings and collations disable the optimization.
 
-### Step 2: Pattern 识别和元数据传递
+### Step 2. Recognize the plan and pass metadata
 
-- 在 `PhysicalTopN` 构建阶段识别 child 直接是 `PhysicalTableScan` 的模式。
-- 只在 `PhysicalTableScan` 同时包含 residual `filter_conditions` 和 TableScan pushed-down filters 时启用。
-- 如果 child 是 `PhysicalFilter` 或其他节点，第一版不尝试穿透或重写。
-- 构造 `MSLMTopNDescription`。
-- 保留上层 TopN executor，不修改最终 DAG 语义。
+- When building `PhysicalTopN`, check whether its immediate child is a `PhysicalTableScan`.
+- Require both residual `filter_conditions` and TableScan pushed-down filters.
+- Stop at a `PhysicalFilter` or any other intervening node. The first version performs no traversal or rewrite through these nodes.
+- Build the `MSLMTopNDescription`.
+- Keep the upper TopN executor to preserve the semantics of the DAG.
 
-### Step 3: ORDER BY ColumnRef 对齐和 Stage 1 列集合
+### Step 3. Resolve ORDER BY references and build the Stage 1 column set
 
-- 要求每个 `ByItem.expr` 都是 direct `ColumnRef`。
-- 按 `ColumnRef` index -> `table_scan.getColumns()[index].id` -> `ColumnDefine` 的顺序对齐 order-by columns。
-- 禁用无法按 column id 映射到 storage column 的 order-by columns。
-- 禁用 generated column、virtual `_tidb_tid`、需要 TableScan 后 extra cast 的 order-by columns。
-- 校验 order-by column 类型属于第一版白名单。
-- 将 order-by columns 按 ColumnID 合并到 MSLM Stage 1 column set。
-- final rest columns 按 ColumnID 排除 Stage 1 columns，避免 order-by columns 重复读取。
-- 使用 storage column id 在 Stage 1 schema 中绑定 typed order-by descriptor。
+- Require a direct `ColumnRef` for every `ByItem.expr`.
+- Use the `ColumnRef` index to look up `table_scan.getColumns()[index].id`, then find the corresponding `ColumnDefine`.
+- Disable the extension if a storage column cannot be resolved by ID.
+- Exclude generated columns, the virtual `_tidb_tid` column, and sort columns that require a cast after TableScan.
+- Verify that each sort column has a supported type.
+- Merge the sort columns into the Stage 1 column set by `ColumnID`.
+- Exclude all Stage 1 columns from the final read by `ColumnID` to avoid duplicate reads.
+- Bind each typed sort descriptor to the Stage 1 schema using the storage column ID.
 
-### Step 4: Typed Sort Key Infrastructure
+### Step 4. Implement typed sort keys
 
-- 实现 fixed-size typed `SortKeyField` / `OwnedSortKey`。
-- 实现 `SortKeyColumnDesc`，保存 column position、direction、type kind、extractor 和 comparator。
-- 支持 integer numeric、decimal、date、datetime、float。
-- Nullable wrapper 统一由 extractor/comparator 处理，nested type 必须在白名单内。
-- integer numeric、date、datetime 直接比较底层整数值。
-- decimal 直接比较底层 decimal value。
-- float comparator 使用现有 `CompareHelper` 的 NaN 语义。
-- 不支持 String/FixedString/collation，不使用 order-preserving bytes key，不直接使用通用 `Field` 作为 heap key。
+- Implement fixed-size, typed `SortKeyField` and `OwnedSortKey` structures.
+- Store the column position, direction, type, extractor, and comparator in `SortKeyColumnDesc`.
+- Support integer, decimal, date, datetime, and floating-point types.
+- Handle Nullable wrappers uniformly in the extractor and comparator. Require a supported nested type.
+- Compare underlying integer values for integers, dates, and datetimes. Compare underlying decimal values directly for decimals.
+- Use the existing `CompareHelper` semantics for floating-point NaNs.
+- Exclude String, FixedString, and collation handling. Avoid order-preserving byte encodings and general-purpose `Field` heap keys.
 
-### Step 5: RunningLocalTopN 状态和算法
+### Step 5. Implement the state and algorithm for `RunningLocalTopN`
 
-- 实现 per-stream bounded TopK heap，heap top 是当前 worst candidate。
-- heap entry 只保存 owned key、stream/block sequence 和 current-block row index。
-- 每个 block 开始时预先收集 order-by column pointers，per-row compare 不从 `Block` 查找 column。
-- 支持 row-to-owned lazy compare，只在 row 需要进入 heap 时 materialize owned key。
-- 支持 ASC/DESC、NULL ordering 和 TiFlash 现有 comparator 语义。
-- 生成当前 block 的 `topn_candidate_filter`。
-- 支持 current block eviction，将被当前 block 后续更优 row 挤出的 candidate filter 清掉。
-- 历史 block entry eviction 不做回撤。
+- Maintain a bounded TopK heap per stream with the worst current candidate at the top.
+- Store only an owned key, the block sequence within the stream, and the row index in the current block in each entry.
+- Collect sort column pointers once per block to avoid looking up columns in `Block` during each row comparison.
+- Compare a row directly with an owned key. Materialize a new owned key only when the row enters the heap.
+- Support ASC and DESC, NULL ordering, and the existing TiFlash comparison semantics.
+- Generate `topn_candidate_filter` for the current block.
+- When a better row evicts a candidate from the same block, clear the evicted candidate's bit.
+- Leave candidates from earlier blocks in the output when their heap entries are evicted.
 
-### Step 6: 接入 MSLM final rest 读取
+### Step 6. Integrate pruning with the final read
 
-- 在 residual filter 之后执行 running local TopN。
-- 将 `residual_filter` 和 `topn_candidate_filter` 合并。
-- 使用 combined filter 读取 final rest columns。
-- 当 `residual_filter && topn_candidate_filter` 全过滤时，skip final rest stream。
-- 当 `residual_filter && topn_candidate_filter` 全通过时，final rest stream 按 Stage 0 filter 直接读取。
-- 当 `residual_filter && topn_candidate_filter` 部分通过时，compose 回 Stage 0 原始坐标并读取 final rest columns。
+Apply Running Local TopN after residual filtering. Combine `residual_filter` and `topn_candidate_filter` and use the result to determine the final read.
 
-### Step 7: Runtime Stats 和可观测性
+- If no rows pass `residual_filter && topn_candidate_filter`, skip the corresponding block in the final stream.
+- If all rows pass, read the final stream directly using the Stage 0 filter.
+- If some rows pass, map the result back to the original Stage 0 coordinates and read the remaining output columns using the combined filter.
 
-- 保留 logical filter counters：`pushed_filter.input_rows/selected_rows/filtered_rows`、`residual_filter.input_rows/selected_rows/filtered_rows`。
-- 增加 `final_rest_input_rows` internal counter，表示实际需要读取 final rest columns 的逻辑行数。
-- 增加 running TopN counters：`input_rows`、`selected_rows`、`bypass_rows`、`filtered_rows`、`heap_size_sum`。
-- 增加 runtime one-way adaptive disable 统计，表示有多少 streams 因 TopN candidate ratio 过高而禁用后续 TopN filter。
-- 在 running local TopN 启用时，用 `final_rest_input_rows` overwrite residual Selection executor 的 `actRows`，让 `EXPLAIN ANALYZE` 直接展示 final rest columns materialized rows。
-- 未启用 running local TopN 时，Selection executor 的 `actRows` 仍展示 residual Selection 后的逻辑行数。
-- TableScan executor 的 `actRows` 仍然使用 pushed filter output rows。
-- 增加 `TiFlashScanContext.multi_stage_late_materialization`，不要复用原 single-stage LM 的 `lm_*` / `dmfile_lm_filter_*` 字段。
-- 增加 debug log，输出 residual passed rows、TopN selected/bypass/filtered rows、heap size、adaptive disable 状态。
+### Step 7. Add runtime statistics and diagnostics
 
-## 测试方案
+- Keep the logical `input_rows`, `selected_rows`, and `filtered_rows` counters for both `pushed_filter` and `residual_filter`.
+- Add the internal `final_rest_input_rows` counter for logical rows that need final materialization.
+- Add `input_rows`, `selected_rows`, `bypass_rows`, `filtered_rows`, and `heap_size_sum` for Running Local TopN.
+- Count streams that permanently disable pruning because the candidate ratio is too high.
+- When Running Local TopN is enabled, override Selection `actRows` with `final_rest_input_rows` so `EXPLAIN ANALYZE` shows how many rows needed final materialization.
+- Without Running Local TopN, keep Selection `actRows` equal to the number of rows that passed the residual Selection.
+- Keep TableScan `actRows` equal to the output count of the pushed-down filters.
+- Add `TiFlashScanContext.multi_stage_late_materialization`. Reserve the existing `lm_*` and `dmfile_lm_filter_*` fields for single-stage late materialization.
+- At debug level, log the number of rows that passed the residual filters, the TopN counts for selected, bypassed, and filtered rows, the heap size, and whether the stream disabled pruning.
 
-### 功能测试
+## Test plan
 
-- `ORDER BY c ASC LIMIT k`。
-- `ORDER BY c DESC LIMIT k`。
-- `ORDER BY c ASC LIMIT offset, count`。
-- `WHERE + ORDER BY + LIMIT`，其中 WHERE 同时包含 Stage 0 pushed filter 和 Stage 1 residual filter。
-- ORDER BY column 不在最终 projection 中。
-- ORDER BY column 同时属于 residual filter columns。
-- ORDER BY column 同时属于最终输出列，验证 final rest columns 不重复读取该列。
-- 多 block 数据，确保 running local TopN 可以跨 block 收紧 threshold。
-- 多 stream 并发，确保上层 TopN 保证最终结果。
+### Functional tests
 
-### 正确性测试
+- `ORDER BY c ASC LIMIT k`
+- `ORDER BY c DESC LIMIT k`
+- `ORDER BY c ASC LIMIT offset, count`
+- `WHERE + ORDER BY + LIMIT` with both a Stage 0 pushed-down predicate and a Stage 1 residual predicate
+- A sort column outside the final projection
+- A sort column also used by the residual filters
+- A sort column in the final output. Verify that the final read skips that column.
+- Multiple blocks. Verify that the local TopN threshold tightens across blocks.
+- Multiple concurrent streams. Verify that the upper TopN produces the correct final result.
 
-- 和未启用优化的执行结果比较。
-- LIMIT/OFFSET 场景比较。
-- NULL ordering 场景比较。
-- ties 场景比较，验证结果满足 SQL order semantics。
-- Stage 0 全过滤。
-- residual filter 全过滤。
-- TopN filter 全过滤。
-- TopN filter 全通过。
-- ORDER BY plain column 按 column id 对齐到 storage column，避免依赖 child schema name。
-- ORDER BY column 需要 TableScan 后 extra cast 时禁用优化。
-- 没有 residual Selection 时禁用优化。
-- 没有 TableScan pushed-down filters 时禁用优化。
+### Correctness tests
 
-### 回归测试
+- Compare results with the optimization disabled, including LIMIT/OFFSET and NULL ordering cases.
+- For ties, verify that the result satisfies SQL ordering semantics.
+- Cover cases where Stage 0, the residual filters, or TopN independently reject every row.
+- Cover a TopN filter that accepts every row.
+- Verify that a plain sort column maps to the storage column by ID independently of its name in the child schema.
+- Verify that the extension is disabled when a sort column needs a cast after TableScan, when there is no residual Selection, or when TableScan has no pushed-down filters.
 
-- MSLM 原有测试必须全部通过。
-- TopN 上方的 projection 仍然正确。
-- TopN-enhanced MSLM 启用时，EXPLAIN ANALYZE 中 residual Selection `actRows` 展示 `final_rest_input_rows`，即 final rest columns materialized rows。
-- 禁用条件下必须走原路径。
+### Regression tests
 
-## 性能评估
+- Run all existing MSLM tests.
+- Verify that projection above TopN remains correct.
+- With the extension enabled, check that residual Selection `actRows` in `EXPLAIN ANALYZE` reports `final_rest_input_rows`, the number of rows that need final materialization.
+- Verify that ineligible queries follow the original path.
 
-重点 benchmark 场景：
+## Performance evaluation
 
-- 宽表，payload columns 多且冷数据。
-- `LIMIT` 小，`topk` 远小于 block rows。
-- `ORDER BY` columns 少且窄。
-- 数据分布有利于 running local TopN threshold 快速收紧。
+Focus on wide tables with many cold payload columns, a small `LIMIT` where `topk` is much smaller than the number of rows per block, and a few narrow `ORDER BY` columns. Include data distributions that let the running threshold tighten quickly.
 
-需要对比：
+Compare three configurations.
 
-- MSLM disabled。
-- MSLM enabled but without running local TopN。
-- MSLM enabled with running local TopN。
+1. MSLM disabled
+2. Selection-only MSLM
+3. MSLM with Running Local TopN
 
-关键指标：
+Measure query latency, rows read for the remaining output columns, DMFile bytes read, CPU time, and memory usage. Record `final_rest_input_rows` along with `running_topn.selected_rows`, `running_topn.bypass_rows`, and `running_topn.filtered_rows`.
 
-- Query latency。
-- final rest columns read rows。
-- DMFile read bytes。
-- CPU time。
-- memory usage。
-- `final_rest_input_rows`。
-- `running_topn.selected_rows/bypass_rows/filtered_rows`。
+## Risks
 
-## 风险
+### Inconsistent comparisons
 
-### Comparator 语义不一致
+If storage and the upper TopN disagree on the order of two keys, pruning can discard a row that should appear in the result.
 
-如果 storage 内 running local TopN 的 comparator 和上层 TopN 不一致，可能错误过滤掉本应保留的 rows。
+Restrict the first version to plain columns and reuse existing sort comparisons. Test ASC and DESC, NULLs, floating-point NaNs, decimals, dates, and datetimes. Add tests that verify the fallback for String, FixedString, and collations.
 
-缓解：
+### Incorrect mapping of ORDER BY columns
 
-- MVP 只支持 plain columns。
-- 复用现有排序比较逻辑。
-- 对 ASC/DESC、NULL、float NaN、decimal/date/datetime 做正确性单测。
-- 对 String/FixedString/collation 做禁用路径单测。
+Matching the TopN child schema to DeltaMerge by name can select the wrong column after TableScan projection, special column naming, or a cast after TableScan.
 
-### ORDER BY 列对齐错误
+Require direct `ColumnRef` expressions. Resolve each index to `table_scan.getColumns()[index].id`. Use `ColumnID` and `ColumnDefine` for the Stage 1 union, subtraction from the final read, and storage sort descriptors. Disable the extension if any ID cannot be resolved.
 
-如果直接用 TopN child schema name 匹配 DeltaMerge storage column name，可能因为 TableScan projection、特殊列名或 cast-after-TS 造成错配。
+### Applying TopN before Selection
 
-缓解：
+Pruning before all Selection predicates have run can discard rows that belong in the final TopN. Enable pruning only when every Selection predicate preceding TopN runs in Stage 0 or Stage 1. Disable the extension if the planner cannot establish that ordering.
 
-- 只支持 direct `ColumnRef`。
-- 使用 `ColumnRef` index 映射到 `table_scan.getColumns()[index].id`。
-- 后续所有 Stage 1 column union、final rest column subtraction 和 storage-side order-by descriptor 都基于 `ColumnID` / `ColumnDefine` 构造。
-- 禁用无法按 column id 映射到 storage column 的场景。
+### Insufficient savings or performance regressions
 
-### Selection 顺序错误
+With a large `topk`, wide sort columns, or many ties, the extension may save too few final reads to offset the extra Stage 1 reads and heap maintenance.
 
-如果 TopN filter 在某些 Selection predicates 执行之前生效，可能过滤掉最终应该进入 TopN 的 rows。
+Use conservative eligibility rules and cap both `topk` and the number of sort columns. Disable pruning for the rest of the stream if the candidate ratio is too high. Static checks remain important because Stage 1 continues to read its sort columns after pruning stops. Benchmark workloads with many ties.
 
-缓解：
+### Memory growth from retained blocks
 
-- 只在 TopN 之前的 Selection 已全部进入 Stage 0/Stage 1 时启用。
-- 无法确认时禁用。
+Storing `{Block, row_id}` or references to column memory in the heap can prevent completed blocks from being freed. Memory usage then grows as the scan advances.
 
-### 收益不足或性能回退
+Each heap entry owns its sort key and stores only the metadata needed for eviction within the current block. It retains no `Block`, column reference, or earlier payload. Evicting an older entry releases its key without accessing the original block. Exclude variable-length sort keys or enforce a memory limit for them.
 
-如果 `topk` 大、order-by columns 宽、ties 很多，running local TopN 可能减少不了 final rest 读取，还增加 Stage 1 读取和 heap 维护成本。
+### Too many candidates in the output stream
 
-缓解：
+Running Local TopN cannot retract earlier output. With some data distributions, every block can emit a new batch of candidates.
 
-- 使用保守启发式启用。
-- `topk` 和 order-by column count 设置上限。
-- 使用 runtime one-way adaptive disable，在 candidate ratio 过高时禁用后续 TopN filter。
-- adaptive disable 不能避免 Stage 1 已经额外读取的 order-by columns，因此静态 gating 仍然是主要防线。
-- 对 ties 多的场景 benchmark。
+Keep the upper TopN for correctness. Monitor `final_rest_input_rows` and the `selected_rows`, `bypass_rows`, and `filtered_rows` counters under `running_topn`. A future implementation could defer materialization further by retaining candidate row IDs.
 
-### Heap 持有历史 Block 导致内存累积
-
-如果 heap entry 设计成 `{Block, row_id}`，或者持有历史 column memory 引用，会导致已经处理过的 blocks 无法释放，内存随扫描推进累积。
-
-缓解：
-
-- Heap entry 只保存 owned sort key。
-- Heap entry 不持有 `Block`、column 引用或历史 row payload。
-- Row locator 只用于 current block 内 eviction。
-- 历史 block entry 被 eviction 时只释放 key，不访问历史 block。
-- 对 variable-length order-by keys 使用禁用策略或 memory guard。
-
-### Streaming Superset 过大
-
-Running local TopN 不能撤回之前已经输出的 rows。极端数据分布下，每个 block 都可能输出一批候选 rows。
-
-缓解：
-
-- 上层 TopN 保留，保证正确性。
-- 通过 stats 观察 `final_rest_input_rows` 和 `running_topn.selected_rows/bypass_rows/filtered_rows`。
-- 后续考虑更强的 candidate row id materialization。
-
-## 备选方案
+## Alternatives
 
 ### Block-local TopN
 
-每个 block 独立做 TopK，不维护跨 block state。
+Computing TopK independently for each block requires no state across blocks. The implementation and correctness proof are simpler, and there is no need to handle eviction of candidates from earlier blocks.
 
-优点：
+This approach can emit up to `K * block_count` candidates. It cannot use a threshold established in earlier blocks to prune later blocks. Running Local TopN adds limited complexity and can prune more aggressively by carrying that threshold forward.
 
-- 实现更简单。
-- 正确性证明直接。
-- 不需要处理 previous block candidate eviction。
+### Fetch payload columns by candidate row ID
 
-缺点：
+The reader could first read filter and sort columns, compute the local or global TopN row IDs, and then use those IDs to fetch payload columns. This comes closest to ideal late materialization because it can limit materialization to very few rows.
 
-- 最多输出 `K * block_count` 个候选 rows。
-- 无法利用前面 blocks 已经得到的 threshold 剪枝后续 blocks。
+DeltaMerge currently lacks an efficient way to fetch columns by candidate row ID. Adding that capability would make the design and implementation substantially more complex. This design uses Running Local TopN as the near-term solution.
 
-Running local TopN 是 block-local TopN 的增强版，复杂度增加有限，但剪枝能力更好。
+## Open questions
 
-### Candidate Row ID 回读
-
-先读取 selection/order-by columns，得到全局或局部 TopN row ids，再按 row ids 回读 payload columns。
-
-优点：
-
-- 最接近理想 late materialization。
-- 可以只 materialize 很少 rows。
-
-缺点：
-
-- 需要 DeltaMerge storage 支持按 candidate row id 高效回读 columns。
-- 当前不具备该能力。
-- 设计和实现复杂度明显更高。
-
-本设计选择 running local TopN 作为短期方案。
-
-## 未解决问题
-
-- `topk` 阈值应该如何设置。
-- ties 场景是否需要为了结果稳定性保留所有 equal-worst rows。
-- 第一版是否禁用 variable-length order-by columns，还是实现 per-stream memory guard。
-- 是否需要支持 ORDER BY expression，以及 expression action 如何复用。
-- 是否需要在 `EXPLAIN ANALYZE` 中展示 scan context 之外的更细粒度 MSLM TopN 信息。
-- 是否需要在 cost model 中引入列宽和 TopN selectivity。
+- How should the `topk` threshold be set?
+- Should the reader keep every row tied with the worst heap entry to improve result stability?
+- Should variable-length sort columns remain disabled, or should each stream enforce a memory limit?
+- Should the extension support ORDER BY expressions? How could it reuse existing expression actions?
+- Should `EXPLAIN ANALYZE` show more detailed MSLM TopN information beyond the scan context?
+- Should the cost model account for column widths and TopN selectivity?

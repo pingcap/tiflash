@@ -1,39 +1,39 @@
-# TiFlash 多阶段 Late Materialization 设计
+# Multi-stage late materialization in TiFlash
 
 - Author: xufei
 - Discussion PR: [#10999](https://github.com/pingcap/tiflash/pull/10999), [master port #11381](https://github.com/pingcap/tiflash/pull/11381)
 - Tracking Issue: [#11003](https://github.com/pingcap/tiflash/issues/11003)
 
-本文描述当前 selection MSLM 的实现。Running Local TopN 扩展见 [MSLM Running Local TopN 设计](2026-07-26-running-local-topn-for-mslm.md)。
+This document describes how multi-stage late materialization (MSLM) handles Selection in TiFlash. The [Running Local TopN design](2026-07-26-running-local-topn-for-mslm.md) describes the optional TopN extension.
 
-## 目录
+## Table of contents
 
-- [背景](#背景)
-- [目标](#目标)
-- [非目标](#非目标)
-- [现有实现](#现有实现)
-- [总体设计](#总体设计)
-- [启用规则](#启用规则)
-- [执行流程](#执行流程)
-- [逐 block 读取策略](#逐-block-读取策略)
-- [列复用和 MVCC 列处理](#列复用和-mvcc-列处理)
-- [Runtime Stats](#runtime-stats)
-- [实现阶段](#实现阶段)
-- [测试方案](#测试方案)
-- [风险](#风险)
-- [备选方案](#备选方案)
-- [未解决问题](#未解决问题)
+- [Background](#background)
+- [Goals](#goals)
+- [Non-goals](#non-goals)
+- [Existing implementation](#existing-implementation)
+- [Design overview](#design-overview)
+- [Eligibility](#eligibility)
+- [Execution](#execution)
+- [Choosing a read strategy per block](#choosing-a-read-strategy-per-block)
+- [Column reuse and MVCC](#column-reuse-and-mvcc)
+- [Runtime statistics](#runtime-statistics)
+- [Implementation plan](#implementation-plan)
+- [Test plan](#test-plan)
+- [Risks](#risks)
+- [Alternatives](#alternatives)
+- [Open questions](#open-questions)
 
-## 背景
+## Background
 
-一些 TiFlash 查询会同时满足下面几个特征：
+Consider a TiFlash query with the following characteristics.
 
-- 查询条件具有一定过滤率。
-- `SELECT` 列非常宽，可能包含二十多个甚至更多列。
-- 查询访问冷数据，读取列数据时需要大量磁盘 IO。
-- TiDB 已经把一部分 filter 下推到 TiFlash TableScan 的 late materialization filter 中，但仍有一部分 residual Selection 保留在 TableScan 上方。
+- The predicates eliminate a significant number of rows.
+- The `SELECT` list is wide, often more than 20 columns.
+- The query accesses cold data, so reading columns requires substantial disk I/O.
+- TiDB pushes some predicates into the late materialization filter in TableScan and leaves the remaining predicates in a Selection above TableScan.
 
-典型 SQL 如下：
+The following query projects 28 columns.
 
 ```sql
 SELECT
@@ -77,223 +77,209 @@ ORDER BY t.c5 DESC, t.c29 DESC
 LIMIT ?, ?;
 ```
 
-现有执行计划中，TableScan 只执行 planner 选择出的 pushed down filter。剩余 filter 会在 TableScan 之上的 Selection 中执行。由于 TiFlash 当前 late materialization 只在 pushed down filter 范围内生效，TableScan 在 residual Selection 执行之前就已经读取了所有输出列。对于宽表冷数据，这会导致显著读放大。
+In the existing plan, TableScan evaluates only the predicates that the planner pushes down. The Selection above TableScan evaluates the remaining predicates. Late materialization stops at the pushed-down filters, so TableScan reads every output column before Selection can discard any more rows. This amplifies disk reads on wide tables with cold data.
 
-这个设计的核心目标是把 late materialization 的收益从 TableScan 自身的 pushed down filter 扩展到 TableScan 上方的 residual Selection，使 TiFlash 可以在读取最终宽列之前先执行 residual filters。
+MSLM extends late materialization to the residual Selection. TiFlash can then evaluate the residual predicates before reading the remaining output columns.
 
-## 目标
+## Goals
 
-本设计希望解决的问题：
+- Integrate the residual Selection above TableScan into the DeltaMerge scan in pipeline execution mode.
+- Defer reads of the remaining output columns so that highly selective residual predicates can eliminate much of the I/O.
+- Limit overhead with static column-count thresholds and a read decision for each block. The benefit for predicates that reject few rows still requires measurement.
+- Preserve TiFlash Selection semantics for casts, time zones, collations, NULLs, constant expressions, and cleanup of temporary filter columns.
+- Keep the Selection executor visible in TiDB `EXPLAIN ANALYZE`. TableScan `actRows` reports the Stage 0 output count. Selection `actRows` reports the final number of candidates that MSLM emits.
+- Limit the first version to the pipeline execution path.
 
-- 在 pipeline 执行模式下，将 TableScan 上方的 residual Selection 融入 DeltaMerge scan 的 late materialization 流程。
-- 在 residual filters 过滤率足够高时，避免提前读取大量 final rest columns。
-- 通过静态列数门槛和逐 block 读取判断控制额外开销；弱 residual filter 下的收益仍需实测。
-- 保持表达式语义与现有 TiFlash Selection 执行一致，包括类型转换、timezone、collation、NULL 语义、常量表达式和临时 filter column 清理。
-- 保证 TiDB `EXPLAIN ANALYZE` 仍然能看到 Selection executor 的 runtime stats，并且 TableScan/Selection 的 `actRows` 分别表示 Stage 0 输出行数和 MSLM 最终输出的候选行数。
-- 第一版只考虑 pipeline 执行路径，不考虑旧的 BlockInputStream DAG executor 路径。
+## Non-goals
 
-## 非目标
+The following features are outside the scope of the first version.
 
-第一版不解决以下问题：
+- TopN pruning in selection-only mode. With `dt_enable_multi_stage_late_materialization >= 2`, eligible scans can use the Running Local TopN extension. The upper TopN executor remains in the plan.
+- Merging TopN results globally across storage threads.
+- Fetching the final columns through row references or a second round of point lookups.
+- Estimating costs from actual column widths.
+- Reworking the late materialization cost model in the TiDB planner.
+- Supporting generated columns. Their presence disables the optimization.
+- Attributing elapsed time, bytes, and loops separately to TableScan and Selection. Only `actRows` is split.
+- Supporting the legacy `DAGPipeline` / BlockInputStream executor path.
 
-- 基础 selection 模式不做 TopN 候选裁剪；`dt_enable_multi_stage_late_materialization >= 2` 时可以启用配套的 Running Local TopN 扩展，上层 TopN executor 仍然保留。
-- 不做跨 storage 线程的全局 TopN 合并。
-- 不引入 row reference 或二次 point lookup 读取最终列。
-- 不做基于真实列宽的 cost model。
-- 不在 TiDB planner 中重写复杂的 late materialization 代价模型。
-- 不支持 generated column 参与该优化。第一版遇到 generated column 直接禁用。
-- 不追求 TableScan 和 Selection runtime stats 的耗时、bytes、loops 严格拆分；第一版只拆分 `actRows`。
-- 不考虑旧的 `DAGPipeline` / BlockInputStream executor 路径。
+## Existing implementation
 
-## 现有实现
+TiFlash implements late materialization primarily through `PushDownExecutor` and `LateMaterializationBlockInputStream`. The scan involves the following components.
 
-TiFlash 当前 late materialization 主要围绕 `PushDownExecutor` 和 `LateMaterializationBlockInputStream` 实现。
+- `DAGStorageInterpreter::executeImpl(PipelineExecGroupBuilder & group_builder)` builds the pipeline TableScan.
+- `DeltaMergeStore::read(...)` builds the DeltaMerge scan source.
+- `DMSegmentThreadSourceOp` and `UnorderedSourceOp` serve as pipeline scan sources.
+- `Segment::getLateMaterializationStream(...)` constructs the late materialization stream.
+- `PushDownExecutor::build(...)` builds expression actions for the pushed-down filters.
+- `FilterTransformAction` can return a filter bitmap.
+- `DMFileReader::readWithFilter(...)` reads the remaining columns using the bitmap.
 
-关键路径：
+The existing read path works in five steps.
 
-- `DAGStorageInterpreter::executeImpl(PipelineExecGroupBuilder & group_builder)` 构建 pipeline TableScan。
-- `DeltaMergeStore::read(...)` 构建 DeltaMerge scan source。
-- `DMSegmentThreadSourceOp` 和 `UnorderedSourceOp` 是 pipeline scan source。
-- `Segment::getLateMaterializationStream(...)` 构造 late materialization stream。
-- `PushDownExecutor::build(...)` 基于 pushed down filters 构造 filter expression actions。
-- `FilterTransformAction` 可以返回 filter bitmap。
-- `DMFileReader::readWithFilter(...)` 依赖 filter bitmap 读取 rest columns。
+1. Read the columns that the pushed-down filters need.
+2. Evaluate those filters to produce `base_filter`.
+3. Use `base_filter` to read all remaining columns.
+4. Combine the filter columns and the remaining columns into a complete block and return it.
+5. Evaluate the remaining predicates in the Selection above TableScan.
 
-当前 late materialization 的逻辑可以简化为：
+Step 3 accounts for the excess reads. When the residual Selection rejects many rows, TiFlash has already read wide columns for rows it will discard.
 
-1. 读取 pushed down filter 需要的列。
-2. 执行 pushed down filter，得到 `base_filter`。
-3. 根据 `base_filter` 读取所有剩余列。
-4. 拼接 filter columns 和 rest columns，返回完整 block。
-5. TableScan 上方的 residual Selection 再执行剩余 filters。
+## Design overview
 
-问题在第 3 步。对于 residual Selection 过滤率很高的查询，第 3 步会提前读取大量最终会被过滤掉的宽列。
+MSLM divides the scan into three stages.
 
-## 总体设计
+- **Stage 0** uses the existing late materialization path for pushed-down filters.
+- **Stage 1** reads the columns needed by the residual Selection and evaluates its filters.
+- **The final stage** reads the remaining columns needed for output.
 
-新增一个多阶段 late materialization 模式。逻辑上分为三个阶段：
+The following names distinguish predicates, column sets, and bitmaps.
 
-- Stage 0: 现有 pushed down filter late materialization。
-- Stage 1: residual Selection filter late materialization。
-- Final stage: 读取最终输出所需的 rest columns。
+| Name | Meaning |
+| --- | --- |
+| `stage0_filter` | The result of applying the filters that the TiDB planner pushed into TableScan, as in the existing late materialization path. |
+| `residual_filters` | The conditions in the Selection above TableScan that the planner left out of the pushed-down filters. |
+| `stage1_filter_columns` | The columns needed to evaluate `residual_filters`. |
+| `final_rest_columns` | Output columns outside `stage1_filter_columns`. |
+| `residual_filter` | The result of applying `residual_filters` to the rows that passed Stage 0. |
+| `combined_filter` | The combination of `stage0_filter` and `residual_filter` indexed by row position in the original block. It controls reads of `final_rest_columns`. |
 
-术语：
-
-- `stage0_filter`: TiDB planner 已经下推到 TableScan 的 filter 结果，对应当前 late materialization 的 filter。
-- `residual_filters`: TableScan 上方 Selection 中尚未进入 TableScan pushed down filter 的 conditions。
-- `stage1_filter_columns`: 执行 residual_filters 需要读取的列。
-- `final_rest_columns`: 最终输出需要但不属于 stage1_filter_columns 的列。
-- `residual_filter`: residual_filters 在 stage0 输出行上的过滤结果。
-- `combined_filter`: 把 `stage0_filter` 和 `residual_filter` 合并后得到的原始 block 坐标上的 filter，用于读取 final_rest_columns。
-
-新的执行流程：
+The reader chooses a mode for each block.
 
 ```text
-原始 rows
+Original rows
   |
-  | 读取 stage0 filter columns
+  | Read the Stage 0 filter columns
   v
-执行 pushed down filters
+Evaluate the pushed-down filters
   |
-  | 得到 stage0_filter
+  | Produce stage0_filter
   v
-按 stage0_filter 读取 stage1_filter_columns
+Read stage1_filter_columns using stage0_filter
   |
-  | 执行 residual_filters
+  | Evaluate residual_filters
   v
-得到 residual_filter
+Produce residual_filter
   |
-  | 根据当前 block 的 residual_filter 通过行数选择读取方式
+  | Choose the read mode based on how many rows pass in this block
   |
-  +-- LateMode:
-  |     生成 combined_filter
-  |     按 combined_filter 读取 final_rest_columns
-  |     filter stage1 block
-  |     hstack stage1 block 和 final rest block
+  +-- LateMode
+  |     Build combined_filter
+  |     Read final_rest_columns using combined_filter
+  |     Filter the Stage 1 block
+  |     Combine the Stage 1 block and the final rest block with hstack
   |
-  +-- DirectMode:
-        按 stage0_filter 读取 final_rest_columns
-        hstack stage1 block 和 final rest block
-        在内存中过 residual_filter
+  +-- DirectMode
+        Read final_rest_columns using stage0_filter
+        Combine the Stage 1 block and the final rest block with hstack
+        Apply residual_filter in memory
 ```
 
-DirectMode 不需要新增 `full_stream`。它本质上还是两次读取：
+DirectMode needs no additional `full_stream`. It still reads twice, first the residual filter columns and then the remaining output columns. The second read uses `stage0_filter` alone.
 
-- 第一次读取 residual filter columns。
-- 第二次读取 final rest columns。
+The current implementation uses DirectMode only when every row passes the residual filter. If some rows pass, it uses LateMode. A helper then decides whether to call `readWithFilter` or read the entire block and filter it in memory.
 
-区别是第二次读取只使用 `stage0_filter`，不使用 `combined_filter`。当前实现只在 residual filter 全通过时进入 DirectMode。部分通过时使用 LateMode，再由读取辅助函数决定调用 `readWithFilter`，还是完整读取当前 block 后在内存中过滤。
+## Eligibility
 
-## 启用规则
+The first version uses column counts to decide eligibility without estimating column widths.
 
-第一版使用保守的 rule-based 判断，不依赖列宽信息。
+The TiFlash setting `dt_enable_multi_stage_late_materialization` is a UInt64 with a default of `2`.
 
-启用条件：
+| Value | Behavior |
+| --- | --- |
+| `0` | Disable MSLM. |
+| `1` | Enable selection-only MSLM. |
+| `>= 2` | Allow Running Local TopN when the scan meets its additional requirements. Otherwise use selection-only MSLM. |
 
-- TiFlash setting `dt_enable_multi_stage_late_materialization >= 1`。该 setting 为 UInt64，默认值为 `2`：
-  - `0`：禁用 MSLM。
-  - `1`：只启用 selection MSLM。
-  - `>= 2`：允许在满足额外条件时启用 Running Local TopN，否则使用 selection MSLM。
-- 当前 query 使用 pipeline 执行模式。
-- TableScan 已存在 pushed down filters，即可以形成 Stage 0。
-- TableScan 上方存在 residual Selection，即 `filter_conditions.hasValue()`。
-- 不要求 `force_push_down_all_filters_to_scan`。
-- 查询不涉及 generated columns。可以先用最保守规则：只要 `generated_column_infos` 非空就禁用。
-- `keep_order` 为 false。需要保持 storage order 的查询先不启用。
-- 启用 bitmap filter，且查询不使用 fast scan。
-- residual filters 能由现有 `DAGExpressionAnalyzer` / `PushDownExecutor` 表达式路径构造。
-- `1 <= stage1_filter_col_cnt <= 10`。
-- `final_rest_col_cnt >= 10`。
-- `final_rest_col_cnt >= 2 * stage1_filter_col_cnt`。
+With the setting at `1` or higher, all of the following conditions must hold.
 
-列数统计规则：
+- The query uses pipeline execution.
+- TableScan has pushed-down filters for Stage 0.
+- A residual Selection remains above TableScan, so `filter_conditions.hasValue()` is true. The scan does not require `force_push_down_all_filters_to_scan`.
+- The query uses no generated columns. The conservative check disables MSLM whenever `generated_column_infos` is nonempty.
+- `keep_order` is false. The first version excludes queries that must preserve storage order.
+- Bitmap filtering is enabled and fast scan is disabled.
+- The existing `DAGExpressionAnalyzer` / `PushDownExecutor` path can build the residual filter expressions.
+- `1 <= stage1_filter_col_cnt <= 10`.
+- `final_rest_col_cnt >= 10`.
+- `final_rest_col_cnt >= 2 * stage1_filter_col_cnt`.
 
-- 内部 MVCC visibility 需要的 handle/version/tag 不计入启发式列数。
-- 如果 query 显式读取或过滤 handle/version 等列，则这些列按普通列计入。
-- `stage1_filter_col_cnt` 按 residual_filters 需要读取的真实列去重后计算。
-- `final_rest_col_cnt` 按最终输出 schema 中不属于 stage1_filter_columns 的列计算。
+The reader counts columns using these rules.
 
-不增加 residual filters simple gate。原因是 residual filters 原本也需要在 TiFlash 中执行；把它放到 Stage 1 执行不会引入第二次表达式计算。只要表达式可以走现有 TiFlash Selection 表达式构建和执行路径，就可以保持语义一致。
+- Exclude handle, version, and tag columns used solely for internal MVCC visibility checks.
+- Count any such columns that the query explicitly reads or filters as ordinary columns.
+- Count each physical column needed by `residual_filters` once in `stage1_filter_col_cnt`.
+- Count output columns outside `stage1_filter_columns` in `final_rest_col_cnt`.
 
-## 执行流程
+MSLM imposes no extra restriction on the complexity of residual predicates. TiFlash already has to evaluate them. Moving that evaluation to Stage 1 adds no second evaluation, and the existing Selection expression path preserves the semantics.
 
-### Stage 0: 现有 pushed down filter
+## Execution
 
-Stage 0 尽量复用现有 late materialization 实现。
+### Stage 0. Evaluate the pushed-down filters
 
-master 在构建 segment scan 时计算一次查询级 rough-set 结果，并在 MVCC、Stage 0、Stage 1 和 final rest 之间共享。该结果由 pushed-down filters 和 residual filters 共同构成；只有两部分都确定全通过时才会标为 `All`，不支持的 rough-set 表达式返回 `Some`。因此 Stage 1 可以安全复用 `All`，不需要单独清除该标记。
+Stage 0 reuses the existing late materialization implementation.
 
-输入：
+On `master`, TiFlash computes a query-level rough-set result once when it builds the segment scan. MVCC, Stage 0, Stage 1, and the final read share this result. It accounts for both the pushed-down and residual filters. TiFlash marks a pack as `All` only when both sets of filters are guaranteed to pass every row. Unsupported rough-set expressions return `Some`. Stage 1 can therefore reuse `All` safely without clearing the flag.
 
-- 原始 segment rows。
-- TiDB TableScan 中的 `pushed_down_filter_conditions`。
-- Stage 0 filter columns。
+**Inputs**
 
-输出：
+- The original segment rows.
+- `pushed_down_filter_conditions` from the TiDB TableScan.
+- The Stage 0 filter columns.
 
-- `stage0_filter`，坐标是原始 block rows。
+**Output**
 
-Stage 0 仍然负责：
+- `stage0_filter`, indexed by row position in the original block.
 
-- MVCC visibility bitmap。
-- pack / RS index / local index 过滤。
-- 当前 pushed down filter 的表达式执行。
-- 为后续 stage 提供原始 block 坐标上的 filter。
+Stage 0 handles the MVCC visibility bitmap, pack filtering, rough-set (RS) and local index filtering, and evaluation of the pushed-down predicates. It supplies the later stages with a bitmap in the original block's row coordinates.
 
-### Stage 1: residual filters
+### Stage 1. Evaluate the residual filters
 
-Stage 1 使用 `stage0_filter` 读取 residual filters 需要的列。
+Stage 1 uses `stage0_filter` to read the columns needed by the residual predicates.
 
-输入：
+**Inputs**
 
-- `stage0_filter`。
-- `stage1_filter_columns`。
-- `residual_filters`。
+- `stage0_filter`
+- `stage1_filter_columns`
+- `residual_filters`
 
-输出：
+**Outputs**
 
-- `stage1_block`，包含 stage1_filter_columns，行数等于 Stage 0 过滤后的行数。
-- `residual_filter`，坐标是 `stage1_block` 的 rows。
+- `stage1_block` contains `stage1_filter_columns` and one row for each row that passed Stage 0.
+- `residual_filter` is indexed by row position in `stage1_block`.
 
-Stage 1 表达式构建需要复用现有路径：
+Stage 1 builds expressions through the existing Selection path.
 
-- 使用 `DAGExpressionAnalyzer` 构建 filter expression。
-- 复用现有 Selection 的 cast、timezone、collation、NULL 语义。
-- 复用现有 filter tmp column 生成和清理逻辑。
-- 常量 filter 使用现有表达式执行结果处理。
+- Build the filter expression with `DAGExpressionAnalyzer`.
+- Preserve Selection semantics for casts, time zones, collations, and NULLs.
+- Reuse the logic for creating and removing temporary filter columns.
+- Handle constant predicates using the result returned by the expression evaluator.
 
-Stage 1 不复用 Stage 0 已经读出的列。即使 residual filters 需要 `c1` 这类 Stage 0 已经读过的列，也允许在 Stage 1 再读一遍。这样可以避免引入 `accumulated_block`、`stage_input.setStartOffset` 等跨 stage block 复用状态。
+Stage 1 can reread a column such as `c1` even if Stage 0 has already read it. This avoids carrying state such as `accumulated_block` or `stage_input.setStartOffset` across stages.
 
-如果 Stage 1 读取的列也是最终输出列，则这些列可以直接保留在 `stage1_block` 中，Final stage 不再重复读取这些列。
+If the final output includes a Stage 1 column, the reader keeps it in `stage1_block` and skips it during the final read.
 
-### Final stage: 读取最终 rest columns
+### Final stage. Read the remaining output columns
 
-Final stage 负责读取最终输出需要的剩余列。
+The final stage takes `stage0_filter`, `residual_filter`, `final_rest_columns`, and the number of rows that passed the residual filter in the current block.
 
-输入：
+**LateMode**
 
-- `stage0_filter`。
-- `residual_filter`。
-- `final_rest_columns`。
-- 当前 block 的 residual filter 通过行数。
+1. Expand `residual_filter` back to the row positions in the original block.
+2. Apply a bitwise AND with `stage0_filter` to obtain `combined_filter`.
+3. Read `final_rest_columns` using `combined_filter`.
+4. Filter `stage1_block` using `residual_filter`.
+5. Use `hstackBlocks` to combine the filtered `stage1_block` with the block of remaining columns.
+6. Project the result onto the final schema.
 
-LateMode：
+**DirectMode**
 
-1. 将 `residual_filter` expand 回原始 block 坐标。
-2. 与 `stage0_filter` 做 AND，得到 `combined_filter`。
-3. 使用 `combined_filter` 读取 `final_rest_columns`。
-4. 使用 `residual_filter` 过滤 `stage1_block`。
-5. 使用现有 `hstackBlocks` 机制拼接 filtered `stage1_block` 和 final rest block。
-6. 按最终 schema 投影输出。
+1. Read `final_rest_columns` using `stage0_filter`.
+2. Use `hstackBlocks` to combine `stage1_block` with the block of remaining columns.
+3. Apply `residual_filter` to the complete block.
+4. Project the result onto the final schema.
 
-DirectMode：
-
-1. 使用 `stage0_filter` 读取 `final_rest_columns`。
-2. 使用现有 `hstackBlocks` 机制拼接 `stage1_block` 和 final rest block。
-3. 对拼接后的完整 block 应用 `residual_filter`。
-4. 按最终 schema 投影输出。
-
-LateMode 下需要一个新的 filter compose 工具函数：
+LateMode uses the following helper to compose the two filters.
 
 ```text
 compose(stage0_filter, residual_filter):
@@ -307,84 +293,67 @@ compose(stage0_filter, residual_filter):
   assert residual_pos == residual_filter.size()
 ```
 
-这个函数不需要保存跨 block 的 offset。它只处理当前 block 内 `stage0_filter` 和 `residual_filter` 的坐标转换。
+The helper maps row positions between `stage0_filter` and `residual_filter` within the current block. It carries no offset across blocks.
 
-## 逐 block 读取策略
+## Choosing a read strategy per block
 
-当前实现没有 residual 过滤率采样，没有 `Sampling` 状态，也不会根据累计 50% 过滤率固定后续读取模式。每个 block 都独立选择：
+The reader makes an independent decision for each block. It does not sample residual selectivity, maintain a `Sampling` state, or use a cumulative 50% rejection threshold to fix the mode for later blocks.
 
-- residual filter 全过滤：跳过对应的 final rest block。
-- residual filter 全通过：使用 DirectMode，final rest columns 按 `stage0_filter` 读取。
-- residual filter 部分通过：使用 LateMode，将 residual filter compose 回原始 block 坐标，用 `combined_filter` 读取 final rest columns。
+| Rows that pass the residual filter | Action |
+| --- | --- |
+| None | Skip the corresponding block of `final_rest_columns`. |
+| All | Use DirectMode and read `final_rest_columns` with `stage0_filter`. |
+| Some | Use LateMode. Compose the residual filter back into the original block's row coordinates and read `final_rest_columns` with `combined_filter`. |
 
-DirectMode 和 LateMode 只表示当前 block 使用哪个逻辑 filter，不保证底层一定使用 filtered read。Stage 1 和 final rest 都通过 `readWithOptionalFilter` 读取：
+DirectMode and LateMode determine which logical filter applies. The physical read strategy is a separate decision. Both Stage 1 and the final stage call `readWithOptionalFilter`.
 
-- 没有 filter 或 filter 全通过：直接 `read()`。
-- filter 全过滤：跳过当前 block。
-- filter 部分通过，且过滤行数达到 `DEFAULT_MERGE_BLOCK_SIZE * 2`：调用 `readWithFilter()`。
-- 其他部分通过情况：`read()` 当前完整 block，然后在内存中应用 filter。
+| Filter result | Physical read |
+| --- | --- |
+| No filter or all rows pass | Call `read()`. |
+| No rows pass | Skip the block. |
+| Some rows pass and at least `DEFAULT_MERGE_BLOCK_SIZE * 2` rows are rejected | Call `readWithFilter()`. |
+| Some rows pass and fewer rows are rejected | Call `read()` for the entire block and filter in memory. |
 
-这个判断使用过滤行数的绝对值，不是过滤比例。它避免在小 block 或过滤行数较少时调用 `readWithFilter`，但不能消除拆分读取和 hstack 的固定成本。弱 residual filter 下是否获益仍需通过性能测试确认。
+The threshold uses the absolute number of rejected rows, regardless of the rejection rate. It avoids calling `readWithFilter` for small blocks or when few rows would be skipped. Splitting reads and combining blocks still have fixed costs. Benchmarks must establish whether MSLM helps when residual filters reject few rows.
 
-Running Local TopN 有独立的自适应停用机制：每个 stream 先用至少 `max(4 * K, 8192)` 个 residual-passed rows 预热，再累计至少同样数量的后续输入；当观察到的 TopN candidate ratio 大于等于 70% 时，后续 blocks 停用 Running Local TopN。它不改变 selection MSLM 的上述逐 block 规则，也不会消除已经加入 Stage 1 schema 的 order-by columns 读取。详细行为见配套 TopN 文档。
+Running Local TopN has a separate mechanism for disabling pruning. Each stream warms up on at least `max(4 * K, 8192)` rows that pass the residual filters, then observes at least that many additional input rows. If the observed TopN candidate ratio reaches 70% or higher, the stream disables TopN pruning for subsequent blocks. The per-block selection rules stay the same, and Stage 1 continues to read the sort columns already in its schema. See the [Running Local TopN design](2026-07-26-running-local-topn-for-mslm.md) for details.
 
-## 列复用和 MVCC 列处理
+## Column reuse and MVCC
 
-### Stage 0 列不跨 stage 复用
+### Rereading Stage 0 columns
 
-第一版不复用 Stage 0 已经读取过的业务列。
+The first version does not retain user columns across the Stage 0 boundary. If both stages need `c1`, Stage 0 reads it for the pushed-down filter and Stage 1 can read it again for the residual filters or the final output.
 
-如果 Stage 0 和 Stage 1 都需要 `c1`：
+Columns read in Stage 0 are usually still in cache. Rereading them avoids carrying blocks, offsets, and row mappings across stages, which simplifies the implementation and reduces the risk of alignment errors.
 
-- Stage 0 读取一次 `c1`，用于 pushed down filter。
-- Stage 1 可以再读取一次 `c1`，用于 residual filters 或最终输出。
+### Reusing Stage 1 columns in the output
 
-这个重复读取可以接受：
-
-- Stage 0 读过的列通常已经变热。
-- 避免跨 stage 保留 block、offset、row mapping。
-- 实现复杂度低，正确性风险小。
-
-### Stage 1 列可以给最终输出复用
-
-Stage 1 读取的列如果属于最终输出 schema，则可以直接进入最终输出 block。
-
-Final stage 的 `final_rest_columns` 应该排除 `stage1_filter_columns` 中已经可复用的输出列。
-
-这样可以复用现有 `hstackBlocks` 拼 block 机制：
+The final output block can use any column in `stage1_block` that belongs to the output schema. Exclude these reusable columns from `final_rest_columns`. The existing `hstackBlocks` mechanism can then assemble the result without an `accumulated_block`.
 
 ```text
 output_block = hstackBlocks(filtered_stage1_block, final_rest_block)
 project(output_block, final_schema)
 ```
 
-不需要引入 `accumulated_block`。
+### MVCC columns
 
-### MVCC 列
+The DeltaMerge read layer uses the handle, version, and tag columns to build the MVCC visibility bitmap. When the query does not explicitly request these internal columns, the reader excludes them from the eligibility counts, `stage1_filter_columns`, and `final_rest_columns`. MSLM does not need to reread them.
 
-内部 MVCC visibility 所需的 handle/version/tag 由 DeltaMerge 读取层使用，用于构造 MVCC bitmap。对于用户没有显式要求的 MVCC 内部列：
+MVCC aligns rows using row IDs, row positions within the segment, and the bitmap. Later reads of user columns can use the same segment block coordinates and bitmap. This avoids rereading the three MVCC columns and repeating the stable/delta merge.
 
-- 不计入启用规则中的列数。
-- 不作为 Stage 1 filter columns 或 final rest columns。
-- 不需要在多阶段 LM 中重复读取。
+If the query explicitly reads or filters a handle, version, or tag column, treat it like any other column.
 
-MVCC 对齐依赖 row id、segment row 坐标和 bitmap。后续业务列读取可以使用相同的 segment block 坐标和 bitmap 对齐，不需要再次读取 MVCC 三列并重新做 stable/delta merge。
+- Include it in `stage1_filter_columns` if a residual filter needs it.
+- Supply it from the Stage 1 output or `final_rest_columns` if the final output needs it.
 
-如果 query 显式读取或过滤 handle/version/tag 相关列，则把这些列当作普通列处理：
+## Runtime statistics
 
-- residual filters 需要它，就进入 `stage1_filter_columns`。
-- 最终输出需要它，就进入 Stage 1 输出或 `final_rest_columns`。
+In the first version, only the pipeline path supports MSLM. It registers profiling information through `DAGContext::addOperatorProfileInfos`.
 
-## Runtime Stats
+- TableScan registers the current scan pipeline's `OperatorProfileInfoPtr` under its executor ID.
+- An ordinary pushed-down Selection appends `FilterTransformOp` and `ExpressionTransformOp`, then registers the current profile under the Selection executor ID.
 
-第一版只考虑 pipeline。
-
-当前 pipeline 的 runtime stats 通过 `DAGContext::addOperatorProfileInfos` 注册：
-
-- TableScan executor id 注册当前 scan pipeline 的 `OperatorProfileInfoPtr`。
-- 普通 pushed down Selection 会 append `FilterTransformOp` 和 `ExpressionTransformOp`，然后把当前 profile infos 注册到 Selection executor id。
-
-多阶段 LM 消费 residual Selection 后，不再 append 原来的 Selection transform。为了让 TiDB `EXPLAIN ANALYZE` 中仍然有 Selection execution summary，可以继续复用当前 scan pipeline 的 profile infos：
+When MSLM evaluates the residual Selection, the pipeline skips the original Selection transform. Registering the scan pipeline's profile under the Selection ID keeps the Selection execution summary visible in TiDB `EXPLAIN ANALYZE`.
 
 ```cpp
 dag_context.addOperatorProfileInfos(
@@ -401,98 +370,73 @@ if (filter_conditions.hasValue() && multi_stage_lm_consumed_filter_conditions)
 }
 ```
 
-不过，如果完全共享同一组 `OperatorProfileInfo`，TableScan 和 Selection 的 `actRows` 也会相同，无法看出 Stage 0 和 Stage 1 的行数差异。因此第一版增加一个很轻量的 rows override：
+Sharing the same `OperatorProfileInfo` alone would give TableScan and Selection identical `actRows` values. A row-count override lets each executor report the appropriate count.
 
-- `MultiStageLateMaterializationRuntimeStats::stage0_output_rows` 记录 Stage 0 pushed filter 后的输出行数。
-- `MultiStageLateMaterializationRuntimeStats::stage1_output_rows` 记录 residual filters 后的输出行数。
-- `MultiStageLateMaterializationRuntimeStats::final_rest_input_rows` 记录需要最终物化的逻辑行数；没有 Running Local TopN 时等于 residual-passed rows，启用 TopN 时包含 TopN 候选行以及自适应停用后的 bypass rows。
-- `DAGContext` 维护 `executor_id -> rows_override`。
-- `ExecutorStatistics::collectRuntimeDetail()` 聚合原始 profile 后，如果存在 rows override，只覆盖 `base.rows`。
+- `MultiStageLateMaterializationRuntimeStats::stage0_output_rows` counts rows that pass the Stage 0 pushed-down filters.
+- `MultiStageLateMaterializationRuntimeStats::stage1_output_rows` counts rows that pass the residual filters.
+- `MultiStageLateMaterializationRuntimeStats::final_rest_input_rows` counts logical rows that need final materialization. Without Running Local TopN this equals the number of rows that pass the residual filters. With TopN it includes candidates and rows that bypass pruning after the stream disables it.
+- `DAGContext` maintains a mapping from `executor_id` to `rows_override`.
+- `ExecutorStatistics::collectRuntimeDetail()` aggregates the original profile and applies the override, if present, only to `base.rows`.
 
-rows override 仍然使用 `ExecutorExecutionSummary.num_produced_rows` 展示 `actRows`。分阶段物理读取和逻辑过滤统计则通过新增的 `TiFlashScanContext.multi_stage_late_materialization` 协议字段传递：
+The override still reports `actRows` through `ExecutorExecutionSummary.num_produced_rows`. The new `TiFlashScanContext.multi_stage_late_materialization` field carries physical read statistics by stage and logical filtering statistics.
 
-- TableScan `actRows` 显示 Stage 0 输出行数。
-- Selection `actRows` 使用 `final_rest_input_rows`，显示 MSLM 最终输出的候选行数。启用 Running Local TopN 时，residual-passed rows 单独保存在 MSLM scan context 的 `residual_filter` 统计中。
-- execution time、bytes、allocated bytes、loops 等仍然来自同一组 scan pipeline profile，不承诺严格拆分。
+- TableScan `actRows` reports the Stage 0 output count.
+- Selection `actRows` uses `final_rest_input_rows` to report the final MSLM candidate count. When Running Local TopN is enabled, the MSLM scan context records the number of rows that passed the residual predicates separately under `residual_filter`.
+- Execution time, bytes, allocated bytes, and loops come from the shared scan pipeline profile. These metrics cannot be attributed precisely to individual executors.
 
-这个方案的取舍：
+This approach preserves Selection statistics without adding a synthetic operator or requiring the storage reader to maintain a separate, complete `OperatorProfileInfo`. It follows the approach used by the remote and null pipeline paths.
 
-- Selection 不会缺 runtime stats。
-- 不需要新增 synthetic operator。
-- 不需要在 storage reader 中手动维护独立完整 `OperatorProfileInfo`。
-- 和 remote/null pipeline 分支中复用当前 profile infos 的做法一致。
+## Implementation plan
 
-## 实现阶段
+### A. Metadata and configuration
 
-### Stage A: 元数据和启用开关
+The pipeline scan must determine whether storage will evaluate the residual Selection.
 
-目标：让 pipeline scan 能识别一次 residual Selection 是否会被 storage 内部消费。
+- Identify eligible scans when building the pipeline TableScan. Check that all of the following hold.
+  - `dt_enable_multi_stage_late_materialization >= 1`.
+  - `filter_conditions.hasValue()` is true.
+  - TableScan already has pushed-down filters.
+  - `generated_column_infos` is empty.
+  - `read_opts.keep_order == false`.
+  - The column counts meet the eligibility thresholds.
+- Add the TiFlash setting `dt_enable_multi_stage_late_materialization` and an internal flag such as `multi_stage_lm_enabled`. The setting disables MSLM at `0`, enables selection-only MSLM at `1`, and allows the TopN extension at `2` or higher. The default is `2`.
+- Pass the residual filter conditions to the DeltaMerge read layer.
+- Skip `executePushedDownFilter(...)` when `multi_stage_lm_enabled` is true.
+- Register `group_builder.getCurProfileInfos()` under `filter_conditions.executor_id` as well.
 
-改动点：
+Parameter passing, logging, profile registration, and eligibility checks can be implemented before changing the core read logic. Log whether MSLM is enabled, `stage1_filter_col_cnt`, `final_rest_col_cnt`, and the reason for disabling MSLM when applicable.
 
-- 在 TiFlash pipeline TableScan 构建路径中识别 candidate：
-  - `dt_enable_multi_stage_late_materialization >= 1`。
-  - `filter_conditions.hasValue()`。
-  - TableScan 已经有 pushed down filters。
-  - `generated_column_infos` 为空。
-  - `read_opts.keep_order == false`。
-  - 列数满足启用规则。
-- 增加 TiFlash setting `dt_enable_multi_stage_late_materialization`，其中 `0` 表示禁用，`1` 表示启用 selection MSLM，`>= 2` 表示允许启用 TopN-enhanced MSLM，默认值为 `2`；并增加一个内部 flag，例如 `multi_stage_lm_enabled`。
-- 将 residual filter conditions 传入 DeltaMerge read 层。
-- 当 `multi_stage_lm_enabled` 为 true 时，跳过 `executePushedDownFilter(...)`。
-- 同时把当前 `group_builder.getCurProfileInfos()` 注册给 `filter_conditions.executor_id`。
+### B. Stage 1 filter expressions
 
-这个阶段先不改核心读取逻辑，可以先打通参数、日志、profile 注册和禁用条件。
+Build the residual filter stage with the same expression semantics as Selection.
 
-建议增加日志字段：
+- Construct a Stage 1 `PushDownExecutor` or equivalent from `filter_conditions.conditions`.
+- Reuse the semantics of `DAGExpressionAnalyzer::buildPushDownFilter`.
+- Generate `before_where`, `filter_column_name`, `project_after_where`, and `stage1_filter_columns`.
+- For a constant true predicate, use DirectMode or skip residual filtering.
+- For a constant false predicate, return an empty block without reading the remaining output columns.
+- Disable MSLM if an expression depends on a generated column placeholder.
 
-- 是否启用 multi-stage LM。
-- `stage1_filter_col_cnt`。
-- `final_rest_col_cnt`。
-- 禁用原因。
+Reuse the existing evaluator to keep predicate semantics consistent.
 
-### Stage B: Stage 1 filter expression 构建
+### C. The MSLM reader
 
-目标：复用现有 Selection 表达式语义构造 residual filter stage。
-
-改动点：
-
-- 基于 `filter_conditions.conditions` 构造 Stage 1 `PushDownExecutor` 或等价结构。
-- 复用 `DAGExpressionAnalyzer::buildPushDownFilter` 的语义。
-- 生成：
-  - `before_where`。
-  - `filter_column_name`。
-  - `project_after_where`。
-  - `stage1_filter_columns`。
-- 处理常量 filter：
-  - 常量 true：Stage 1 可以退化为 DirectMode 或跳过 residual filter。
-  - 常量 false：不读取 final rest columns，直接输出空 block。
-- 如果遇到 generated column placeholder 相关依赖，禁用 multi-stage LM。
-
-这个阶段需要重点保证表达式语义一致，而不是自己重写 filter 判断逻辑。
-
-### Stage C: 多阶段 LM reader
-
-目标：实现 Stage 0 -> Stage 1 -> Final stage 的数据读取和拼接。
-
-可以新增一个 reader，例如：
+The reader coordinates reads and block assembly across Stage 0, Stage 1, and the final stage. A dedicated reader limits the impact on existing late materialization.
 
 ```cpp
 class MultiStageLateMaterializationBlockInputStream;
 ```
 
-或者在现有 `LateMaterializationBlockInputStream` 上扩展。为了降低对现有 LM 的影响，建议第一版新增独立实现。
+Extending `LateMaterializationBlockInputStream` is another option. The first version favors a separate implementation with the following members.
 
-核心成员：
+- `stage0_filter_stream` or the existing Stage 0 late materialization filter stream
+- `stage1_filter_stream`
+- `final_rest_stream`
+- Expression actions for the residual filters
+- Projection onto the final schema
+- Optional Running Local TopN state and counters for adaptive disabling
 
-- `stage0_filter_stream` 或现有 Stage 0 LM filter stream。
-- `stage1_filter_stream`。
-- `final_rest_stream`。
-- residual filter actions。
-- final schema projection。
-- 可选 Running Local TopN 状态和自适应停用计数。
-
-selection 模式的核心 read 流程（TopN 扩展见配套文档）：
+The following pseudocode covers selection-only mode. The companion document describes the TopN extension.
 
 ```text
 read():
@@ -520,223 +464,143 @@ read():
     return full_block
 ```
 
-需要保证：
-
-- `stage1_filter_stream` 和 `final_rest_stream` 与 Stage 0 使用相同 segment snapshot、read ranges 和 block 切分。
-- `readWithFilter` 传入的 filter 坐标必须匹配底层 reader 当前 block 的原始 rows。
-- `residual_filter` 只在 Stage 0 输出坐标上使用。
-- `combined_filter` 才能传给 final rest reader。
-- hstack 前两个 block 的 rows 必须一致。
+The reader must maintain the following invariants.
 
-### Stage D: 逐 block fallback 和可选 TopN
+- `stage1_filter_stream` and `final_rest_stream` use the same segment snapshot, read ranges, and block boundaries as Stage 0.
+- The filter passed to `readWithFilter` uses the original row positions of the underlying reader's current block.
+- `residual_filter` applies only to the rows that passed Stage 0.
+- In LateMode, pass `combined_filter` to the final reader.
+- The two blocks must have the same number of rows before `hstack`.
 
-目标：根据当前 block 的通过行数选择 final rest filter，并避免收益不足的 filtered read。
+### D. Per-block fallback and optional TopN
 
-- residual filter 全过滤时跳过 final rest block，全通过时进入 DirectMode，部分通过时进入 LateMode。
-- Stage 1 和 final rest 统一使用 `readWithOptionalFilter`，部分通过但过滤行数小于 `DEFAULT_MERGE_BLOCK_SIZE * 2` 时，完整读取当前 block 后在内存中过滤。
-- 不维护 residual 过滤率采样状态，不根据 50% 阈值选择长期模式。
-- `dt_enable_multi_stage_late_materialization >= 2` 且 TopN 满足条件时，在 residual filter 之后运行 Running Local TopN，并根据 candidate ratio 决定是否停用后续 TopN 裁剪。
+Choose the filter for the final read from the number of rows that pass in the current block. Avoid filtered reads when they are unlikely to save enough work.
 
-### Stage E: Runtime stats 和可观测性
+- Skip the final block if no rows pass the residual filter. Use DirectMode if all pass and LateMode if some pass.
+- Use `readWithOptionalFilter` for both Stage 1 and the final stage. If some rows pass and fewer than `DEFAULT_MERGE_BLOCK_SIZE * 2` rows are rejected, read the full block and filter in memory.
+- Do not sample residual selectivity or use a 50% threshold to select a long-term read mode.
+- If `dt_enable_multi_stage_late_materialization >= 2` and the query qualifies for TopN, apply Running Local TopN after residual filtering. Use the candidate ratio to decide whether to disable pruning for subsequent blocks.
 
-目标：保证 TiDB 能看到 Selection execution summary，TableScan/Selection 的 `actRows` 能分别表示 Stage 0 输出行数和 MSLM 最终输出的候选行数，并能从 TiFlash 日志判断逐 block direct/late 选择和 Running Local TopN 的自适应停用情况。
+### E. Runtime statistics and observability
 
-改动点：
+TiDB must show a Selection execution summary. TableScan and Selection must report the Stage 0 output count and the final MSLM candidate count, respectively. TiFlash logs should show the per-block mode decisions and whether Running Local TopN disabled pruning.
 
-- 在 `DAGStorageInterpreter::executeImpl(PipelineExecGroupBuilder & group_builder)` 的 pipeline path 中：
-  - 如果 multi-stage LM 消费了 `filter_conditions`，跳过 `executePushedDownFilter(...)`。
-  - 调用 `dag_context.addOperatorProfileInfos(filter_conditions.executor_id, group_builder.getCurProfileInfos(), true)`。
-- 在 `DAGStorageInterpreter::generateSelectQueryInfos()` 中创建 `MultiStageLateMaterializationRuntimeStats`：
-  - TableScan executor id 的 rows override 指向 `stage0_output_rows`。
-  - Selection executor id 的 rows override 指向 `final_rest_input_rows`。
-- 在 `MultiStageLateMaterializationBlockInputStream` 中累加：
-  - `effective_stage0_filter.passed_count` 到 `stage0_output_rows`。
-  - `residual_passed_rows` 到 `stage1_output_rows`。
-  - TopN candidates 或 bypass rows 到 `final_rest_input_rows`；无 TopN 时直接累加 residual-passed rows。
-- 在 `ExecutorStatistics::collectRuntimeDetail()` 中应用 rows override，只覆盖 `base.rows`。
-- 运行汇总日志和 scan context 提供：
-  - MSLM 的启用情况及各阶段统计。
-  - pushed filter、residual filter 的 input/selected/filtered rows。
-  - `final_rest_input_rows`。
-  - Running Local TopN 的 input/selected/bypass/filtered rows 和 adaptive disable 统计。
-  - `late_mode_blocks`：按 Stage 1 输入 block 统计，不按输出 block 统计。
-  - `direct_mode_blocks`：按 Stage 1 输入 block 统计，不按输出 block 统计。
-- 后续可以考虑加入 profile extra info，但第一版不是必须。
+- In the pipeline path of `DAGStorageInterpreter::executeImpl(PipelineExecGroupBuilder & group_builder)`, skip `executePushedDownFilter(...)` if MSLM consumed `filter_conditions`. Call `dag_context.addOperatorProfileInfos(filter_conditions.executor_id, group_builder.getCurProfileInfos(), true)`.
+- Create `MultiStageLateMaterializationRuntimeStats` in `DAGStorageInterpreter::generateSelectQueryInfos()`.
+  - Point the TableScan executor's row-count override at `stage0_output_rows`.
+  - Point the Selection executor's override at `final_rest_input_rows`.
+- In `MultiStageLateMaterializationBlockInputStream`, accumulate the following counts.
+  - Add `effective_stage0_filter.passed_count` to `stage0_output_rows`.
+  - Add `residual_passed_rows` to `stage1_output_rows`.
+  - Add TopN candidates or bypassed rows to `final_rest_input_rows`. Without TopN, add all rows that passed the residual filters.
+- Apply the row-count override only to `base.rows` in `ExecutorStatistics::collectRuntimeDetail()`.
+- Include the following information in the execution summary log and scan context.
+  - Whether MSLM ran and the statistics for each stage
+  - Input, selected, and filtered row counts for both pushed-down and residual filters
+  - `final_rest_input_rows`
+  - Input, selected, bypassed, and filtered row counts for Running Local TopN, along with its adaptive disabling statistics
+  - `late_mode_blocks` and `direct_mode_blocks`, both counted by Stage 1 input block, regardless of how many output blocks the reader produces
 
-### Stage F: 测试和性能验证
+Additional profile information can follow in a later version.
 
-目标：证明正确性，并验证优化收益和回退可控。
+### F. Testing and performance validation
 
-测试内容见下一节。
+Verify correctness, measure the benefits, and bound the risk of regressions using the following test plan.
 
-## 测试方案
+## Test plan
 
-### 单元测试
+### Unit tests
 
-新增或扩展 DeltaMerge late materialization 相关 gtest：
+Add or extend DeltaMerge late materialization gtests to cover these cases.
 
-- Stage 0 filter + residual filter 均命中。
-- Stage 0 filter 命中，residual filter 全过滤。
-- Stage 0 filter 命中，residual filter 全通过。
-- residual filter 部分通过时进入 LateMode，覆盖过滤比例高于和低于 50% 的情况。
-- 过滤行数位于 `DEFAULT_MERGE_BLOCK_SIZE * 2` 阈值两侧时，分别验证 filtered read 和完整读取后内存过滤。
-- Running Local TopN 的预热、观察阶段和单向自适应停用。
-- Stage 1 filter columns 同时也是输出列。
-- Stage 1 filter columns 与 Stage 0 filter columns 重叠。
-- residual filters 包含 NULL 判断。
-- residual filters 包含 cast。
-- residual filters 包含 timezone sensitive 的时间类型。
-- 常量 true filter。
-- 常量 false filter。
-- generated columns 存在时禁用。
+- Rows pass both the Stage 0 and residual filters.
+- Some rows pass Stage 0 and the residual filter rejects all of them.
+- Some rows pass Stage 0 and the residual filter accepts all of them.
+- The residual filter accepts a subset and the reader enters LateMode. Cover rejection rates both above and below 50%.
+- Test both sides of the `DEFAULT_MERGE_BLOCK_SIZE * 2` threshold for rejected rows. Verify filtered reads and full reads followed by in-memory filtering.
+- Exercise warmup, observation, and permanent disabling of Running Local TopN within a stream.
+- Stage 1 filter columns also appear in the output.
+- Stage 1 and Stage 0 filter columns overlap.
+- Residual predicates include NULL checks, casts, or time values sensitive to the time zone.
+- The filter is constant true or constant false.
+- Generated columns disable MSLM.
 
-重点断言：
+Verify that results match an ordinary TableScan followed by Selection. Check the block schema and column order against the original pipeline output. Verify the mapping between `combined_filter` and `residual_filter` and check that the rows align after `hstack`.
 
-- 查询结果和普通 TableScan + Selection 一致。
-- block schema 和列顺序与原始 pipeline 输出一致。
-- `combined_filter` 和 `residual_filter` 坐标转换正确。
-- hstack 后 rows 对齐。
+### Full-stack tests
 
-### Fullstack 测试
+Add SQL tests for wide projections with some predicates pushed into TableScan and others left in Selection. Verify that `EXPLAIN ANALYZE` still shows a Selection execution summary and that results match those with MSLM disabled. Check that queries with generated columns or `keep_order` do not use MSLM.
 
-新增 fullstack SQL 测试：
+### Benchmarks
 
-- 宽列查询，部分 filter 进入 TableScan pushed down filter，部分 filter 保留在 Selection。
-- `EXPLAIN ANALYZE` 中 Selection 仍然有 execution summary。
-- 结果与关闭 multi-stage LM 的结果一致。
-- generated column 查询不启用。
-- `keep_order` 查询不启用。
+Benchmark wide tables across the following dimensions.
 
-### Benchmark
+| Parameter | Values |
+| --- | --- |
+| Output column count | 8, 16, 28, 64 |
+| Percentage of rows rejected by residual filters | 10%, 30%, 50%, 70%, 90% |
+| Page cache | Warm, cold |
+| Query shape | LIMIT/TopN queries and queries without TopN |
 
-构造宽表冷数据 benchmark：
+Track `dtfile.data_scanned_rows`, `dtfile.tot_read`, `lm_skip_rows`, and execution time for TableScan and Selection. Measure the extra CPU and `hstack` costs in DirectMode and the reduction in disk reads in LateMode.
 
-- 输出列数：8、16、28、64。
-- residual filter 过滤率：10%、30%、50%、70%、90%。
-- 数据冷热：page cache warm、page cache cold。
-- LIMIT/TopN 查询和无 TopN 查询都覆盖。
+## Risks
 
-重点观察：
+### Performance regressions
 
-- `dtfile.data_scanned_rows`。
-- `dtfile.tot_read`。
-- `lm_skip_rows`。
-- TableScan 和 Selection execution time。
-- DirectMode 下的额外 CPU 和 hstack 开销。
-- LateMode 下的磁盘读取减少幅度。
+When residual filters reject few rows, split reads and `hstack` may cost more than MSLM saves. The reader chooses between full and filtered reads per block. It has no long-term fallback based on residual selectivity, and even DirectMode pays the cost of split reads.
 
-## 风险
+- Require substantially more remaining output columns than Stage 1 filter columns.
+- Read the whole block and filter in memory when fewer than `DEFAULT_MERGE_BLOCK_SIZE * 2` rows are rejected.
+- Disable Running Local TopN adaptively when it saves too little. This cannot recover the entire cost of reading extra columns.
+- Benchmark predicates that reject few rows, varying column widths and cache state.
+- Exclude complex cases such as generated columns and `keep_order` from the first version.
 
-### 性能回退
+### Incorrect filter coordinates
 
-如果 residual filters 过滤率不高，多阶段 LM 会增加拆分读取和 hstack 成本。当前只有逐 block 的完整读取/filtered read 判断，没有基于 residual 选择率的长期回退；DirectMode 也仍然保留 split read 的成本。
+`stage0_filter` indexes the original block. `residual_filter` indexes the Stage 0 output. The final reader needs a filter in the original block's coordinates.
 
-缓解：
+Use an explicit `compose(stage0_filter, residual_filter)` helper. Test sparse, all-true, all-false, and alternating bitmaps. After each composition, assert that the helper consumed every entry in the residual filter.
 
-- 静态启用规则要求 final rest columns 明显多于 stage1 filter columns。
-- 过滤行数不足 `DEFAULT_MERGE_BLOCK_SIZE * 2` 时，完整读取当前 block 并在内存中过滤。
-- Running Local TopN 收益不足时可自适应停用，但不能抵消全部额外列读取成本。
-- 用弱 residual filter、不同列宽以及冷热数据 benchmark 验证回退风险。
-- generated columns、keep_order 等复杂场景第一版禁用。
+### Inconsistent expression semantics
 
-### filter 坐标错误
+A separate Stage 1 evaluator could diverge from ordinary Selection on casts, time zones, collations, and NULLs. Reuse `DAGExpressionAnalyzer` and the existing Selection expression actions. Avoid hand-written predicate evaluation and exclude generated columns from the first version.
 
-`stage0_filter` 是原始 block 坐标，`residual_filter` 是 Stage 0 输出坐标。Final rest reader 需要原始 block 坐标上的 filter。
+### Limited precision of runtime statistics
 
-缓解：
+Selection and TableScan may share the same profile, so their execution summaries cannot attribute time, bytes, and loops independently.
 
-- 明确实现 `compose(stage0_filter, residual_filter)`。
-- 单元测试覆盖稀疏 filter、全 true、全 false、交错 filter。
-- 每次 compose 后断言 residual position 消耗完。
+The first version guarantees a Selection summary and separate `actRows` values for the Stage 0 output and final MSLM candidates. If finer accounting becomes necessary, the MSLM reader could maintain a separate synthetic `OperatorProfileInfo`.
 
-### 表达式语义不一致
+## Alternatives
 
-如果 Stage 1 自己实现表达式逻辑，容易在 cast、timezone、collation、NULL 等语义上和普通 Selection 不一致。
+### Push TopN into storage
 
-缓解：
+TableScan could read just the sort and filter columns, compute the final TopN, then fetch wide columns for the winning rows. In principle, this would reduce the final reads to the number of rows specified by LIMIT and maximize the savings for wide `ORDER BY ... LIMIT` queries.
 
-- 复用 `DAGExpressionAnalyzer` 和现有 Selection expression actions。
-- 不手写表达式判断。
-- generated columns 第一版禁用。
+This approach requires merging TopN results across storage threads and retaining row references or supporting a second read. It could introduce a pipeline barrier and would substantially complicate correctness and scheduling.
 
-### Runtime stats 不严格
+The current Running Local TopN extension maintains candidates per stream. It needs neither a cross-thread merge nor a reread of earlier rows. The upper TopN executor produces the final result.
 
-Selection 和 TableScan 可能共享同一组 execution summary，不严格反映各自独立耗时、bytes 和 loops。
+### Enable `force_push_down_all_filters_to_scan`
 
-缓解：
+Pushing every predicate into the scan lets TiFlash filter rows earlier. However, the reader must fetch every filter column before late materialization. This can amplify reads when filter columns are wide or the predicates eliminate few rows. It also leaves no separate read stage for residual filter columns before the final output columns. The first version does not use this approach.
 
-- 第一版保证 Selection 有 execution summary，并保证 TableScan/Selection 的 `actRows` 分别显示 Stage 0 输出行数和 MSLM 最终输出的候选行数。
-- 后续如果需要更精确，可以在多阶段 LM reader 内维护独立 synthetic `OperatorProfileInfo`。
+### Introduce `full_stream`
 
-## 备选方案
+An alternative would sample residual selectivity and switch to a `full_stream` when the savings are small. That stream would read all columns together and then apply the residual filters. This would bring DirectMode closest to the original execution path.
 
-### TopN 下推到 storage
+The reader would have to maintain another stream, align it with the current segment and block, and account for the data already read during sampling. The first version keeps split reads in DirectMode, reads the remaining columns with `stage0_filter`, and applies the residual filter in memory.
 
-最彻底的方案是把 TopN 下推到 TableScan 内部，先只读排序列和过滤列，算出最终 TopN 行，再读取这些行需要的宽列。
+### Reuse the Stage 0 block across stages
 
-优点：
+Keeping the Stage 0 columns for Stage 1 would reduce repeated reads of filter columns. It would also require retaining blocks and offsets across stages and tracking row alignment. Stage 0 filter columns tend to be narrow and may already be cached, so the expected savings are small. The first version lets Stage 1 reread any columns it needs.
 
-- 理论上可以把 final rest columns 降到只读 LIMIT 行。
-- 对 `ORDER BY ... LIMIT` 宽表查询收益最大。
+## Open questions
 
-缺点：
-
-- 需要 storage 线程之间合并 TopN。
-- 需要 row reference 或二次读取能力。
-- pipeline 中可能引入新的 barrier。
-- 改动大，正确性和调度复杂度高。
-
-当前不选择全局 storage TopN 方案。Running Local TopN 扩展只维护每个 stream 的局部候选集合，不需要跨线程合并或回读历史行，最终结果仍由上层 TopN 生成。
-
-### force_push_down_all_filters_to_scan
-
-把所有 filters 都放进 scan，可以减少 Selection 上方的过滤延迟。
-
-缺点：
-
-- 所有 filter columns 都必须在 late materialization 之前读取。
-- 对宽 filter columns 或弱过滤率场景容易造成读放大。
-- 不能解决 residual filters 和 final rest columns 分阶段读取的问题。
-
-第一版不选择该方案。
-
-### 引入 full_stream
-
-一个尚未实现的备选方案是：先观察 residual 过滤率，发现收益不足后切换到完整 `full_stream`，直接读取所有 columns 再执行 residual filters。
-
-优点：
-
-- DirectMode 下和原始执行方式最接近。
-
-缺点：
-
-- 需要维护额外 stream。
-- 和当前 segment/block 对齐更复杂。
-- 切换时需要处理已经采样读取过的部分。
-
-第一版不选择该方案。DirectMode 使用 split read，但 final rest columns 按 `stage0_filter` 读取，然后内存中过 residual filter。
-
-### 跨 stage 复用 Stage 0 block
-
-可以保留 Stage 0 已经读取过的列，Stage 1 直接复用。
-
-优点：
-
-- 减少重复读取 filter columns。
-
-缺点：
-
-- 需要跨 stage 保存 block 和 offset。
-- 容易引入复杂的 row alignment 状态。
-- 对第一版收益有限，因为 Stage 0 filter columns 通常较窄且可能已经变热。
-
-第一版不选择该方案。Stage 1 需要的列可以重新读取。
-
-## 未解决问题
-
-- 是否需要为 residual filters 增加选择率采样和长期回退。
-- 是否需要把 Running Local TopN 的 adaptive 参数暴露为 settings。
-- 是否需要让 TiDB 进一步展示 MSLM scan context 中的分阶段统计。
-- 是否需要让 TiDB planner 感知该优化，并在 explain 中更明确地展示。
-- 是否要在后续支持 generated columns。
-- 是否要在 Running Local TopN 的基础上进一步实现全局 storage TopN 或 row reference based final column fetch。
+- Should the reader sample residual selectivity and support a long-term fallback?
+- Should TiFlash expose the adaptive parameters for Running Local TopN as settings?
+- Should TiDB display the per-stage statistics from the MSLM scan context?
+- Should the TiDB planner account for MSLM and show it more explicitly in EXPLAIN?
+- Should a future version support generated columns?
+- Should Running Local TopN evolve into a global storage TopN or support fetching the final columns by row reference?
