@@ -160,7 +160,7 @@ private:
     /// If true, restoreBlocks() transfers ownership of spilled files to the input streams, which delete each file
     /// after reading it. If false, the Spiller retains the files until destruction. Shared CTEs set this to false
     /// so each reader can restore the same data independently.
-    bool release_spilled_file_on_restore;
+    const bool release_spilled_file_on_restore;
     bool enable_append_write = false;
 };
 

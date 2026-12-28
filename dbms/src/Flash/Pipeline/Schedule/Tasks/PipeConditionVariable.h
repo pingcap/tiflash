@@ -62,7 +62,7 @@ public:
         case NotifyType::WAIT_ON_CTE_READ:
             GET_METRIC(tiflash_pipeline_wait_on_notify_tasks, type_wait_on_cte_read).Increment(change);
             break;
-        case NotifyType::WAIT_ON_CTE_IO:
+        case NotifyType::WAIT_ON_CTE_SPILL:
             GET_METRIC(tiflash_pipeline_wait_on_notify_tasks, type_wait_on_cte_io).Increment(change);
             break;
         case NotifyType::WAIT_ON_NOTHING:

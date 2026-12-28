@@ -137,7 +137,7 @@ bool CTE::needSpill(size_t partition_id, bool try_mark_need_spill)
 void CTE::checkBlockAvailableAndRegisterTask(TaskPtr && task, size_t cte_reader_id, size_t partition_id)
 {
     std::shared_lock<std::shared_mutex> rw_lock(this->rw_lock);
-    if (this->is_cancelled)
+    if unlikely (this->is_cancelled)
     {
         this->notifyTaskDirectly(partition_id, std::move(task));
         return;
@@ -164,7 +164,7 @@ void CTE::checkBlockAvailableAndRegisterTask(TaskPtr && task, size_t cte_reader_
 void CTE::checkInSpillingAndRegisterTask(TaskPtr && task, size_t partition_id)
 {
     std::shared_lock<std::shared_mutex> rw_lock(this->rw_lock);
-    if (this->is_cancelled)
+    if unlikely (this->is_cancelled)
     {
         this->notifyTaskDirectly(partition_id, std::move(task));
         return;
@@ -172,7 +172,7 @@ void CTE::checkInSpillingAndRegisterTask(TaskPtr && task, size_t partition_id)
 
     std::lock_guard<std::mutex> aux_lock(*(this->partitions[partition_id]->aux_lock));
     if (this->partitions[partition_id]->status == CTEPartitionStatus::IN_SPILLING)
-        this->registerTask(partition_id, std::move(task), NotifyType::WAIT_ON_CTE_IO);
+        this->registerTask(partition_id, std::move(task), NotifyType::WAIT_ON_CTE_SPILL);
     else
         this->notifyTaskDirectly(partition_id, std::move(task));
 }
