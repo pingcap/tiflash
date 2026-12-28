@@ -19,7 +19,10 @@
 #include <Debug/MockStorage.h>
 #include <Flash/Statistics/ExecutorStatisticsCollector.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/sortBlock.h>
 #include <Operators/OperatorProfileInfo.h>
+#include <Storages/DeltaMerge/DeltaMergeStore.h>
+#include <Storages/DeltaMerge/RowKeyRange.h>
 #include <Storages/DeltaMerge/ScanContext.h>
 #include <Storages/KVStore/Types.h>
 #include <Storages/MutableSupport.h>
@@ -952,6 +955,91 @@ try
         dag_context_ptr->log->identifier(),
         /*expected_table_scan_rows=*/16,
         /*min_selection_rows=*/3);
+}
+CATCH
+
+TEST_F(ExecutorsWithDMTestRunner, MultiStageLateMaterializationTopNMultipleStreams)
+try
+{
+    enablePipeline(true);
+    auto & settings = context.context->getSettingsRef();
+    settings.dt_segment_limit_rows = 1024;
+    settings.dt_segment_delta_cache_limit_rows = 1024;
+    settings.dt_segment_stable_pack_rows = 64;
+
+    // Each segment contributes one winner. All remaining rows tie at the global cutoff.
+    const String table = "multi_stage_lm_topn_streams";
+    std::vector<Int64> keys(32, 1);
+    keys[1] = keys[4] = keys[19] = 0;
+    addMockMultiStageLateMaterializationTopNOrderByTable(
+        context,
+        table,
+        TiDB::TP::TypeLongLong,
+        toVec<Int64>("ord", keys));
+
+    // Each segment reader owns a heap. Increasing pipeline concurrency alone does not create more heaps.
+    const auto table_id = context.mockStorage()->getTableInfoForDeltaMerge("test_db." + table).id;
+    auto storage = std::get<0>(context.mockStorage()->prepareForRead(*context.context, table_id));
+    const auto & store = storage->getStore();
+    auto dm_context = store->newDMContext(*context.context, settings);
+    for (Int64 split_at : {2, 8})
+    {
+        const auto key = DM::RowKeyValue::fromIntHandle(split_at);
+        const auto segment
+            = store->getSegmentByStartKey(key.toRowKeyValueRef(), /*create_if_empty=*/false, /*throw_if_notfound=*/true)
+                  .first;
+        const auto [left, right] = store->segmentSplit(
+            *dm_context,
+            segment,
+            DM::DeltaMergeStore::SegmentSplitReason::ForegroundWrite,
+            key,
+            DM::DeltaMergeStore::SegmentSplitMode::Physical);
+        ASSERT_NE(left, nullptr);
+        ASSERT_NE(right, nullptr);
+    }
+
+    constexpr UInt64 topk = 5;
+    for (bool break_ties : {false, true})
+    {
+        SCOPED_TRACE(break_ties);
+        MockOrderByItemVec order_by{{"ord", false}};
+        if (break_ties)
+            order_by.emplace_back("c0", true);
+        auto request = buildDAGRequestWithPushedDownFilterAndTopN(
+            context,
+            table,
+            lt(col("c0"), lit(Field(Int64{31}))),
+            gt(col("c1"), lit(Field(Int64{0}))),
+            std::move(order_by),
+            topk);
+
+        settings.dt_enable_multi_stage_late_materialization = MSLMModeDisabled;
+        DAGContext disabled(*request, dag_context_ptr->log->identifier(), /*concurrency=*/1);
+        auto expected = executeStreams(&disabled);
+        settings.dt_enable_multi_stage_late_materialization = MSLMModeTopN;
+        DAGContext enabled(*request, dag_context_ptr->log->identifier(), /*concurrency=*/4);
+        Block candidates(executeStreams(&enabled));
+
+        // For small limits PhysicalTopN emits a partial TopN per pipeline. Merge their candidates globally.
+        SortDescription order{{1, 1, 1}}; // ord ASC
+        if (break_ties)
+            order.emplace_back(0, -1, -1); // c0 DESC
+        sortBlock(candidates, order, topk);
+        const auto & actual = candidates.getColumnsWithTypeAndName();
+
+        // The filters leave 1, 6 and 20 rows in the three streams.
+        auto stats = getMultiStageRuntimeStats(enabled);
+        ASSERT_EQ(stats->finished_streams.load(), 3);
+        ASSERT_EQ(stats->running_topn_input_rows.load(), 27);
+        ASSERT_EQ(stats->topn_heap_size_sum.load(), 1 + 2 * topk);
+        ASSERT_GT(stats->running_topn_filtered_rows.load(), 0);
+        ASSERT_COLUMN_EQ(toVec<Int64>({0, 0, 0, 1, 1}), actual.at(1));
+        // With no tie-breaker the chosen payloads may depend on stream scheduling.
+        if (break_ties)
+            ASSERT_COLUMNS_EQ_R(expected, actual);
+        else
+            ASSERT_COLUMN_EQ(expected.at(1), actual.at(1));
+    }
 }
 CATCH
 
