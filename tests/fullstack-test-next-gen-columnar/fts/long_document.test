@@ -1,0 +1,99 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FTS-DML-017. Surround 5,000 copies of a word with distinct tokens.
+# Compare the full body's length and checksum without printing 31 KB per hit.
+mysql> drop table if exists test.fts_ci_long;
+mysql> create table test.fts_ci_long (id int primary key, title text, body longtext);
+mysql> alter table test.fts_ci_long set tiflash replica 1;
+func> wait_table test fts_ci_long
+mysql> alter table test.fts_ci_long add fulltext index ft(title,body);
+func> wait_table test fts_ci_long
+
+mysql> insert into test.fts_ci_long values (2,'stable','controlword'),(3,null,null);
+mysql> insert into test.fts_ci_long (id,title,body) with recursive seq(n) as (select 1 union all select n+1 from seq where n<100) select 1,'uniquehead',
+    concat('startword ',group_concat(if(n<=49,concat('rowfiveword',n),null) order by n separator ' '),
+    ' ',repeat('mysql ',5000),group_concat(n+1000 order by n separator ' '),' endword') from seq;
+
+for> term uniquehead startword rowfiveword49 mysql 1001 1050 1100 endword
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,title,length(body) as bytes,crc32(body) as checksum from test.fts_ci_long where fts_match_word('{term}',title,body);
+id	title	bytes	checksum
+1	uniquehead	31194	156424514
+endfor>
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_long where fts_match_word('1101',title,body);
+hits
+0
+
+# Reuse a prepared search across a committed rewrite of both indexed columns.
+mysql> set session tidb_isolation_read_engines='tikv,tiflash';
+    prepare find_doc from 'select count(*) as hits from test.fts_ci_long where fts_match_word(''mysql'',title,body)';
+    execute find_doc;
+    update test.fts_ci_long set title='replacement',body='changedword' where id=1;
+    execute find_doc;
+    deallocate prepare find_doc;
+hits
+1
+hits
+0
+
+for> term uniquehead rowfiveword49 1001 1100 endword
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_long where fts_match_word('{term}',title,body);
+hits
+0
+endfor>
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,title,body from test.fts_ci_long where fts_match_word('changedword',title,body);
+id	title	body
+1	replacement	changedword
+
+# Backfill the same long document under a new handle, alongside the rewrite.
+mysql> alter table test.fts_ci_long drop index ft;
+mysql> insert into test.fts_ci_long (id,title,body) with recursive seq(n) as (select 1 union all select n+1 from seq where n<100) select 4,'rebuilt',
+    concat('startword ',group_concat(if(n<=49,concat('rowfiveword',n),null) order by n separator ' '),
+    ' ',repeat('mysql ',5000),group_concat(n+1000 order by n separator ' '),' endword') from seq;
+mysql> alter table test.fts_ci_long add fulltext index ft(title,body);
+func> wait_table test fts_ci_long
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,title,length(body) as bytes,crc32(body) as checksum from test.fts_ci_long where fts_match_word('mysql',title,body);
+    select id,title,body from test.fts_ci_long where fts_match_word('changedword',title,body);
+    select count(*) as hits from test.fts_ci_long where fts_match_word('uniquehead',title,body);
+id	title	bytes	checksum
+4	rebuilt	31194	156424514
+id	title	body
+1	replacement	changedword
+hits
+0
+
+mysql> update test.fts_ci_long set title=null,body=null where id=1;
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_long where fts_match_word('changedword',title,body);
+    select id from test.fts_ci_long where title is null and body is null order by id;
+hits
+0
+id
+1
+3
+
+mysql> delete from test.fts_ci_long where id=4;
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_long where fts_match_word('mysql',title,body);
+    select id,title,body from test.fts_ci_long where fts_match_word('controlword',title,body);
+hits
+0
+id	title	body
+2	stable	controlword
+mysql> drop table test.fts_ci_long;

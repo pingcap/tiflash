@@ -1,0 +1,63 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# DML-016 and DML-006/008. Pin both connections while the writer modifies
+# the shared posting list and the reader checks committed or RR snapshots.
+mysql> drop table if exists test.fts_ci_txn;
+mysql> create table test.fts_ci_txn (id int primary key, body text, payload int, fulltext index ft(body));
+func> wait_table test fts_ci_txn
+mysql> insert into test.fts_ci_txn values (2,'stable token',200);
+func> fts_session visibility
+mysql> drop table test.fts_ci_txn;
+
+# TiDB #68703. Keep duplicate hits across UNION ALL branches and apply the
+# original LIKE filters before pagination in a pessimistic RC transaction.
+mysql> drop table if exists test.fts_ci_rc;
+mysql> create table test.fts_ci_rc (id int primary key, tenant int, kind int, label text, email text, site text,
+    fulltext index ft_email(email), fulltext index ft_site(site), fulltext index ft_label(label));
+func> wait_table test fts_ci_rc
+mysql> insert into test.fts_ci_rc values
+    (1,1,7,'bravo','pam@example.test','none'), (2,1,7,'alpha','none','www.wayne.test'),
+    (3,1,7,'charlie','pam@example.test','www.wayne.test'), (4,1,7,'other','pam@other.test','www.wayne.net'),
+    (5,2,7,'tenant','pam@example.test','www.wayne.test'), (6,1,8,'urgent ticket','none','none'),
+    (7,1,8,'urgent review','none','none'), (8,2,8,'urgent ticket','none','none'), (9,1,7,'urgent ticket','none','none');
+
+mysql> set session sql_mode='', session tidb_isolation_read_engines='tikv,tiflash,tidb',
+    session tx_isolation='READ-COMMITTED', session tidb_txn_mode='pessimistic';
+    begin;
+    select lower(@@tidb_txn_mode) as mode, @@tx_isolation as iso;
+    select id,tenant,label from (
+    (select id,tenant,label from test.fts_ci_rc where tenant=1 and kind=7 and fts_match_word('pam',email) and email like '%pam@example.test%' order by label)
+    union all
+    (select id,tenant,label from test.fts_ci_rc where tenant=1 and kind=7 and fts_match_word('wayne',site) and site like '%www.wayne.test%' order by label)
+    ) hits order by label,id limit 1000 offset 0;
+    select id,label from test.fts_ci_rc where tenant=1 and kind=8 and fts_match_word('urgent',label) and label like '%urgent ticket%' order by label,id limit 1000 offset 0;
+    insert into test.fts_ci_rc values (10,1,8,'urgent ticket','none','none');
+    select label from test.fts_ci_rc where id=10;
+    rollback;
+    select id from test.fts_ci_rc where tenant=1 and kind=8 and fts_match_word('urgent',label) and label like '%urgent ticket%' order by id;
+mode	iso
+pessimistic	READ-COMMITTED
+id	tenant	label
+2	1	alpha
+1	1	bravo
+3	1	charlie
+3	1	charlie
+id	label
+6	urgent ticket
+label
+urgent ticket
+id
+6
+mysql> drop table test.fts_ci_rc;

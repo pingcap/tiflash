@@ -32,14 +32,15 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from urllib.request import urlopen
 
 
-def mysql(query):
+def mysql(query, timeout=10):
     # run-test.py appends the suite's mysql command (ending in -e) to each func>.
     command = shlex.split(sys.argv[-1])
     # Use the same timezone for TIMESTAMP handles as the backfill fixture.
-    output = subprocess.check_output(command + ["set time_zone='+00:00'; " + query], timeout=10, encoding="utf-8")
+    output = subprocess.check_output(command + ["set time_zone='+00:00'; " + query], timeout=timeout, encoding="utf-8")
     return [line.split("\t") for line in output.splitlines()[1:]]
 
 
@@ -248,18 +249,25 @@ def main(action, *args):
         sys.exit(f"Unknown FTS action: {action}")
 
 
-if __name__ == "__main__":
-    action, *args = sys.argv[1:-1]
+@contextmanager
+def fts_state_lock(*, restore=False):
     lock_path = os.environ.get("FTS_STATE_LOCK")
     if not lock_path:
+        yield
+        return
+
+    # Wait for any active helper before restoring the switch. Unlinking under
+    # the lock also stops a late helper that already opened the file.
+    with open(lock_path, "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.fstat(lock.fileno()).st_nlink == 0:
+            sys.exit("FTS test already finished")
+        if restore:
+            os.unlink(lock_path)
+        yield
+
+
+if __name__ == "__main__":
+    action, *args = sys.argv[1:-1]
+    with fts_state_lock(restore=action == "restore"):
         main(action, *args)
-    else:
-        # Wait for any active helper before restoring the switch. Unlinking under
-        # the lock also stops a late helper that already opened the file.
-        with open(lock_path, "r+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if os.fstat(lock.fileno()).st_nlink == 0:
-                sys.exit("FTS test already finished")
-            if action == "restore":
-                os.unlink(lock_path)
-            main(action, *args)

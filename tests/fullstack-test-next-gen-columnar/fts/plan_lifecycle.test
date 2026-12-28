@@ -1,0 +1,82 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# PLAN-023. The binding should switch to the covering composite index
+# for this session only. Check both the chosen index and binding status.
+mysql> drop table if exists test.fts_ci_binding;
+mysql> create table test.fts_ci_binding (id int primary key, body text, title text,
+    fulltext index ft_body(body), fulltext index ft_combo(body,title));
+func> wait_table test fts_ci_binding
+mysql> insert into test.fts_ci_binding values (1,'needle','other'),(2,'other','needle');
+
+mysql> use test;
+    set session tidb_isolation_read_engines='tiflash', session tidb_enforce_mpp=1, session tidb_use_plan_baselines=1;
+    explain format='tidb_json' select id from fts_ci_binding where fts_match_word('needle',body);
+    select id from fts_ci_binding where fts_match_word('needle',body);
+    select @@last_plan_from_binding as bound;
+    create session binding for select id from fts_ci_binding where fts_match_word('needle',body)
+    using select /*+ USE_INDEX(fts_ci_binding, ft_combo) */ id from fts_ci_binding where fts_match_word('needle',body);
+    explain format='tidb_json' select id from fts_ci_binding where fts_match_word('needle',body);
+    select id from fts_ci_binding where fts_match_word('needle',body);
+    select @@last_plan_from_binding as bound;
+    drop session binding for select id from fts_ci_binding where fts_match_word('needle',body);
+    explain format='tidb_json' select id from fts_ci_binding where fts_match_word('needle',body);
+    select id from fts_ci_binding where fts_match_word('needle',body);
+    select @@last_plan_from_binding as bound;
+TiDB_JSON
+{#REGEXP}^.*index:ft_body\b.*ftsIndex:.*
+id
+1
+bound
+0
+TiDB_JSON
+{#REGEXP}^.*index:ft_combo\b.*ftsIndex:.*
+id
+1
+bound
+1
+TiDB_JSON
+{#REGEXP}^.*index:ft_body\b.*ftsIndex:.*
+id
+1
+bound
+0
+mysql> drop table test.fts_ci_binding;
+
+# PLAN-024. A missing index error must not destroy the prepared statement.
+mysql> drop table if exists test.fts_ci_reprepare;
+mysql> create table test.fts_ci_reprepare (id int primary key, tenant int, body text, fulltext index ft(body));
+func> wait_table test fts_ci_reprepare
+mysql> insert into test.fts_ci_reprepare values (1,7,'needle'), (2,7,'other'), (3,8,'needle');
+func> fts_session reprepare
+mysql> drop table test.fts_ci_reprepare;
+
+# PLAN-020. Include both copies on the lower bound, exclude the upper bound
+# and a matching document that fails the non-indexed visibility filter.
+mysql> drop table if exists test.fts_ci_dates;
+mysql> create table test.fts_ci_dates (id int primary key, created datetime, visible int, body text, fulltext index ft_body(body));
+func> wait_table test fts_ci_dates
+mysql> insert into test.fts_ci_dates values
+    (1,'2024-12-31 23:59:59',1,'needle'), (2,'2025-01-01',1,'needle'), (3,'2025-01-31 23:59:59',1,'needle'),
+    (4,'2025-02-01',1,'needle'), (5,'2025-01-12',0,'needle'), (6,'2025-01-12',1,'other'), (7,'2025-01-01',1,'needle');
+mysql> set session tidb_isolation_read_engines='tikv,tiflash', session tidb_enforce_mpp=1;
+    explain analyze format='tidb_json' select id from test.fts_ci_dates force index(ft_body) where fts_match_word('needle',body) and created>='2025-01-01' and created<'2025-02-01' and visible=1 order by id;
+    select id from test.fts_ci_dates force index(ft_body) where fts_match_word('needle',body) and created>='2025-01-01' and created<'2025-02-01' and visible=1 order by id;
+TiDB_JSON
+{#REGEXP}^(?=.*mpp\[tiflash\])(?=.*columnar_scan:).*ftsIndex:.*
+id
+2
+3
+7
+mysql> drop table test.fts_ci_dates;
