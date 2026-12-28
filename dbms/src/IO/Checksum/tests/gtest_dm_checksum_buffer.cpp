@@ -108,6 +108,22 @@ TEST(ChecksumBuffer, BatchIndependentFrames)
 
         size_t writes = 0;
     };
+
+    class CountingBuffer final : public WriteBufferFromWritableFile
+    {
+    public:
+        using WriteBufferFromWritableFile::WriteBufferFromWritableFile;
+        size_t flushes = 0;
+
+    protected:
+        void nextImpl() override
+        {
+            // A single flush may retry write() after a short write or EINTR.
+            WriteBufferFromWritableFile::nextImpl();
+            ++flushes;
+        }
+    };
+
     constexpr size_t frame_size = 64;
     constexpr size_t io_buffer_size = 4096;
     // Header, a directory spanning many frames, and one-byte all-NULL pack bitmaps.
@@ -121,10 +137,10 @@ TEST(ChecksumBuffer, BatchIndependentFrames)
         Poco::TemporaryFile reference_path;
         Poco::TemporaryFile batched_path;
         auto reference_file = std::make_shared<CountingFile>(reference_path.path(), true, -1, 0600);
-        auto batched_file = std::make_shared<CountingFile>(batched_path.path(), true, -1, 0600);
+        auto batched_file = std::make_shared<PosixWritableFile>(batched_path.path(), true, -1, 0600);
         auto reference_out = std::make_unique<WriteBufferFromWritableFile>(reference_file);
         auto reference = ChecksumWriteBufferBuilder::build(reference_out, algo, frame_size);
-        WriteBufferFromWritableFile batched(batched_file, io_buffer_size);
+        CountingBuffer batched(batched_file, io_buffer_size);
 
         for (const auto & segment : segments)
         {
@@ -135,7 +151,7 @@ TEST(ChecksumBuffer, BatchIndependentFrames)
         batched.next();
         ASSERT_EQ(batched.count(), reference->getMaterializedBytes());
         EXPECT_GE(reference_file->writes, segments.size());
-        EXPECT_EQ(batched_file->writes, (batched.count() + io_buffer_size - 1) / io_buffer_size);
+        EXPECT_EQ(batched.flushes, (batched.count() + io_buffer_size - 1) / io_buffer_size);
         auto contents = [](const String & path) {
             std::ifstream in(path, std::ios::binary);
             return String(std::istreambuf_iterator<char>(in), {});
