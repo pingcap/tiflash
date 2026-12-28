@@ -34,7 +34,7 @@ export -f fts_rank
 
 function fts_session()
 {
-	${PY} fullstack-test-next-gen-columnar/fts/sessions.py "$@"
+	${PY} -B fullstack-test-next-gen-columnar/fts/sessions.py "$@"
 }
 export -f fts_session
 
