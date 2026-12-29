@@ -1166,10 +1166,11 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     {
         // ParseTime calls GoTime before adding a second, even with ALLOW_INVALID_DATES.
         // Let the caller apply the statement policy to invalid dates and year overflow.
-        if (result.month == 0 || !result.isValid(false, false)
-            || (year == 9999 && month == 12 && day == 31 && hour == 23 && minute == 59 && second == 59))
+        if (result.month == 0 || !result.isValid(false, false))
             return {Field(), is_date};
-        result = MyDateTime(addSeconds(result.toPackedUInt(), 1));
+        result.carryFractionalSecond();
+        if (result.year > 9999)
+            return {Field(), is_date};
     }
 
     if (has_tz)
@@ -1457,6 +1458,29 @@ Field parseMyDuration(const String & str, int8_t fsp)
     duration = datetime.convertToMyDuration(fsp);
 
     return Field(duration.nanoSecond());
+}
+
+void MyDateTime::carryFractionalSecond()
+{
+    micro_second = 0;
+    if (++second < 60)
+        return;
+    second = 0;
+    if (++minute < 60)
+        return;
+    minute = 0;
+    if (++hour < 24)
+        return;
+    hour = 0;
+
+    // TiDB's GoTime treats year 0 as a leap year. fromDayNum maps it to the zero date.
+    if (++day <= getLastDay(year, month))
+        return;
+    day = 1;
+    if (++month <= 12)
+        return;
+    month = 1;
+    ++year;
 }
 
 MyDuration MyDateTime::convertToMyDuration(int fsp)

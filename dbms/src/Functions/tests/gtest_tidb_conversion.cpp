@@ -808,7 +808,8 @@ TEST_F(StrictCast, DateSkipsUnselectedErrors)
 TEST_F(StrictCast, ParseTimeWithCarry)
 {
     const String target = "Nullable(MyDateTime(0))";
-    for (const String text : {"2024-02-31 23:59:59.6", "2024-01-00 23:59:59.5", "9999-12-31 23:59:59.9"})
+    for (const String text :
+         {"0000-01-00 12:59:59.6", "2024-02-31 23:59:59.6", "2024-01-00 23:59:59.5", "9999-12-31 23:59:59.9"})
     {
         SCOPED_TRACE(text);
         const auto input = createColumn<String>({text});
@@ -828,6 +829,32 @@ TEST_F(StrictCast, ParseTimeWithCarry)
         EXPECT_THROW(cast(input, target), TiFlashException);
 }
 
+TEST_F(StrictCast, YearZeroFractionalCarry)
+{
+    const auto input = createDateTimeColumn(
+        {{{0, 1, 1, 23, 59, 59, 999999}},
+         {{0, 1, 31, 23, 59, 59, 600000}},
+         {{0, 2, 28, 23, 59, 59, 500000}},
+         {{0, 2, 29, 23, 59, 59, 999999}},
+         {{0, 12, 31, 23, 59, 59, 999999}}},
+        6);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn(
+            {{{0, 1, 2, 0, 0, 0, 0}},
+             {{0, 2, 1, 0, 0, 0, 0}},
+             {{0, 2, 29, 0, 0, 0, 0}},
+             {{0, 3, 1, 0, 0, 0, 0}},
+             {{1, 1, 1, 0, 0, 0, 0}}},
+            0),
+        cast(input, "Nullable(MyDateTime(0))"));
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Int64>>({102000000, 201000000, 229000000, 301000000, 10101000000}),
+        cast(input, "Nullable(Int64)"));
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<UInt64>>({102000000, 201000000, 229000000, 301000000, 10101000000}),
+        cast(input, "Nullable(UInt64)"));
+}
+
 TEST_F(StrictCast, TemporalRounding)
 {
     const auto input = createDateTimeColumn({{{2024, 2, 29, 23, 59, 59, 600000}}, {}}, 6);
@@ -841,6 +868,11 @@ TEST_F(StrictCast, TemporalRounding)
     ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({100000101000000}), cast(last, "Nullable(Int64)"));
     // TiDB can retain year 10000. TiFlash cannot safely format that DATETIME.
     EXPECT_THROW(cast(last, "Nullable(MyDateTime(0))"), TiFlashException);
+    // RoundFrac can advance the clock on a zero or partial date without normalizing the date.
+    const auto partial = createDateTimeColumn({{{0, 0, 0, 0, 0, 0, 600000}}, {{0, 1, 0, 12, 59, 59, 600000}}}, 6);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({{{0, 0, 0, 0, 0, 1, 0}}, {{0, 1, 0, 13, 0, 0, 0}}}, 0),
+        cast(partial, "Nullable(MyDateTime(0))"));
     const auto invalid = createDateTimeColumn({{{2024, 1, 0, 23, 59, 59, 600000}}}, 6);
     policy(loose_mode, loose_flags);
     EXPECT_THROW(cast(invalid, "Nullable(Int64)"), TiFlashException);

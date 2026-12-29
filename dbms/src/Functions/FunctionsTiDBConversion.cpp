@@ -126,19 +126,12 @@ MyDateTime roundTime(MyDateTime value, int fsp)
     }
 
     // TiDB can round the clock on a partial date, but cannot advance it to another day.
-    if (value.hour == 23 && value.minute == 59 && value.second == 59)
-    {
-        if (value.month == 0 || !value.isValid(false, false))
-            throw TiFlashException("Invalid date while rounding time", Errors::Types::WrongValue);
-        // TiDB's Time.RoundFrac can produce a five-digit year. The integer target can represent it.
-        if (value.year == 9999 && value.month == 12 && value.day == 31)
-            return MyDateTime(10000, 1, 1, 0, 0, 0, 0);
-    }
-    value.micro_second = 0;
-    if (value.toPackedUInt() == 0)
-        value.second = 1;
-    else
-        value = MyDateTime(addSeconds(value.toPackedUInt(), 1));
+    if (value.hour == 23 && value.minute == 59 && value.second == 59
+        && (value.month == 0 || !value.isValid(false, false)))
+        throw TiFlashException("Invalid date while rounding time", Errors::Types::WrongValue);
+
+    // As in TiDB's Time.RoundFrac, an integer target can represent the carry to year 10000.
+    value.carryFractionalSecond();
     return value;
 }
 

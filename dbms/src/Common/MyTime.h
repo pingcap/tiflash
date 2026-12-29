@@ -146,6 +146,9 @@ struct MyDateTime : public MyTimeBase
 
     String toString(int fsp) const;
 
+    /// Advance to the next whole second. The caller must validate the date before crossing midnight.
+    void carryFractionalSecond();
+
     MyDuration convertToMyDuration(int fsp);
 
     static MyDateTime getSystemDateTimeByTimezone(const TimezoneInfo &, UInt8 fsp);
