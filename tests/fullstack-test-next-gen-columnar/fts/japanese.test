@@ -131,7 +131,7 @@ func> fts_state resume
 
 mysql> drop table test.fts_ci_ja_lang, test.fts_ci_ja_stopw, test.fts_ci_ja_norm;
 
-# Exercise the word queries from pingcap/ticse#7326 across all three read paths.
+# Check Japanese token boundaries across all three read paths.
 mysql> drop table if exists test.fts_ci_ja_index, test.fts_ci_ja_query, test.fts_ci_ja_tokens;
 mysql> create table test.fts_ci_ja_index (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
 mysql> create table test.fts_ci_ja_query (id int primary key, body text, fulltext index ft(body) with parser japanese) default charset=utf8mb4 collate=utf8mb4_bin;
@@ -173,7 +173,7 @@ mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.ft
 id
 0
 
-# All FtsMatchWord cases from clara_fts/src/query/mod.rs, with the original document IDs.
+# Selected FtsMatchWord cases from clara_fts/src/query/mod.rs, with the original document IDs.
 mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_query where fts_match_word('東京。', body) order by id;
 id
 0
@@ -303,3 +303,42 @@ endfor>
 func> fts_state resume
 
 mysql> drop table test.fts_ci_ja_index, test.fts_ci_ja_query, test.fts_ci_ja_tokens;
+
+# Bind each query to the requested analyzer on the same column in a single index.
+mysql> drop table if exists test.fts_ci_ja_dual;
+mysql> create table test.fts_ci_ja_dual (id int primary key, body text,
+    fulltext index ft(body with (multilingual, japanese))) default charset=utf8mb4 collate=utf8mb4_bin;
+
+func> wait_table test fts_ci_ja_dual
+func> fts_state pause fts_ci_ja_dual
+mysql> insert into test.fts_ci_ja_dual values
+    (0,'東京都天気予報'), (1,'Tokyo weather forecast 東京です'), (2,'京都の観光ガイド');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_ja_dual "id=0" "body with parser multilingual" "body with parser japanese"
+
+# JAPANESE keeps 東京 as one token in both the query and the sentence containing kana.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_dual where fts_match_word('東京', body with parser japanese) order by id;
+id
+0
+1
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_dual where fts_match_word('東京', body with parser multilingual) order by id;
+id
+0
+
+# Only MULTILINGUAL finds 京都 inside the kanji-only text 東京都天気予報.
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_dual where fts_match_word('京都', body with parser japanese) order by id;
+id
+2
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select id from test.fts_ci_ja_dual where fts_match_word('京都', body with parser multilingual) order by id;
+id
+0
+2
+
+func> fts_state check {phase} fts_ci_ja_dual "id=0" "body with parser multilingual" "body with parser japanese"
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_ja_dual;
