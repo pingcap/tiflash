@@ -113,28 +113,6 @@ Number scanNumber(std::string_view value)
 }
 } // namespace
 
-MyDateTime roundTime(MyDateTime value, int fsp)
-{
-    if (!value.micro_second || fsp == 6)
-        return value;
-    const auto unit = pow10[6 - fsp];
-    const auto rounded = (value.micro_second + unit / 2) / unit * unit;
-    if (rounded < 1000000)
-    {
-        value.micro_second = rounded;
-        return value;
-    }
-
-    // TiDB can round the clock on a partial date, but cannot advance it to another day.
-    if (value.hour == 23 && value.minute == 59 && value.second == 59
-        && (value.month == 0 || !value.isValid(false, false)))
-        throw TiFlashException("Invalid date while rounding time", Errors::Types::WrongValue);
-
-    // As in TiDB's Time.RoundFrac, an integer target can represent the carry to year 10000.
-    value.carryFractionalSecond();
-    return value;
-}
-
 UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext & dag)
 {
     auto value = trimSpace({input.data, input.size});

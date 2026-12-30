@@ -24,7 +24,6 @@
 #include <fmt/core.h>
 
 #include <cctype>
-#include <charconv>
 #include <initializer_list>
 #include <vector>
 
@@ -59,18 +58,22 @@ int32_t adjustYear(int32_t year)
     return year;
 }
 
-// Match TiDB's scanTimeArgs. A partial numeric prefix such as the day in "2024-01-01x" is invalid.
 bool scanTimeArgs(const std::vector<String> & seps, std::initializer_list<int *> && list)
 {
-    size_t i = 0;
-    for (auto * ptr : list)
+    int i = 0;
+    try
     {
-        const auto & part = seps[i++];
-        const auto * const end = part.data() + part.size();
-        const auto [pos, err] = std::from_chars(part.data(), end, *ptr);
-        if (err != std::errc{} || pos != end)
-            return false;
+        for (auto * ptr : list)
+        {
+            *ptr = std::stoi(seps[i]);
+            i++;
+        }
     }
+    catch (std::exception & e)
+    {
+        return false;
+    }
+
     return true;
 }
 
@@ -114,7 +117,7 @@ std::vector<String> parseDateFormat(String format)
         if (isValidSeparator(format[i], seps.size()))
         {
             int previous_parts = seps.size();
-            seps.push_back(format.substr(start, i - start));
+            seps.push_back(format.substr(start, i));
             start = i + 1;
 
             for (size_t j = i + 1; j < format.length(); j++)
@@ -297,7 +300,7 @@ std::tuple<std::vector<String>, String, bool, String, String, String, String, bo
             //
         }
         truncated = (frac_end != format.length());
-        frac = format.substr(frac_idx + 1, frac_end - frac_idx - 1);
+        frac = format.substr(frac_idx + 1, frac_end);
         for (; frac_idx > 0 && isPunctuation(format[frac_idx - 1]); frac_idx--)
         {
             // in case of multiple separators, e.g. 2020-10-10 11:00:00..123456
@@ -649,7 +652,7 @@ UInt64 addSeconds(UInt64 t, Int64 delta)
 }
 
 // Return true if the time is invalid.
-inline bool getDatetime(const Int64 & num, MyDateTime & result, bool allowInvalidDate)
+inline bool getDatetime(const Int64 & num, MyDateTime & result)
 {
     UInt64 ymd = num / 1000000;
     UInt64 hms = num - ymd * 1000000;
@@ -668,13 +671,13 @@ inline bool getDatetime(const Int64 & num, MyDateTime & result, bool allowInvali
     {
         return true;
     }
-    return !result.isValid(true, allowInvalidDate);
+    return !result.isValid(true, false);
 }
 
 // Convert a integer number to DateTime and return true if the result is NULL.
 // If number is invalid(according to SQL_MODE), return NULL and handle the error with DAGContext.
 // This function may throw exception.
-bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate, bool allowInvalidDate)
+inline bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate)
 {
     MyDateTime datetime(0);
     if (number == 0)
@@ -690,7 +693,7 @@ bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate, boo
     // datetime type
     if (number >= 10000101000000)
     {
-        return getDatetime(number, result, allowInvalidDate);
+        return getDatetime(number, result);
     }
 
     // check MMDD
@@ -703,7 +706,7 @@ bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate, boo
     if (number <= 69 * 10000 + 1231)
     {
         number = (number + 20000000) * 1000000;
-        return getDatetime(number, result, allowInvalidDate);
+        return getDatetime(number, result);
     }
 
     if (number < 70 * 10000 + 101)
@@ -715,14 +718,14 @@ bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate, boo
     if (number <= 991231)
     {
         number = (number + 19000000) * 1000000;
-        return getDatetime(number, result, allowInvalidDate);
+        return getDatetime(number, result);
     }
 
     // check hour/min/second
     if (number <= 99991231)
     {
         number *= 1000000;
-        return getDatetime(number, result, allowInvalidDate);
+        return getDatetime(number, result);
     }
 
     // check MMDDHHMMSS
@@ -735,7 +738,7 @@ bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate, boo
     if (number <= 69 * 10000000000 + 1231235959)
     {
         number += 20000000000000;
-        return getDatetime(number, result, allowInvalidDate);
+        return getDatetime(number, result);
     }
 
     // check YYYYMMDDhhmmss
@@ -748,10 +751,10 @@ bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate, boo
     if (number <= 991231235959)
     {
         number += 19000000000000;
-        return getDatetime(number, result, allowInvalidDate);
+        return getDatetime(number, result);
     }
 
-    return getDatetime(number, result, allowInvalidDate);
+    return getDatetime(number, result);
 }
 
 // returns frac, overflow, matched. eg., "999" fsp=2 will overflow.
@@ -815,9 +818,7 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     const String & str,
     int8_t fsp,
     CheckTimeFunc checkTimeFunc,
-    bool isFloat,
-    bool allowInvalidDate,
-    UInt8 * truncation_warnings)
+    bool isFloat)
 {
     Int32 year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, delta_hour = 0, delta_minute = 0;
 
@@ -825,9 +826,7 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
 
     bool hhmmss = false;
 
-    auto [seps, frac_str, has_tz, tz_sign, tz_hour, tz_sep, tz_minute, fraction_truncated] = splitDatetime(str);
-    if (truncation_warnings)
-        *truncation_warnings = fraction_truncated;
+    auto [seps, frac_str, has_tz, tz_sign, tz_hour, tz_sep, tz_minute, truncated_or_incorrect] = splitDatetime(str);
 
     // no_absorb tests if it can absorb FSP or TZ
     auto no_absorb = [](const std::vector<String> & s) {
@@ -879,11 +878,7 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
         if (isFloat)
         {
             MyDateTime date_time(0);
-            // Numbers outside the supported range must go through the caller's error policy.
-            Int64 number = 0;
-            const auto * const end = seps[0].data() + l;
-            const auto [pos, err] = std::from_chars(seps[0].data(), end, number);
-            if (err != std::errc{} || pos != end || numberToDateTime(number, date_time, true, allowInvalidDate))
+            if (numberToDateTime(std::stoll(seps[0]), date_time))
             {
                 return {Field(), is_date};
             }
@@ -900,7 +895,6 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
             }
             break;
         }
-        bool truncated_or_incorrect = false;
         switch (l)
         {
         case 14: // YYYYMMDDHHMMSS
@@ -1086,10 +1080,6 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
         {
             return {Field(), is_date};
         }
-        // TiDB reports the split warning again for compact formats that do not rescan
-        // the fractional digits as clock fields (YYMMDDH and the HHMMSS formats).
-        if (truncation_warnings && fraction_truncated && (l == 7 || hhmmss))
-            ++*truncation_warnings;
         break;
     }
     case 2:
@@ -1130,8 +1120,6 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     default:
     {
         // For case like `2020-05-28 23:59:59 00:00:00`, the seps should be > 6, the reluctant parts should be truncated.
-        if (truncation_warnings)
-            ++*truncation_warnings;
         seps.resize(6);
         if (!scanTimeArgs(seps, {&year, &month, &day, &hour, &minute, &second}))
             return {Field(), is_date};
@@ -1174,13 +1162,9 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
 
     if (overflow)
     {
-        // ParseTime calls GoTime before adding a second, even with ALLOW_INVALID_DATES.
-        // Let the caller apply the statement policy to invalid dates and year overflow.
-        if (result.month == 0 || !result.isValid(false, false))
-            return {Field(), is_date};
-        result.carryFractionalSecond();
-        if (result.year > 9999)
-            return {Field(), is_date};
+        // fraction part overflow, add one second to result
+        MyDateTime tmp(addSeconds(result.toPackedUInt(), 1));
+        result = tmp;
     }
 
     if (has_tz)
@@ -1468,29 +1452,6 @@ Field parseMyDuration(const String & str, int8_t fsp)
     duration = datetime.convertToMyDuration(fsp);
 
     return Field(duration.nanoSecond());
-}
-
-void MyDateTime::carryFractionalSecond()
-{
-    micro_second = 0;
-    if (++second < 60)
-        return;
-    second = 0;
-    if (++minute < 60)
-        return;
-    minute = 0;
-    if (++hour < 24)
-        return;
-    hour = 0;
-
-    // TiDB's GoTime treats year 0 as a leap year. fromDayNum maps it to the zero date.
-    if (++day <= getLastDay(year, month))
-        return;
-    day = 1;
-    if (++month <= 12)
-        return;
-    month = 1;
-    ++year;
 }
 
 MyDuration MyDateTime::convertToMyDuration(int fsp)
@@ -1854,7 +1815,7 @@ bool MyTimeBase::isValid(bool allow_zero_in_date, bool allow_invalid_date) const
         static auto is_leap_year = [](UInt16 _year) {
             return ((_year % 4 == 0) && (_year % 100 != 0)) || (_year % 400 == 0);
         };
-        if (month == 0)
+        if (allow_zero_in_date && month == 0)
         {
             max_day = 31;
         }
