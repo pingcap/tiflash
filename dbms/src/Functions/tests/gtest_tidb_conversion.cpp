@@ -491,6 +491,31 @@ TEST_F(StrictCast, RealTextBeforePartialSum)
     }
 }
 
+TEST_F(StrictCast, RealPrefixWithBinaryPadding)
+{
+    // BINARY(4) stores '2e+' as 0x32652B00. NUL ends the scan at the last complete number.
+    const auto padded = createColumn<String>(
+        {String("2e+\0", 4), String("-3E-\0", 5), String("4e\0\0", 4), String("5e+\0x", 5), String("6e+1\0", 5)});
+    const auto expected = createColumn<Float64>({2, -3, 4, 5, 60});
+    ASSERT_COLUMN_EQ(expected, cast(padded, "Float64"));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+
+    // NUL cannot rescue an invalid suffix or an input with no digits.
+    const String invalid("2e+x\0", 5);
+    EXPECT_THROW(cast(createColumn<String>({invalid}), "Float64"), TiFlashException);
+    EXPECT_THROW(cast(createColumn<String>({String("\0", 1)}), "Float64"), TiFlashException);
+    for (UInt64 flags : {loose_flags, TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING})
+    {
+        policy(flags == loose_flags ? loose_mode : strict_mode, flags);
+        ASSERT_COLUMN_EQ(expected, cast(padded, "Float64"));
+        EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+        ASSERT_COLUMN_EQ(
+            createColumn<Float64>({2, 2, 0}),
+            cast(createColumn<String>({"2e+", invalid, String("\0", 1)}), "Float64"));
+        EXPECT_EQ(getDAGContext().getWarningCount(), 3);
+    }
+}
+
 TEST_F(StrictCast, CastMetadata)
 {
     auto input = createColumn<String>({"-1"}, "input");
@@ -578,6 +603,72 @@ TEST_F(StrictCast, UnionUnsignedBigIntDisplayWidth)
     step.actions->execute(block);
     ASSERT_COLUMN_EQ(input, block.getByName(name));
     EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+}
+
+TEST_F(StrictCast, DecimalExponent)
+{
+    const auto meta = std::make_tuple(4, 1);
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(meta, {"100.0", "0.0", "0.1", "100.0"}),
+        cast(createColumn<String>({"1e 2", "1e -2", "1E\t-1", "1e　+2"}), "Decimal(4,1)"));
+    EXPECT_THROW(cast(createColumn<String>({"1e 2"}), "Float64"), TiFlashException);
+    for (const String text : {"1e + 2", "1e 2x", "1e18446744073709551615", "1e18446744073709551616"})
+    {
+        SCOPED_TRACE(text);
+        EXPECT_THROW(cast(createColumn<String>({text}), "Decimal(4,1)"), TiFlashException);
+    }
+
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(createColumn<Float64>({1}), cast(createColumn<String>({"1e 2"}), "Float64"));
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(meta, {"1.0", "100.0", "-999.9", "999.9", "999.9", "0.0", "0.0"}),
+        cast(
+            createColumn<String>(
+                {"1e + 2",
+                 "1e 2x",
+                 "-1e9223372036854775807",
+                 "-1e9223372036854775808",
+                 "1e18446744073709551615",
+                 "1e18446744073709551616",
+                 "1e-999999999999999999999"}),
+            "Decimal(4,1)"));
+}
+
+TEST_F(StrictCast, DecimalShiftRounding)
+{
+    const auto nines = String(70, '9');
+    const auto shifted = ".114" + nines + "5e1";
+    EXPECT_THROW(cast(createColumn<String>({shifted}), "Decimal(4,1)"), TiFlashException);
+    policy(loose_mode, loose_flags);
+    // A leading zero consumes one word, so FromString truncates the tail before Shift can round it.
+    ASSERT_COLUMN_EQ(
+        createColumn<Decimal32>(std::make_tuple(4, 1), {"1.2", "-1.2", "1.1", "1.1", "1.1", "1.1"}),
+        cast(
+            createColumn<String>(
+                {shifted,
+                 "-" + shifted,
+                 "0" + shifted,
+                 "1.14" + nines + "5",
+                 ".114" + nines + "4e1",
+                 ".114" + String(69, '9') + "5e1"}),
+            "Decimal(4,1)"));
+}
+
+TEST_F(StrictCast, DecimalShiftFullCarry)
+{
+    const auto carry = "." + String(73, '9') + "5e1";
+    const auto carry_with_space = "." + String(82, '9') + "e 1";
+    EXPECT_THROW(cast(createColumn<String>({carry}), "Decimal(4,1)"), TiFlashException);
+    EXPECT_THROW(cast(createColumn<String>({carry_with_space}), "Decimal(4,1)"), TiFlashException);
+
+    // TiDB's Shift can stop before applying the exponent when the carry fills a new word.
+    // TiFlash keeps the exponent and rounds the shifted value to the target scale.
+    const auto input = createColumn<String>({carry, "-" + carry, carry_with_space});
+    const auto expected = createColumn<Decimal32>(std::make_tuple(4, 1), {"10.0", "-10.0", "10.0"});
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(expected, cast(input, "Decimal(4,1)"));
+    policy(strict_mode, TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING);
+    ASSERT_COLUMN_EQ(expected, cast(input, "Decimal(4,1)"));
 }
 
 TEST_F(StrictCast, DecimalWordLimit)

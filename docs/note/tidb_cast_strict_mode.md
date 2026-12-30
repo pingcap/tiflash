@@ -32,7 +32,40 @@ must also skip conversions on unselected rows. The planner conservatively treats
 ordinary CASTs as potentially throwing under the strict truncation policy.
 This can add filtering work for partially selected blocks.
 
-## Known difference in decimal scale
+## String to DOUBLE
+
+TiFlash follows TiDB's [`getValidFloatPrefix`](https://github.com/pingcap/tidb/blob/edfca069d099534fdbc03c8dd6215d2a41fd5d28/pkg/types/convert.go#L702-L758).
+When the scanner reaches NUL, it keeps the last complete numeric prefix.
+For example, `BINARY(4)` pads `'2e+'` to `0x32652B00`, which casts to `2` without
+a warning. An unpadded `'2e+'` or an invalid character before NUL triggers
+truncation and fails a strict INSERT.
+
+## Decimal exponents
+
+When casting strings to DECIMAL, TiFlash follows TiDB's
+[`strToInt`](https://github.com/pingcap/tidb/blob/edfca069d099534fdbc03c8dd6215d2a41fd5d28/pkg/types/helper.go#L132-L189)
+for the exponent. For example, `'1e 2'` casts to `100.0` as `DECIMAL(4,1)`
+and to `1` as DOUBLE in a SELECT. When an exponent shift exceeds TiDB's
+internal precision, TiFlash accounts for the carry from the first rounding
+step before rounding to the target scale.
+
+### Known difference when the carry reaches the leading digit
+
+If a carry requires another word in a full decimal buffer, TiDB's
+[`Shift`](https://github.com/pingcap/tidb/blob/edfca069d099534fdbc03c8dd6215d2a41fd5d28/pkg/types/mydecimal.go#L589-L596)
+can return early when [`Round` reports truncation](https://github.com/pingcap/tidb/blob/edfca069d099534fdbc03c8dd6215d2a41fd5d28/pkg/types/mydecimal.go#L932-L961).
+TiFlash keeps the exponent in this case.
+
+```sql
+SELECT CAST(CONCAT('.', REPEAT('9', 73), '5e1') AS DECIMAL(4,1));
+```
+
+The exact value is just below 10. TiFlash rounds it to `10.0`. TiDB at
+`edfca069d099` returns `1.0` before applying the exponent. Both engines reject
+this input on a strict INSERT. The difference can affect SELECT, non-strict
+INSERT and INSERT IGNORE.
+
+### Known difference in decimal scale
 
 For the loose write below, both engines retain the low 81 digits and obtain
 the numeric value 4. TiDB's overflowing `MyDecimal` loses its fractional digits,
@@ -54,6 +87,9 @@ DROP TEMPORARY TABLE cast_result, cast_source;
 
 ## Verification
 
+`StrictCast.RealPrefixWithBinaryPadding` checks NUL handling and truncation.
+`StrictCast.DecimalExponent`, `StrictCast.DecimalShiftRounding` and
+`StrictCast.DecimalShiftFullCarry` cover exponent parsing and rounding.
 `StrictCast.DecimalWordLimit` covers the scale difference. Compare DOUBLE
 results numerically because the serializers can use different exponent formats.
 `StrictCast.CastMetadata` checks both UNION policies in one expression chain.
