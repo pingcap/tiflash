@@ -453,9 +453,14 @@ struct TiDBConvertToInteger
                 = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
             for (size_t i = 0; i < size; i++)
-                vec_to[i] = to_unsigned && in_union && static_cast<Int64>(vec_from[i]) < 0
-                    ? 0
-                    : static_cast<ToFieldType>(vec_from[i]);
+            {
+                if constexpr (to_unsigned && std::is_signed_v<FromFieldType>)
+                {
+                    if (in_union && vec_from[i] < 0)
+                        continue;
+                }
+                vec_to[i] = static_cast<ToFieldType>(vec_from[i]);
+            }
         }
         else if constexpr (std::is_floating_point_v<FromFieldType>)
         {
@@ -1844,6 +1849,11 @@ private:
             return createWrapperForDecimal<FromDataType, DataTypeDecimal256, return_nullable>(from_type, decimal_type);
 
         /// cast as real
+        if constexpr (std::is_same_v<FromDataType, DataTypeFloat32>)
+        {
+            if (checkDataType<DataTypeFloat32>(to_type.get()) && hasUnsignedFlag(tidb_tp))
+                return TiDBConvertToFloat<FromDataType, DataTypeFloat32, return_nullable, true>::execute;
+        }
         if (checkDataType<DataTypeFloat64>(to_type.get()))
             return [](Block & block,
                       const ColumnNumbers & arguments,
@@ -2007,13 +2017,13 @@ private:
 
     bool isIdentityCast(const DataTypePtr & from_type, const DataTypePtr & to_type) const
     {
-        // The physical type does not encode the UNION conversion to unsigned.
-        if (in_union && hasUnsignedFlag(tidb_tp))
-            return false;
         // todo should remove !from_type->isParametric(), because when a type equals to
         //  other type, its parameter should be the same
         DataTypePtr from_inner_type = removeNullable(from_type);
         DataTypePtr to_inner_type = removeNullable(to_type);
+        // Only floating-point types can hide a change of signedness here. Decimal types are parametric.
+        if (in_union && hasUnsignedFlag(tidb_tp) && to_inner_type->isFloatingPoint())
+            return false;
         return !(from_type->isNullable() ^ to_type->isNullable()) && from_inner_type->equals(*to_inner_type)
             && !from_inner_type->isParametric() && !from_inner_type->isString();
     }

@@ -534,6 +534,52 @@ TEST_F(StrictCast, UnionUnsigned)
         cast(createColumn<Nullable<Float64>>({-1, {}, 2}), "Nullable(Float64)", tp, true));
 }
 
+TEST_F(StrictCast, UnionUnsignedNullable)
+{
+    // MPP UNION ALL can add a CAST just to make the result nullable.
+    tipb::FieldType tp;
+    tp.set_flag(TiDB::ColumnFlagUnsigned);
+    const auto check = [&]<typename T>(T value) {
+        const auto expected = createColumn<Nullable<T>>({value});
+        SCOPED_TRACE(expected.type->getName());
+        ASSERT_COLUMN_EQ(expected, cast(createColumn<T>({value}), expected.type->getName(), tp, true));
+    };
+    check(MAX_UINT8);
+    check(MAX_UINT16);
+    check(MAX_UINT32);
+    check(MAX_UINT64);
+    check(Float32(1.5));
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<Float32>>({0, {}, 2}),
+        cast(createColumn<Nullable<Float32>>({-1, {}, 2}), "Nullable(Float32)", tp, true));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+}
+
+TEST_F(StrictCast, UnionUnsignedBigIntDisplayWidth)
+{
+    // MySQL preserves all 64 bits when combining BIGINT(19) UNSIGNED and BIGINT(20) UNSIGNED.
+    const auto input = createColumn<Nullable<UInt64>>({{}, UInt64(1) << 63, MAX_UINT64}, "input");
+    auto expr
+        = columnsToTiPBExpr("tidb_cast", {0, 1}, {input, createCastTypeConstColumn("Nullable(UInt64)")}, nullptr, "");
+    expr.set_sig(tipb::ScalarFuncSig::CastIntAsInt);
+    expr.mutable_children(0)->mutable_field_type()->set_flen(19);
+    expr.mutable_field_type()->set_flen(20);
+    tipb::InUnionMetadata metadata;
+    metadata.set_in_union(true);
+    expr.set_val(metadata.SerializeAsString());
+
+    Block block({input});
+    DAGExpressionAnalyzer analyzer(block, *context);
+    ExpressionActionsChain chain;
+    auto & step = analyzer.initAndGetLastStep(chain);
+    const auto name = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+    step.required_output = {name};
+    chain.finalize();
+    step.actions->execute(block);
+    ASSERT_COLUMN_EQ(input, block.getByName(name));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+}
+
 TEST_F(StrictCast, DecimalWordLimit)
 {
     // MyDecimal.FromString uses at most nine groups of nine digits before applying an exponent.

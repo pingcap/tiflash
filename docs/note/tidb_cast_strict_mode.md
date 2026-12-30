@@ -19,6 +19,12 @@ unsigned integer yields zero with `in_union` and the maximum unsigned integer
 without it. The analyzer distinguishes these expressions even when the input
 and output types match.
 
+An MPP UNION can add a CAST just to make a column nullable. TiFlash preserves
+unsigned integer values across changes in nullability or display width.
+For example, combining `BIGINT(19) UNSIGNED` and `BIGINT(20) UNSIGNED` preserves
+`18446744073709551615` in TiFlash and MySQL 8.0.46. TiDB at `edfca069d099`
+returns zero for that value when the width change triggers `CastIntAsInt`.
+
 When the target is nullable, the conversion skips NULL rows because their
 nested values can contain invalid text or overflowing numbers. A NULL input
 to a non-nullable target raises an error. Short-circuited AND and OR expressions
