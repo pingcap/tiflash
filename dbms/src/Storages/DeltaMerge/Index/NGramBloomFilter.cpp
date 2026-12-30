@@ -161,6 +161,8 @@ std::vector<UInt64> NGramBloomFilter::compilePattern(std::string_view pattern, c
 
     // Every emitted gram is necessary. Bound probe costs for large patterns
     // by taking a subset, while still validating the complete pattern.
+    // TODO: If repetitive prefixes hurt pruning in practice, consider counting
+    // only distinct gram hashes toward this limit.
     constexpr size_t max_probes = 256;
     std::vector<UInt64> grams;
     NGramWindow window(gram_size);
