@@ -816,7 +816,8 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     int8_t fsp,
     CheckTimeFunc checkTimeFunc,
     bool isFloat,
-    bool allowInvalidDate)
+    bool allowInvalidDate,
+    UInt8 * truncation_warnings)
 {
     Int32 year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, delta_hour = 0, delta_minute = 0;
 
@@ -824,7 +825,9 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
 
     bool hhmmss = false;
 
-    auto [seps, frac_str, has_tz, tz_sign, tz_hour, tz_sep, tz_minute, truncated_or_incorrect] = splitDatetime(str);
+    auto [seps, frac_str, has_tz, tz_sign, tz_hour, tz_sep, tz_minute, fraction_truncated] = splitDatetime(str);
+    if (truncation_warnings)
+        *truncation_warnings = fraction_truncated;
 
     // no_absorb tests if it can absorb FSP or TZ
     auto no_absorb = [](const std::vector<String> & s) {
@@ -897,6 +900,7 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
             }
             break;
         }
+        bool truncated_or_incorrect = false;
         switch (l)
         {
         case 14: // YYYYMMDDHHMMSS
@@ -1082,6 +1086,10 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
         {
             return {Field(), is_date};
         }
+        // TiDB reports the split warning again for compact formats that do not rescan
+        // the fractional digits as clock fields (YYMMDDH and the HHMMSS formats).
+        if (truncation_warnings && fraction_truncated && (l == 7 || hhmmss))
+            ++*truncation_warnings;
         break;
     }
     case 2:
@@ -1122,6 +1130,8 @@ std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     default:
     {
         // For case like `2020-05-28 23:59:59 00:00:00`, the seps should be > 6, the reluctant parts should be truncated.
+        if (truncation_warnings)
+            ++*truncation_warnings;
         seps.resize(6);
         if (!scanTimeArgs(seps, {&year, &month, &day, &hour, &minute, &second}))
             return {Field(), is_date};

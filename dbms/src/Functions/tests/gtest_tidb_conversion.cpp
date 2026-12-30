@@ -805,6 +805,59 @@ TEST_F(StrictCast, DateSkipsUnselectedErrors)
     ASSERT_FALSE(function->canThrow());
 }
 
+TEST_F(StrictCast, DateTimeTruncationWarnings)
+{
+    const String target = "Nullable(MyDateTime(3))";
+    const MyDateTime value(2024, 1, 2, 3, 4, 5, 123000);
+    for (UInt64 flags : {TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING, insert, loose_flags})
+    {
+        SCOPED_TRACE(flags);
+        policy(flags == loose_flags ? loose_mode : strict_mode, flags);
+        ASSERT_COLUMN_EQ(
+            createDateTimeColumn({value}, 3),
+            cast(createColumn<String>({"2024-01-02 03:04:05.123junk"}), target));
+        ASSERT_EQ(getDAGContext().getWarningCount(), 1);
+        std::vector<tipb::Error> warnings;
+        getDAGContext().consumeWarnings(warnings);
+        ASSERT_EQ(warnings.size(), 1);
+        EXPECT_EQ(warnings[0].code(), 1292);
+        EXPECT_EQ(warnings[0].msg(), "Truncated incorrect datetime value: '?'");
+    }
+
+    policy(strict_mode, insert);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({value, value, {}}, 3),
+        cast(
+            createColumn<Nullable<String>>({"2024-01-02 03:04:05.123456", "2024-01-02 03:04:05.123+00:00", {}}),
+            target));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+
+    const auto literal = cast(createConstColumn<String>(1, "2024-01-02 03:04:05.123junk"), target);
+    EXPECT_EQ((*literal.column)[0], Field(value.toPackedUInt()));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 1);
+
+    // TiDB reports truncation twice for a compact datetime with a fractional suffix.
+    policy(strict_mode, insert);
+    ASSERT_COLUMN_EQ(createDateTimeColumn({value}, 3), cast(createColumn<String>({"20240102030405.123junk"}), target));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 2);
+
+    // Extra clock fields and trailing text after the fraction are distinct truncations.
+    policy(strict_mode, insert);
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({value}, 3),
+        cast(createColumn<String>({"2024-01-02 03:04:05 06:07:08.123junk"}), target));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 2);
+
+    // An invalid date still follows the statement's error policy after the split warning.
+    const auto invalid = createColumn<String>({"2024-02-31 03:04:05.123junk"});
+    policy(strict_mode, insert);
+    EXPECT_THROW(cast(invalid, target), TiFlashException);
+    EXPECT_EQ(getDAGContext().getWarningCount(), 1);
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(createDateTimeColumn({{}}, 3), cast(invalid, target));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 2);
+}
+
 TEST_F(StrictCast, ParseTimeWithCarry)
 {
     const String target = "Nullable(MyDateTime(0))";

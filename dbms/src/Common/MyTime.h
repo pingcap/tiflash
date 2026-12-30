@@ -220,12 +220,14 @@ Field parseMyDateTimeFromFloat(
     const String & str,
     int8_t fsp = DefaultFsp,
     CheckTimeFunc checkTimeFunc = DefaultCheckTimeFunc);
+/// Report TiDB's truncation warnings separately from the value, even if parsing later fails.
 std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     const String & str,
     int8_t fsp = DefaultFsp,
     CheckTimeFunc checkTimeFunc = DefaultCheckTimeFunc,
     bool isFloat = DefaultIsFloat,
-    bool allowInvalidDate = false);
+    bool allowInvalidDate = false,
+    UInt8 * truncation_warnings = nullptr);
 
 Field parseMyDuration(const String & str, int8_t fsp = DefaultFsp);
 

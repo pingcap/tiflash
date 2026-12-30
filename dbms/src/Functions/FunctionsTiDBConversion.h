@@ -1144,8 +1144,17 @@ public:
                     text = buffer.str();
                 }
 
-                auto parsed
-                    = parseMyDateTimeAndJudgeIsDate(text, to_fsp, check_range, !from_string, allow_invalid_date).first;
+                UInt8 truncation_warnings = 0;
+                const auto [parsed, is_date] = parseMyDateTimeAndJudgeIsDate(
+                    text,
+                    to_fsp,
+                    check_range,
+                    !from_string,
+                    allow_invalid_date,
+                    &truncation_warnings);
+                // TiDB's parseDatetime appends ErrTruncatedWrongValue even for strict writes.
+                for (UInt8 warning = 0; warning < truncation_warnings; ++warning)
+                    dag.appendWarning("Truncated incorrect datetime value: '?'", 1292);
                 // Only builtinCastStringAsTimeSig applies NO_ZERO_DATE to the all-zero result.
                 if (parsed.isNull()
                     || (from_string && parsed.safeGet<UInt64>() == 0 && dag.hasSQLMode(TiDBSQLMode::NO_ZERO_DATE)))
