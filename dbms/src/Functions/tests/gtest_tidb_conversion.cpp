@@ -25,6 +25,7 @@
 #include <Functions/FunctionsTiDBConversion.h>
 #include <TestUtils/ColumnsToTiPBExpr.h>
 #include <TestUtils/FunctionTestUtils.h>
+#include <TiDB/Collation/Collator.h>
 #include <common/logger_useful.h>
 #include <common/types.h>
 #include <gtest/gtest.h>
@@ -603,6 +604,67 @@ TEST_F(StrictCast, UnionUnsignedBigIntDisplayWidth)
     step.actions->execute(block);
     ASSERT_COLUMN_EQ(input, block.getByName(name));
     EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+}
+
+TEST_F(StrictCast, RealCastScaleInSameProjection)
+{
+    const auto input = createColumn<String>({"1.26"}, "s");
+    Block block({input});
+    DAGExpressionAnalyzer analyzer(block, *context);
+    ExpressionActionsChain chain;
+    auto & step = analyzer.initAndGetLastStep(chain);
+    auto expr
+        = columnsToTiPBExpr("tidb_cast", {0, 1}, {input, createCastTypeConstColumn("Nullable(Float64)")}, nullptr, "");
+    expr.set_sig(tipb::ScalarFuncSig::CastStringAsReal);
+    auto * target = expr.mutable_field_type();
+    target->set_flen(4);
+    target->set_decimal(1);
+    const auto tenths = analyzer.getActions(expr, step.actions);
+    target->set_decimal(2);
+    const auto hundredths = analyzer.getActions(expr, step.actions);
+    ASSERT_NE(tenths, hundredths);
+    ASSERT_EQ(hundredths, analyzer.getActions(expr, step.actions));
+    step.required_output = {tenths, hundredths};
+    chain.finalize();
+    step.actions->execute(block);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Float64>>({1.3}), block.getByName(tenths));
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Float64>>({1.26}), block.getByName(hundredths));
+
+    // Only DOUBLE(4,2) overflows for this input.
+    Block overflow({createColumn<String>({"100"}, "s")});
+    EXPECT_THROW(step.actions->execute(overflow), TiFlashException);
+}
+
+TEST_F(StrictCast, StringCastCharsetInSameProjection)
+{
+    policy(strict_mode, TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING);
+    const auto input = createColumn<String>({"飞"}, "s");
+    Block block({input});
+    DAGExpressionAnalyzer analyzer(block, *context);
+    ExpressionActionsChain chain;
+    auto & step = analyzer.initAndGetLastStep(chain);
+    auto expr = columnsToTiPBExpr(
+        "tidb_cast",
+        {0, 1},
+        {input, createCastTypeConstColumn(DataTypeString::getNullableDefaultName())},
+        nullptr,
+        "");
+    expr.set_sig(tipb::ScalarFuncSig::CastStringAsString);
+    auto * target = expr.mutable_field_type();
+    target->set_tp(TiDB::TypeVarString);
+    target->set_flen(1);
+    target->set_charset("utf8mb4");
+    target->set_collate(-TiDB::ITiDBCollator::UTF8MB4_BIN);
+    const auto utf8 = analyzer.getActions(expr, step.actions);
+    target->set_charset("binary");
+    target->set_collate(-TiDB::ITiDBCollator::BINARY);
+    const auto binary = analyzer.getActions(expr, step.actions);
+    ASSERT_NE(utf8, binary);
+    step.required_output = {utf8, binary};
+    chain.finalize();
+    step.actions->execute(block);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"飞"}), block.getByName(utf8));
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"\xE9"}), block.getByName(binary));
 }
 
 TEST_F(StrictCast, DecimalExponent)

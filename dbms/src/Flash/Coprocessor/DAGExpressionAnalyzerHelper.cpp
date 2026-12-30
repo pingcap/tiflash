@@ -28,6 +28,8 @@
 #include <TiDB/Decode/TypeMapping.h>
 #include <tipb/metadata.pb.h>
 
+#include <iterator>
+
 namespace DB
 {
 namespace
@@ -257,8 +259,18 @@ String DAGExpressionAnalyzerHelper::buildCastFunctionInternal(
 {
     static const String tidb_cast_name = "tidb_cast";
 
-    String result_name
-        = genFuncString(in_union ? "tidb_cast_in_union" : tidb_cast_name, argument_names, {nullptr}, {&field_type});
+    // The TiFlash type name loses the scale of DOUBLE and the charset and padding rules of string casts.
+    // Keep an omitted length or scale distinct from an explicit zero.
+    String result_name = genFuncString(in_union ? "tidb_cast_in_union" : tidb_cast_name, argument_names, {nullptr});
+    fmt::format_to(
+        std::back_inserter(result_name),
+        "{}|{}|{}|{}|{}|{}",
+        field_type.tp(),
+        field_type.flag(),
+        field_type.has_flen() ? std::to_string(field_type.flen()) : "",
+        field_type.has_decimal() ? std::to_string(field_type.decimal()) : "",
+        field_type.collate(),
+        field_type.charset());
     if (actions->getSampleBlock().has(result_name))
         return result_name;
 
