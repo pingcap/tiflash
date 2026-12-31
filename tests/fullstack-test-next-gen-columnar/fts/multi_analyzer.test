@@ -23,7 +23,7 @@ func> wait_table test fts_ci_files
 func> fts_state pause fts_ci_files
 mysql> insert into test.fts_ci_files values
     (1,'parser','compiler','/src/parser/a.go','go'),
-    (2,'parser','compiler','/src2/b.rs','rs'),
+    (2,'parser','mpiler','/src2/b.rs','rs'),
     (3,'parser','notes','/src/c.txt','txt'),
     (4,'other','compiler','/src/d.go','go');
 
@@ -88,6 +88,49 @@ not_path	1	1
 not_path	3	1
 path	1	1
 path	3	1
+
+# A partial component narrows the search to /src/. The SQL filter
+# still has to eliminate id 1 before taking the first match.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and path like '/src/c%' order by fts_match_word('parser',title) desc limit 1;
+    select id from test.fts_ci_files where fts_match_word('parser',title) and path like '/src/c%' order by fts_match_word('parser',title) desc limit 1;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection).*ftsIndex:(?!top[0-9]).*filter\([^()]*\.path\).*_FTS_SCORE.*
+id
+3
+
+# Only id 2 starts with mpil. Only id 3 matches the other OR branch.
+# The OR can use a prefilter only if both branches supply a necessary condition.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or path like '/src/c%');
+    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or path like '/src/c%') order by id;
+    explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or id=3);
+    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or id=3) order by id;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection).*ftsIndex:.*\.body\b.*\bOR\b.*\.path\b.*
+id
+2
+3
+TiDB_JSON
+{#REGEXP}^(?=.*Selection).*ftsIndex:[^ ()]+ IN [^ ]*\.title\b(?!.*\.body\b).*
+id
+2
+3
+
+# Complementing the NGRAM prefilter would also drop id 1, which contains mpil in the middle.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_files where fts_match_word('parser',title) and body not like 'mpil%' order by id;
+    select id from test.fts_ci_files where fts_match_word('parser',title) and body ilike '%PIL%' order by id;
+    select id from test.fts_ci_files where fts_match_word('parser',title) and body like '%pi%' order by id;
+id
+1
+3
+id
+1
+2
+id
+1
+2
 
 func> fts_state check {phase} fts_ci_files "id=1" title "body with parser ngram"
 endfor>
