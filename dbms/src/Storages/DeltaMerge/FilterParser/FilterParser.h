@@ -41,7 +41,8 @@ public:
         const DAGQueryInfo & dag_info,
         const TiDB::ColumnInfos & scan_column_infos,
         const ColumnIDToAttrMap & id_to_attr,
-        const LoggerPtr & log);
+        const LoggerPtr & log,
+        bool enable_ngram = false);
 
     // only for runtime filter in predicate
     static RSOperatorPtr parseRFInExpr(

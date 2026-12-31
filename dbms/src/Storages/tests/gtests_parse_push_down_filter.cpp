@@ -13,23 +13,24 @@
 // limitations under the License.
 
 #include <Columns/countBytesInFilter.h>
-#include <Common/config.h> // For ENABLE_CLARA
 #include <Common/typeid_cast.h>
 #include <Debug/dbgQueryCompiler.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Coprocessor/DAGQueryInfo.h>
 #include <Flash/Statistics/traverseExecutors.h>
+#include <Functions/registerFunctions.h>
 #include <Interpreters/Context.h>
 #include <Storages/DeltaMerge/DeltaMergeDefines.h>
 #include <Storages/DeltaMerge/Filter/PushDownExecutor.h>
-#include <Storages/DeltaMerge/FilterParser/FilterParser.h>
-#include <Storages/DeltaMerge/tests/gtest_segment_test_basic.h>
-#include <Storages/StorageDeltaMerge.h>
+#include <Storages/SelectQueryInfo.h>
 #include <TestUtils/FunctionTestUtils.h>
 #include <TestUtils/TiFlashTestBasic.h>
+#include <TiDB/Collation/Collator.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <common/logger_useful.h>
 #include <tipb/executor.pb.h>
 
+#include <ext/scope_guard.h>
 #include <memory>
 #include <regex>
 
@@ -68,20 +69,27 @@ DM::PushDownExecutorPtr generatePushDownExecutor(
     Context & ctx,
     const String & table_info_json,
     const String & query,
-    const std::optional<TimezoneInfo> & opt_tz = std::nullopt)
+    const std::optional<TimezoneInfo> & opt_tz = std::nullopt,
+    Int32 collator_id = 0,
+    UInt64 flags = 0)
 {
     auto timezone_info = opt_tz ? *opt_tz : ctx.getTimezoneInfo();
     const TiDB::TableInfo table_info(table_info_json, NullspaceID);
     QueryTasks query_tasks;
+    auto properties = getDAGProperties("");
+    properties.collator = collator_id;
     std::tie(query_tasks, std::ignore) = compileQuery(
         ctx,
         query,
         [&](const String &, const String &) { return table_info; },
-        getDAGProperties(""));
+        properties);
     auto & dag_request = *query_tasks[0].dag_request;
+    dag_request.set_flags(dag_request.flags() | flags);
     auto log = Logger::get();
     DAGContext dag_context(dag_request, {}, NullspaceID, "", DAGRequestKind::Cop, "", 0, "", log);
+    auto * previous_dag_context = ctx.getDAGContext();
     ctx.setDAGContext(&dag_context);
+    SCOPE_EXIT({ ctx.setDAGContext(previous_dag_context); });
     // Don't care about regions information in this test
     google::protobuf::RepeatedPtrField<tipb::Expr> empty_condition;
     // Push down all filters
@@ -107,8 +115,9 @@ DM::PushDownExecutorPtr generatePushDownExecutor(
     {
         columns_to_read.push_back(DM::ColumnDefine(column.id, column.name, getDataTypeByColumnInfo(column)));
     }
-    const google::protobuf::RepeatedPtrField<tipb::ColumnarIndexInfo> empty_used_indexes{}; // don't care used indexes
-    std::unique_ptr<DAGQueryInfo> dag_query = std::make_unique<DAGQueryInfo>(
+    const google::protobuf::RepeatedPtrField<tipb::ColumnarIndexInfo> empty_used_indexes;
+    SelectQueryInfo query_info;
+    query_info.dag_query = std::make_unique<DAGQueryInfo>(
         conditions,
         ann_query_info,
         fts_query_info,
@@ -119,27 +128,60 @@ DM::PushDownExecutorPtr generatePushDownExecutor(
         0,
         timezone_info);
 
-    DM::FilterParser::ColumnIDToAttrMap column_id_to_attr;
-    for (const auto & cd : columns_to_read)
-    {
-        column_id_to_attr[cd.id] = DM::Attr{.col_name = cd.name, .col_id = cd.id, .type = cd.type};
-    }
-
-    auto rs_operator = DM::FilterParser::parseDAGQuery(*dag_query, table_info.columns, column_id_to_attr, log);
-    auto push_down_executor = DM::PushDownExecutor::build(
-        rs_operator,
-        std::make_shared<tipb::ANNQueryInfo>(dag_query->ann_query_info),
-#if ENABLE_CLARA
-        std::make_shared<tipb::FTSQueryInfo>(dag_query->fts_query_info),
-#endif
-        table_info.columns,
-        pushed_down_filters,
+    return DM::PushDownExecutor::build(
+        query_info,
         columns_to_read,
-        nullptr,
+        columns_to_read,
+        empty_used_indexes,
         ctx,
-        log);
-    return push_down_executor;
+        log,
+        !table_info.getNGramBloomColumns().empty());
 }
+
+TEST_F(ParsePushDownExecutorTest, NGramBloomQuerySwitch)
+try
+{
+    const String table = R"json({
+        "id":42,"name":{"O":"docs","L":"docs"},"state":5,"pk_is_handle":false,"update_timestamp":0,
+        "cols":[{"id":1,"name":{"O":"seq","L":"seq"},"offset":0,"state":5,
+                 "type":{"Tp":8,"Flag":1,"Flen":20,"Decimal":0,"Charset":"binary","Collate":"binary"}},
+                {"id":2,"name":{"O":"label","L":"label"},"offset":1,"state":5,
+                 "type":{"Tp":15,"Flag":1,"Flen":96,"Decimal":0,"Charset":"utf8mb4","Collate":"utf8mb4_bin"}}],
+        "index_info":[],"tiflash_ngram_bloom":[{"column_id":2,"gram_size":3}],
+        "tiflash_replica":{"Count":1}})json";
+    const auto check = [&](UInt64 extra_flags, bool disabled) {
+        SCOPED_TRACE(extra_flags);
+        const UInt64 flags = TiDBSQLFlags::IN_SELECT_STMT | extra_flags;
+        auto filter = generatePushDownExecutor(
+            *ctx,
+            table,
+            "select seq, label from default.docs where seq > 10 and label like '%needle%'",
+            std::nullopt,
+            -TiDB::ITiDBCollator::UTF8MB4_BIN,
+            flags);
+        ASSERT_TRUE(filter->rs_operator);
+        EXPECT_EQ(filter->rs_operator->getColumnIDs(), DM::ColIds{1});
+        DM::NGramPredicates predicates;
+        filter->rs_operator->collectNGramPredicates(predicates, {{2, 3}});
+        ASSERT_EQ(predicates.size(), disabled ? 0 : 1);
+        if (!disabled)
+            EXPECT_EQ(predicates.front().col_id, 2);
+
+        Block block{toVec<Int64>("seq", {7, 12, 13}), createColumn<String>({"needle", "hay", "xneedle"}, "label")};
+        filter->before_where->execute(block);
+        const auto & matches = *block.getByName(filter->filter_column_name).column;
+        EXPECT_EQ(matches.getUInt(0), 0);
+        EXPECT_EQ(matches.getUInt(1), 0);
+        EXPECT_EQ(matches.getUInt(2), 1);
+    };
+
+    constexpr UInt64 short_circuit = 1u << 12u;
+    check(0, false);
+    check(short_circuit, false);
+    check(TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM, true);
+    check(short_circuit | TiDBSQLFlags::DISABLE_TIFLASH_NGRAM_BLOOM, true);
+}
+CATCH
 
 // Test cases for col and literal
 TEST_F(ParsePushDownExecutorTest, ColAndLiteral)

@@ -108,6 +108,17 @@ String ScanContext::toJson() const
     json->set(
         "rs_pack_filter_check_time",
         fmt::format("{:.3f}ms", total_rs_pack_filter_check_time_ns.load() / NS_TO_MS_SCALE));
+    if (ngram_disabled_by_setting.load())
+        json->set("ngram_disabled_by_setting", true);
+    if (ngram_candidate_packs.load() != 0)
+    {
+        json->set("ngram_candidate_packs", ngram_candidate_packs.load());
+        json->set("ngram_covered_packs", ngram_covered_packs.load());
+        json->set("ngram_read_bytes", ngram_read_bytes.load());
+        json->set("ngram_probes", ngram_probes.load());
+        json->set("ngram_skipped_packs", ngram_skipped_packs.load());
+        json->set("ngram_range_skips", ngram_range_skips.load());
+    }
     json->set("rs_pack_filter_none", rs_pack_filter_none.load());
     json->set("rs_pack_filter_some", rs_pack_filter_some.load());
     json->set("rs_pack_filter_all", rs_pack_filter_all.load());

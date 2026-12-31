@@ -260,7 +260,8 @@ DeltaMergeStore::DeltaMergeStore(
     size_t rowkey_column_size_,
     LocalIndexInfosPtr local_index_infos_,
     const Settings & settings_,
-    ThreadPool * thread_pool)
+    ThreadPool * thread_pool,
+    NGramBloomColumnSizes ngram_bloom_columns_)
     : global_context(db_context.getGlobalContext())
     , path_pool(std::make_shared<StoragePathPool>(
           global_context.getPathPool().withTable(db_name_, table_name_, data_path_contains_database_name)))
@@ -275,6 +276,7 @@ DeltaMergeStore::DeltaMergeStore(
     , blockable_background_pool(db_context.getBlockableBackgroundPool())
     , next_gc_check_key(is_common_handle ? RowKeyValue::COMMON_HANDLE_MIN_KEY : RowKeyValue::INT_HANDLE_MIN_KEY)
     , local_index_infos(std::move(local_index_infos_))
+    , ngram_bloom_columns(std::move(ngram_bloom_columns_))
     , log(Logger::get(fmt::format("keyspace={} table_id={}", keyspace_id_, physical_table_id_)))
 {
     {
@@ -380,7 +382,8 @@ DeltaMergeStorePtr DeltaMergeStore::create(
     size_t rowkey_column_size_,
     LocalIndexInfosPtr local_index_infos_,
     const Settings & settings_,
-    ThreadPool * thread_pool)
+    ThreadPool * thread_pool,
+    NGramBloomColumnSizes ngram_bloom_columns_)
 {
     auto * store = new DeltaMergeStore(
         db_context,
@@ -397,7 +400,8 @@ DeltaMergeStorePtr DeltaMergeStore::create(
         rowkey_column_size_,
         local_index_infos_,
         settings_,
-        thread_pool);
+        thread_pool,
+        std::move(ngram_bloom_columns_));
     std::shared_ptr<DeltaMergeStore> store_shared_ptr(store);
     store_shared_ptr->checkAllSegmentsLocalIndex({});
     return store_shared_ptr;
@@ -562,7 +566,8 @@ DMContextPtr DeltaMergeStore::newDMContext(
         rowkey_column_size,
         db_settings,
         scan_context_,
-        tracing_id);
+        tracing_id,
+        getNGramBloomColumns());
 }
 
 inline Block getSubBlock(const Block & block, size_t offset, size_t limit)
@@ -2099,8 +2104,30 @@ void DeltaMergeStore::applySchemaChanges(TiDB::TableInfo & table_info)
     applyLocalIndexChange(table_info);
 }
 
+bool DeltaMergeStore::hasNGramBloomColumns() const
+{
+    return has_ngram_bloom_columns.load(std::memory_order_acquire)
+        && global_context.getSharedContextDisagg()->notDisaggregatedMode();
+}
+
+NGramBloomColumnSizes DeltaMergeStore::getNGramBloomColumns() const
+{
+    if (!hasNGramBloomColumns())
+        return {};
+    std::shared_lock lock(mtx_local_index_infos);
+    return ngram_bloom_columns;
+}
+
+void DeltaMergeStore::setNGramBloomColumns(NGramBloomColumnSizes columns)
+{
+    std::unique_lock lock(mtx_local_index_infos);
+    ngram_bloom_columns.swap(columns);
+    has_ngram_bloom_columns.store(!ngram_bloom_columns.empty(), std::memory_order_release);
+}
+
 void DeltaMergeStore::applyLocalIndexChange(const TiDB::TableInfo & new_table_info)
 {
+    setNGramBloomColumns(new_table_info.getNGramBloomColumns());
     // Get a snapshot on the local_index_infos to check whether any new index is created
     auto changeset = generateLocalIndexInfos(getLocalIndexInfosSnapshot(), new_table_info, log);
 

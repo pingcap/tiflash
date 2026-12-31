@@ -15,6 +15,15 @@
 #include <Common/Stopwatch.h>
 #include <Storages/DeltaMerge/File/DMFilePackFilter.h>
 #include <Storages/DeltaMerge/File/DMFilePackFilterResult.h>
+#include <Storages/DeltaMerge/Filter/Like.h>
+#include <Storages/DeltaMerge/ScanContext.h>
+
+#include <algorithm>
+
+namespace ProfileEvents
+{
+extern const Event DMFileNGramBloomRangeSkips;
+}
 
 namespace DB::DM
 {
@@ -58,6 +67,61 @@ size_t DMFilePackFilterResult::modify(const DMFilePtr & dmfile, const BitmapFilt
         offset += pack_stats[pack_id].rows;
     }
     return skipped_pack;
+}
+
+void DMFilePackFilterResult::refineWithNGramBloom(
+    const DMFilePtr & dmfile,
+    const FileProviderPtr & file_provider,
+    const ScanContextPtr & scan_context,
+    ReadTag read_tag,
+    const NGramPredicates & ngram_predicates)
+{
+    if (ngram_predicates.empty() || (read_tag != ReadTag::Query && read_tag != ReadTag::LMFilter))
+        return;
+
+    Stopwatch watch;
+    const auto initial_candidates = countUsePack();
+    auto candidates = initial_candidates;
+    for (const auto & group : ngram_predicates)
+    {
+        if (candidates == 0)
+            break;
+        const auto & [col_id, gram_size, predicates] = group;
+        if (!dmfile->isColumnExist(col_id))
+            continue;
+        UInt64 read_bytes = 0;
+        const bool single_plain = candidates == 1 && pack_res.size() > 1
+            && std::none_of(predicates.begin(), predicates.end(), [](const Like * p) {
+                                      return p->hasLowerUTF8Input();
+                                  });
+        bool skipped_for_cost = false;
+        NGramBloomProbe probe(group, dmfile->getColumnStat(col_id).type);
+        const bool success = dmfile->readNGramBloomFilter(
+            col_id,
+            gram_size,
+            file_provider,
+            read_limiter,
+            std::ref(probe),
+            &pack_res,
+            &read_bytes,
+            single_plain ? &skipped_for_cost : nullptr);
+        if (skipped_for_cost)
+        {
+            ++scan_context->ngram_range_skips;
+            ProfileEvents::increment(ProfileEvents::DMFileNGramBloomRangeSkips);
+        }
+        scan_context->ngram_read_bytes += read_bytes;
+        if (!success)
+            continue;
+
+        probe.apply(pack_res);
+        scan_context->ngram_covered_packs += probe.covered;
+        scan_context->ngram_probes += probe.probes;
+        candidates -= probe.misses.size();
+    }
+    scan_context->ngram_candidate_packs += initial_candidates;
+    scan_context->ngram_skipped_packs += initial_candidates - candidates;
+    scan_context->total_rs_pack_filter_check_time_ns += watch.elapsed();
 }
 
 void DMFilePackFilterResult::tryLoadIndex(

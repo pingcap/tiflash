@@ -146,6 +146,14 @@ struct ChecksumFrame
                 : 0];
     // clang-format on
     uint8_t data[0];
+
+    void compute(const void * payload, size_t size)
+    {
+        bytes = size;
+        Algorithm digest;
+        digest.update(payload, size);
+        checksum = digest.checksum();
+    }
 };
 
 #define BASIC_CHECK_FOR_FRAME(ALGO)                             \

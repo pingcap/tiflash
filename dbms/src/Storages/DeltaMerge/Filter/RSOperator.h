@@ -25,6 +25,7 @@
 #include <Storages/DeltaMerge/Filter/RSOperator_fwd.h>
 #include <Storages/DeltaMerge/Index/RSIndex.h>
 #include <Storages/DeltaMerge/Index/RSResult.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 #include <TiDB/Schema/TiDB.h>
 
 namespace DB
@@ -38,6 +39,18 @@ namespace DB::DM
 using Fields = std::vector<Field>;
 
 inline static const RSOperatorPtr EMPTY_RS_OPERATOR{};
+
+class Like;
+
+// The referenced predicates belong to the RSOperator tree. Each column is read
+// at most once, in first-appearance order among positive LIKE conjuncts.
+struct NGramColumnPredicates
+{
+    ColId col_id;
+    UInt8 gram_size;
+    std::vector<const Like *> predicates;
+};
+using NGramPredicates = std::vector<NGramColumnPredicates>;
 
 struct RSCheckParam
 {
@@ -59,6 +72,7 @@ public:
     virtual RSResults roughCheck(size_t start_pack, size_t pack_count, const RSCheckParam & param) = 0;
 
     virtual ColIds getColumnIDs() = 0;
+    virtual void collectNGramPredicates(NGramPredicates &, const NGramBloomColumnSizes &) const {}
 
     virtual ColumnRangePtr buildSets(const google::protobuf::RepeatedPtrField<tipb::ColumnarIndexInfo> & index_infos)
         = 0;
@@ -68,7 +82,8 @@ public:
         const TiDB::ColumnInfos & scan_column_infos,
         const ColumnDefines & table_column_defines,
         bool enable_rs_filter,
-        const LoggerPtr & tracing_logger);
+        const LoggerPtr & tracing_logger,
+        bool enable_ngram = false);
 };
 
 class ColCmpVal : public RSOperator
@@ -189,7 +204,7 @@ RSOperatorPtr createLessEqual(const Attr & attr, const Field & value);
 // set
 RSOperatorPtr createIn(const Attr & attr, const Fields & values);
 //
-RSOperatorPtr createLike(const Attr & attr, const Field & value);
+RSOperatorPtr createLike(const Attr & attr, const Field & value, char escape = '\\', bool has_lower_utf8_input = false);
 //
 RSOperatorPtr createIsNull(const Attr & attr);
 //

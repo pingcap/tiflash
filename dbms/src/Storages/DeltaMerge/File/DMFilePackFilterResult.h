@@ -17,6 +17,7 @@
 #include <Storages/DeltaMerge/File/DMFile.h>
 #include <Storages/DeltaMerge/Filter/RSOperator.h>
 #include <Storages/DeltaMerge/Index/RSResult.h>
+#include <Storages/DeltaMerge/ReadMode.h>
 
 namespace DB::DM
 {
@@ -79,6 +80,14 @@ public:
     // Modify the pack_res according to the `bitmap_filter`.
     // Return the count of skipped packs that benefits from `bitmap_filter`.
     size_t modify(const DMFilePtr & dmfile, const BitmapFilterPtr & bitmap_filter, size_t offset);
+
+    // Further narrow the Stable payload candidates once the visibility bitmap is complete.
+    void refineWithNGramBloom(
+        const DMFilePtr & dmfile,
+        const FileProviderPtr & file_provider,
+        const ScanContextPtr & scan_context,
+        ReadTag read_tag,
+        const NGramPredicates & ngram_predicates);
 
     // None+NoneNull, Some+SomeNull, All, AllNull
     std::tuple<UInt64, UInt64, UInt64, UInt64> countPackRes() const;
