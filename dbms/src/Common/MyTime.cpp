@@ -364,7 +364,9 @@ MyTimeBase::MyTimeBase(
     , minute(minute_)
     , second(second_)
     , micro_second(micro_second_)
-{}
+{
+    assert(micro_second <= 999999);
+}
 
 UInt64 MyTimeBase::toPackedUInt() const
 {
@@ -1470,6 +1472,7 @@ String MyDateTime::toString(int fsp) const
     auto length = result.length();
     if (fsp > 0)
     {
+        assert(micro_second <= 999999);
         result.append(".")
             .append(int_to_2_width_string[micro_second / 10000])
             .append(int_to_2_width_string[micro_second % 10000 / 100])
@@ -2135,6 +2138,7 @@ MyDateTimeFormatter::MyDateTimeFormatter(const String & layout)
                 break;
             case 'f':
                 formatters.emplace_back([](const MyTimeBase & datetime, String & result) {
+                    assert(datetime.micro_second <= 999999);
                     result.append(int_to_2_width_string[datetime.micro_second / 10000])
                         .append(int_to_2_width_string[datetime.micro_second % 10000 / 100])
                         .append(int_to_2_width_string[datetime.micro_second % 100]);
