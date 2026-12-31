@@ -1,0 +1,167 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TiDB #76076. The path term /src matches both the highest-scoring
+# parent (id 1) and its children. Only paths starting with /src/ pass LIKE.
+mysql> drop table if exists test.fts_ci_hierarchy;
+mysql> create table test.fts_ci_hierarchy (
+    id int primary key, body text, label text collate utf8mb4_bin, path text collate utf8mb4_bin,
+    fulltext index ft(body with (standard), label with (ngram(min_gram=3)), path with (path_hierarchy(delimiter='/'))));
+
+func> wait_table test fts_ci_hierarchy
+func> fts_state pause fts_ci_hierarchy
+mysql> insert into test.fts_ci_hierarchy values
+    (1,'apple apple apple apple','other','/src'),
+    (2,'apple apple apple fruit','other','/src/file'),
+    (3,'apple apple fruit fruit','berry','relative'),
+    (4,'apple fruit fruit fruit','other','/src2/file'),
+    (5,'apple fruit fruit fruit','other','/src/'),
+    (6,'apple fruit fruit fruit','other',null),
+    (7,'pear fruit fruit fruit','berry','/src/doc'),
+    (8,'apple fruit fruit fruit','other','/');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_hierarchy "id in (2,3)" body "label with parser ngram"
+
+# The final slash is mandatory, but % can match the empty suffix on id 5.
+# Negating the index lookup would lose id 1. Neither predicate admits NULL.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path like '/src/%' order by id;
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path not like '/src/%' order by id;
+id
+2
+5
+id
+1
+3
+4
+8
+
+# Filter the parent before taking the best match, even with a path prefilter.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path like '/src/%' order by fts_match_word('apple',body) desc limit 1;
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) order by fts_match_word('apple',body) desc limit 1;
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path like '/src/%' order by fts_match_word('apple',body) desc limit 1;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection)(?=.*like\([^)]*\.path).*ftsIndex:(?!top[0-9]).*filter\([^()]*\.path\).*_FTS_SCORE.*
+id
+1
+id
+2
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path not like '/src/%' order by fts_match_word('apple',body) desc limit 1;
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path not like '/src/%' order by fts_match_word('apple',body) desc limit 1;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection)(?=.*not\(like\([^)]*\.path).*ftsIndex:[^ ()]+ IN [^ ]*\.body.*_FTS_SCORE.*
+id
+1
+
+# A root-only lookup matches every document. Keep the test for a leading
+# slash in SQL, including when a prepared pattern changes to or from '/%'.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path like '/%' order by fts_match_word('apple',body) desc limit 1;
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and path not like '/%' order by id;
+    prepare q from 'select id from test.fts_ci_hierarchy where fts_match_word(''apple'',body) and path like ? order by id';
+    set @p='/src/%'; execute q using @p;
+    set @p='/%'; execute q using @p;
+    set @p='/src2/%'; execute q using @p;
+    deallocate prepare q;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection)(?=.*like\([^)]*\.path).*ftsIndex:[^ ()]+ IN [^ ]*\.body.*_FTS_SCORE.*
+id
+3
+id
+2
+5
+id
+1
+2
+4
+5
+8
+id
+4
+
+# A regular SQL disjunction can be rechecked above the FTS scan.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and (path like '/src/%' or path is null) order by id;
+id
+2
+5
+6
+
+# A mixed OR needs exact coverage of both branches by a single FTS scan.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_hierarchy where fts_match_word('berry',label with parser ngram) or path like '/src/%' order by id;
+{#REGEXP}^ERROR 1221 .*matching current TiFlash full-text index path.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_hierarchy where fts_match_word('berry',label with parser ngram) or path not like '/src/%' order by id;
+{#REGEXP}^ERROR 1221 .*matching current TiFlash full-text index path.*
+
+# UNION of primary keys keeps the FTS-only hit (3), the LIKE-only hits
+# (2 and 5) and the shared hit (7) exactly once. The parent matches neither.
+mysql> set session tidb_isolation_read_engines='tikv,tiflash';
+    explain format='tidb_json' select id from test.fts_ci_hierarchy where fts_match_word('berry',label with parser ngram)
+    union select /*+ read_from_storage(tikv[t]) */ id from test.fts_ci_hierarchy t where path like '/src/%' order by id;
+    select id from test.fts_ci_hierarchy where fts_match_word('berry',label with parser ngram)
+    union select /*+ read_from_storage(tikv[t]) */ id from test.fts_ci_hierarchy t where path like '/src/%' order by id;
+TiDB_JSON
+{#REGEXP}^(?=.*Union)(?=.*ftsIndex:.*\.label\b)(?=.*cop\[tikv\]).*like\([^)]*\.path.*
+id
+2
+3
+5
+7
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_hierarchy where fts_match_word('berry',label with parser ngram)
+    union select id from test.fts_ci_hierarchy where path like '/src/%' order by id;
+    select id from test.fts_ci_hierarchy where fts_match_word('berry',label with parser ngram)
+    union select id from test.fts_ci_hierarchy where path not like '/src/%' order by id;
+id
+2
+3
+5
+7
+id
+1
+3
+4
+7
+8
+
+# An outer apple match cannot evaluate the inner mixed OR. Intersecting
+# with the apple hits excludes id 7, which matched both branches of the OR.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body) and (fts_match_word('berry',label with parser ngram) or path like '/src/%') order by id;
+{#REGEXP}^ERROR 1221 .*FTS_MATCH_WORD.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    with hits as (
+        select id from test.fts_ci_hierarchy where fts_match_word('berry',label with parser ngram)
+        union select id from test.fts_ci_hierarchy where path like '/src/%'
+    )
+    select id from test.fts_ci_hierarchy where fts_match_word('apple',body)
+    intersect select id from hits order by id;
+id
+2
+3
+5
+
+func> fts_state check {phase} fts_ci_hierarchy "id in (2,3)" body "label with parser ngram"
+endfor>
+func> fts_state resume
+mysql> drop table test.fts_ci_hierarchy;
