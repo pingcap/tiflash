@@ -15,6 +15,7 @@
 #pragma once
 
 #include <Core/Types.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 
 #include <array>
 #include <functional>
@@ -33,9 +34,9 @@ struct NGramBloomFilter
     static constexpr size_t Bytes = 16 * 1024;
     static constexpr size_t MaxValueBytes = 1024 * 1024;
 
-    explicit NGramBloomFilter(UInt8 gram_size_, UInt64 hash_count_ = DefaultHashCount);
+    explicit NGramBloomFilter(NGramSize gram_size_, UInt64 hash_count_ = DefaultHashCount);
     void add(std::string_view value);
-    static std::vector<UInt64> compilePattern(std::string_view pattern, char escape, UInt8 gram_size);
+    static std::vector<UInt64> compilePattern(std::string_view pattern, char escape, NGramSize gram_size);
     bool mayMatch(const std::vector<UInt64> & grams) const;
     const auto & bitmap() const { return bits; }
 
@@ -43,7 +44,7 @@ struct NGramBloomFilter
 
 private:
     friend struct NGramBloomPayload;
-    UInt8 gram_size;
+    NGramSize gram_size;
     UInt32 hash_count;
     UInt32 saturation_bits;
     std::array<UInt8, Bytes> bits{};

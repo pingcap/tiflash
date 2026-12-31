@@ -17,13 +17,25 @@
 #include <Storages/KVStore/Types.h>
 
 #include <map>
+#include <optional>
 
 namespace DB
 {
-using NGramBloomColumnSizes = std::map<ColumnID, UInt8>;
-
-inline constexpr bool isSupportedNGramBloomGramSize(UInt64 size)
+enum class NGramSize : UInt8
 {
-    return size == 2 || size == 3;
+    Bigram = 2,
+    Trigram = 3,
+};
+
+using NGramBloomColumnSizes = std::map<ColumnID, NGramSize>;
+
+constexpr std::optional<NGramSize> parseNGramSize(UInt64 size)
+{
+    for (auto gram_size : {NGramSize::Bigram, NGramSize::Trigram})
+    {
+        if (size == static_cast<UInt8>(gram_size))
+            return gram_size;
+    }
+    return std::nullopt;
 }
 } // namespace DB

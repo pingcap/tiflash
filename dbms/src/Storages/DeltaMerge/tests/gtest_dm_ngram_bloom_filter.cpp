@@ -19,6 +19,7 @@
 #include <Poco/SHA2Engine.h>
 #include <Storages/DeltaMerge/Index/NGramBloomFilter.h>
 #include <TiDB/Collation/Collator.h>
+#include <TiDB/Schema/NGramBloomIndex.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -33,7 +34,22 @@ namespace
 {
 auto compileTrigrams(std::string_view pattern, char escape = '\\')
 {
-    return NGramBloomFilter::compilePattern(pattern, escape, 3);
+    return NGramBloomFilter::compilePattern(pattern, escape, NGramSize::Trigram);
+}
+
+TEST(NGramBloomFilterTest, ValidatesGramSize)
+{
+    EXPECT_EQ(parseNGramSize(2), NGramSize::Bigram);
+    EXPECT_EQ(parseNGramSize(3), NGramSize::Trigram);
+    EXPECT_FALSE(parseNGramSize(0));
+    EXPECT_FALSE(parseNGramSize(1));
+    EXPECT_FALSE(parseNGramSize(4));
+    EXPECT_FALSE(parseNGramSize(256 + 2));
+    EXPECT_FALSE(parseNGramSize(256 + 3));
+
+    constexpr auto invalid = static_cast<NGramSize>(4);
+    EXPECT_TRUE(NGramBloomFilter::compilePattern("needle", '!', invalid).empty());
+    EXPECT_ANY_THROW(NGramBloomFilter{invalid});
 }
 
 TEST(NGramBloomFilterTest, TrigramsAndOnDiskHash)
@@ -43,7 +59,7 @@ TEST(NGramBloomFilterTest, TrigramsAndOnDiskHash)
     EXPECT_EQ(compileTrigrams("abc"), compileTrigrams("AbC"));
     EXPECT_EQ(compileTrigrams("aaaaa_aaaaa"), compileTrigrams("aaa"));
 
-    NGramBloomFilter filter(3);
+    NGramBloomFilter filter(NGramSize::Trigram);
     filter.add("abc");
     ASSERT_EQ(compileTrigrams("abc"), (std::vector<UInt64>{0x0eef94a6f2585e29ULL}));
     std::array<UInt8, NGramBloomFilter::Bytes> expected{};
@@ -65,7 +81,7 @@ TEST(NGramBloomFilterTest, TrigramsAndOnDiskHash)
 TEST(NGramBloomFilterTest, BigramsUseTwoNormalizedUnicodeScalars)
 {
     const auto bigrams = [](std::string_view pattern) {
-        return NGramBloomFilter::compilePattern(pattern, '!', 2);
+        return NGramBloomFilter::compilePattern(pattern, '!', NGramSize::Bigram);
     };
     EXPECT_EQ(bigrams("ab"), (std::vector<UInt64>{0x836a9a4ad8b14e1aULL}));
     EXPECT_TRUE(bigrams("%界%").empty());
@@ -74,10 +90,8 @@ TEST(NGramBloomFilterTest, BigramsUseTwoNormalizedUnicodeScalars)
     EXPECT_EQ(bigrams("a%Kb"), bigrams("kb"));
     EXPECT_EQ(bigrams("a!_"), bigrams("A!_"));
     EXPECT_EQ(bigrams("%界文字%").size(), 2U);
-    EXPECT_TRUE(NGramBloomFilter::compilePattern("needle", '!', 4).empty());
-    EXPECT_ANY_THROW(NGramBloomFilter(4));
 
-    NGramBloomFilter filter(2);
+    NGramBloomFilter filter(NGramSize::Bigram);
     filter.add("甲针线乙");
     filter.add("KB");
     const auto payload = NGramBloomPayload::encode(filter);
@@ -100,7 +114,7 @@ TEST(NGramBloomFilterTest, EscapeAndWildcardBoundaries)
 
 TEST(NGramBloomFilterTest, PerPackUnionAndResidual)
 {
-    NGramBloomFilter filter(3);
+    NGramBloomFilter filter(NGramSize::Trigram);
     filter.add("ABC中国語");
     filter.add("def-12 /345");
     EXPECT_TRUE(filter.covered);
@@ -114,7 +128,7 @@ TEST(NGramBloomFilterTest, PerPackUnionAndResidual)
 
 TEST(NGramBloomFilterTest, Coverage)
 {
-    NGramBloomFilter filter(3);
+    NGramBloomFilter filter(NGramSize::Trigram);
     EXPECT_FALSE(filter.mayMatch(compileTrigrams("%rare%"))); // empty or all-NULL pack
     filter.add("");
     filter.add("Admiral-0123");
@@ -129,7 +143,7 @@ TEST(NGramBloomFilterTest, Coverage)
 
     for (std::string_view invalid : {"\x80", "\xc0\x80", "\xe0\xa0", "\xed\xa0\x80", "\xf4\x90\x80\x80"})
     {
-        NGramBloomFilter partial(3);
+        NGramBloomFilter partial(NGramSize::Trigram);
         partial.add("complete prefix");
         partial.add(std::string("another prefix") + std::string(invalid));
         EXPECT_FALSE(partial.covered);
@@ -172,7 +186,7 @@ TEST(NGramBloomFilterTest, BoundedWork)
 {
     std::string text(NGramBloomFilter::MaxValueBytes, 'a');
     text.replace(text.size() - 4, 4, "tail");
-    NGramBloomFilter filter(3);
+    NGramBloomFilter filter(NGramSize::Trigram);
     filter.add(text);
     EXPECT_TRUE(filter.covered);
     EXPECT_TRUE(filter.mayMatch(compileTrigrams("%tail")));
@@ -191,7 +205,7 @@ INSTANTIATE_TEST_CASE_P(All, NGramBloomProbeCountTest, ::testing::Range(1u, 8u))
 
 TEST_P(NGramBloomProbeCountTest, NearSaturationStopsConstruction)
 {
-    NGramBloomFilter filter(3, GetParam());
+    NGramBloomFilter filter(NGramSize::Trigram, GetParam());
     std::mt19937_64 random(11390);
     // Stop within the row that crosses the density limit; later rows cannot lower occupancy.
     for (size_t row = 0; row < 16384 && filter.covered; ++row)
@@ -228,7 +242,7 @@ TEST_P(NGramBloomProbeCountTest, NearSaturationStopsConstruction)
 
 TEST_P(NGramBloomProbeCountTest, FoldingUsesSmallestAcceptableBitmap)
 {
-    NGramBloomFilter filter(3, GetParam());
+    NGramBloomFilter filter(NGramSize::Trigram, GetParam());
     filter.add("ab");
     auto empty = NGramBloomPayload::encode(filter);
     ASSERT_TRUE(empty.isValid());
@@ -294,9 +308,9 @@ TEST_P(NGramBloomProbeCountTest, FoldingUsesSmallestAcceptableBitmap)
 
 TEST(NGramBloomFilterTest, ValidatesEntryParametersAndRawPayload)
 {
-    EXPECT_ANY_THROW(NGramBloomFilter(3, 0));
-    EXPECT_ANY_THROW(NGramBloomFilter(3, 8));
-    EXPECT_ANY_THROW(NGramBloomFilter(3, (UInt64{1} << 32) + 3));
+    EXPECT_ANY_THROW(NGramBloomFilter(NGramSize::Trigram, 0));
+    EXPECT_ANY_THROW(NGramBloomFilter(NGramSize::Trigram, 8));
+    EXPECT_ANY_THROW(NGramBloomFilter(NGramSize::Trigram, (UInt64{1} << 32) + 3));
     size_t supported = 0;
     for (unsigned packed = 0; packed <= 255; ++packed)
     {
@@ -382,7 +396,7 @@ TEST(NGramBloomFilterTest, NecessaryGramsSurviveLiteralAndWildcardCombinations)
                 std::string row = first.text + middle.text + last.text + "!";
                 matcher->compile(pattern, '!');
                 ASSERT_TRUE(matcher->match(row.data(), row.size()));
-                for (UInt8 gram_size : {2, 3})
+                for (auto gram_size : {NGramSize::Bigram, NGramSize::Trigram})
                 {
                     NGramBloomFilter filter(gram_size);
                     filter.add(row);
