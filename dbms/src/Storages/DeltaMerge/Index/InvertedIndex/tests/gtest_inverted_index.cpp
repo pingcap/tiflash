@@ -395,9 +395,7 @@ try
 
         {
             ReadBufferFromString input(data);
-            ASSERT_THROW(
-                std::make_shared<InvertedIndexMemoryReader<Int64>>(input, data.size(), 2),
-                Exception);
+            ASSERT_THROW(std::make_shared<InvertedIndexMemoryReader<Int64>>(input, data.size(), 2), Exception);
         }
         {
             ReadBufferFromString input(data);
