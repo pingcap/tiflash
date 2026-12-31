@@ -784,7 +784,8 @@ bool ColumnDecimal<T>::decodeTiDBRowV2Datum(
     size_t cursor,
     const String & raw_value,
     size_t /* length */,
-    bool /* force_decode */)
+    bool /* force_decode */,
+    bool /* decode_as_unsigned */)
 {
     PrecType dec_prec = static_cast<uint8_t>(raw_value[cursor++]);
     ScaleType dec_scale = static_cast<uint8_t>(raw_value[cursor++]);

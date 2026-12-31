@@ -1015,6 +1015,16 @@ String exprToString(const tipb::Expr & expr, const std::vector<NameAndTypePair> 
             = std::to_string(TiDB::DatumFlat(t, static_cast<TiDB::TP>(expr.field_type().tp())).field().get<Int64>());
         return ret;
     }
+    case tipb::ExprType::MysqlEnum:
+    {
+        if (!expr.has_field_type())
+            throw TiFlashException(
+                "MySQL Enum literal without field_type" + expr.DebugString(),
+                Errors::Coprocessor::BadRequest);
+        /// The result is only used to build a unique internal column name for the literal,
+        /// so the enum value is enough here.
+        return std::to_string(decodeDAGUInt64(expr.val()));
+    }
     case tipb::ExprType::TiDBVectorFloat32:
     {
         if (!expr.has_field_type())
@@ -1242,8 +1252,26 @@ Field decodeLiteral(const tipb::Expr & expr)
                 Errors::Coprocessor::BadRequest);
         return decodeDAGVectorFloat32(expr.val());
     }
-    case tipb::ExprType::MysqlBit:
     case tipb::ExprType::MysqlEnum:
+    {
+        if (!expr.has_field_type())
+            throw TiFlashException(
+                "MySQL Enum literal without field_type" + expr.DebugString(),
+                Errors::Coprocessor::BadRequest);
+        /// TiDB encodes the enum literal as its numeric value with the same fixed-width
+        /// 8-byte big-endian encoding as Uint64 (codec.EncodeUint), not uvarint.
+        UInt64 enum_value = decodeDAGUInt64(expr.val());
+        /// The enum literal is encoded as its value (index), which starts from 1.
+        /// Value 0 means an invalid enum value and is kept as is.
+        if (enum_value > static_cast<UInt64>(expr.field_type().elems_size()))
+            throw TiFlashException(
+                Errors::Coprocessor::BadRequest,
+                "MySQL Enum literal value {} is out of range [0, {}]",
+                enum_value,
+                expr.field_type().elems_size());
+        return enum_value;
+    }
+    case tipb::ExprType::MysqlBit:
     case tipb::ExprType::MysqlHex:
     case tipb::ExprType::MysqlSet:
     case tipb::ExprType::MysqlJson:

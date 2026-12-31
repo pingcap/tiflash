@@ -615,7 +615,12 @@ bool appendRowV2ToBlockImpl(
             {
                 size_t start = idx_not_null ? value_offsets[idx_not_null - 1] : 0;
                 size_t length = value_offsets[idx_not_null] - start;
-                if (!raw_column->decodeTiDBRowV2Datum(values_start_pos + start, raw_value, length, force_decode))
+                if (!raw_column->decodeTiDBRowV2Datum(
+                        values_start_pos + start,
+                        raw_value,
+                        length,
+                        force_decode,
+                        column_info.tp == TiDB::TypeEnum))
                     return rejectRowDecode(GET_METRIC(tiflash_row_decode_reject_count, reason_datum_rejected));
                 idx_not_null++;
             }

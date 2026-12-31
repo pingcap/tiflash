@@ -272,8 +272,12 @@ public:
 
     bool canBeInsideNullable() const override { return true; }
 
-    bool decodeTiDBRowV2Datum(size_t cursor, const String & raw_value, size_t /* length */, bool /* force_decode */)
-        override;
+    bool decodeTiDBRowV2Datum(
+        size_t cursor,
+        const String & raw_value,
+        size_t /* length */,
+        bool /* force_decode */,
+        bool /* decode_as_unsigned */) override;
 
     void insertFromDatumData(const char * data, size_t length) override;
 

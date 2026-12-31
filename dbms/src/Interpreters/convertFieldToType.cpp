@@ -58,7 +58,7 @@ extern const int TYPE_MISMATCH;
 namespace
 {
 template <typename From, typename To>
-static Field convertNumericTypeImpl(const Field & from)
+Field convertNumericTypeImpl(const Field & from)
 {
     From value = from.get<From>();
 
@@ -66,22 +66,22 @@ static Field convertNumericTypeImpl(const Field & from)
     if (isNaN(value) && std::is_floating_point_v<To>)
         return value;
 
-    if (!accurate::equalsOp(value, To(value)))
+    if (!accurate::equalsOp(value, static_cast<To>(value)))
         return {};
 
-    return Field(typename NearestFieldType<To>::Type(value));
+    return Field(static_cast<typename NearestFieldType<To>::Type>(value));
 }
 
 template <typename From, typename To>
-static Field convertDecimalTypeImpl(const Field & from)
+Field convertDecimalTypeImpl(const Field & from)
 {
     const auto & decimal_field = from.safeGet<DecimalField<From>>();
     // FIXME:: There is some bugs when `to` is int;
-    return Field(typename NearestFieldType<To>::Type(static_cast<To>(decimal_field)));
+    return Field(static_cast<typename NearestFieldType<To>::Type>(static_cast<To>(decimal_field)));
 }
 
 template <typename To>
-static Field convertNumericType(const Field & from, const IDataType & type)
+Field convertNumericType(const Field & from, const IDataType & type)
 {
     if (from.getType() == Field::Types::UInt64)
         return convertNumericTypeImpl<UInt64, To>(from);
@@ -105,7 +105,7 @@ static Field convertNumericType(const Field & from, const IDataType & type)
 }
 
 template <typename From, typename To>
-static Field convertIntToDecimalType(const Field & from, const To & type)
+Field convertIntToDecimalType(const Field & from, const To & type)
 {
     using FieldType = typename To::FieldType;
 
@@ -117,7 +117,7 @@ static Field convertIntToDecimalType(const Field & from, const To & type)
 }
 
 template <typename T>
-static Field convertStringToDecimalType(const Field & from, const DataTypeDecimal<T> & type)
+Field convertStringToDecimalType(const Field & from, const DataTypeDecimal<T> & type)
 {
     using FieldType = typename DataTypeDecimal<T>::FieldType;
 
@@ -127,7 +127,7 @@ static Field convertStringToDecimalType(const Field & from, const DataTypeDecima
 }
 
 template <typename From, typename To>
-static Field convertDecimalToDecimalType(const Field & from, const DataTypeDecimal<To> & type)
+Field convertDecimalToDecimalType(const Field & from, const DataTypeDecimal<To> & type)
 {
     // TODO:: Refine this, Consider overflow!!
     if constexpr (sizeof(From) <= sizeof(To))
@@ -149,7 +149,7 @@ static Field convertDecimalToDecimalType(const Field & from, const DataTypeDecim
 }
 
 template <typename To>
-static Field convertDecimalType(const Field & from, const To & type)
+Field convertDecimalType(const Field & from, const To & type)
 {
     if (from.getType() == Field::Types::UInt64)
         return convertIntToDecimalType<UInt64>(from, type);
@@ -270,7 +270,7 @@ Field convertFieldToTypeImpl(const Field & src, const IDataType & type)
             if (is_date)
             {
                 /// Convert 'YYYY-MM-DD' Strings to Date
-                return UInt64(stringToDate(src.get<const String &>()));
+                return static_cast<UInt64>(stringToDate(src.get<const String &>()));
             }
             else if (is_my_date || is_my_datetime)
             {
@@ -292,6 +292,11 @@ Field convertFieldToTypeImpl(const Field & src, const IDataType & type)
                 return dynamic_cast<const IDataTypeEnum &>(type).castToValue(src);
             }
         }
+
+        /// TiDB encodes an enum literal as its numeric value, so a numeric field
+        /// may also be converted to an enum. The value is kept as the enum's value.
+        if (is_enum && (src.getType() == Field::Types::Int64 || src.getType() == Field::Types::UInt64))
+            return dynamic_cast<const IDataTypeEnum &>(type).castToValue(src);
     }
     else if (type.isStringOrFixedString())
     {

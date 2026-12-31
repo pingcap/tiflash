@@ -23,6 +23,7 @@
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/IAST.h>
 #include <Poco/UTF8Encoding.h>
+#include <TiDB/Collation/Collator.h>
 
 #include <limits>
 
@@ -285,6 +286,30 @@ static void checkOverflow(Int64 value)
 }
 
 template <typename Type>
+ColumnPtr DataTypeEnum<Type>::convertToNameColumn(const IColumn & column) const
+{
+    if (const auto * const_column = typeid_cast<const ColumnConst *>(&column))
+        return ColumnConst::create(convertToNameColumn(const_column->getDataColumn()), const_column->size());
+
+    if (const auto * nullable_column = typeid_cast<const ColumnNullable *>(&column))
+        return ColumnNullable::create(
+            convertToNameColumn(nullable_column->getNestedColumn()),
+            nullable_column->getNullMapColumnPtr());
+
+    const auto * enum_column = typeid_cast<const ColumnType *>(&column);
+    if (!enum_column)
+        throw Exception("Unexpected column " + column.getName() + " for type " + getName(), ErrorCodes::LOGICAL_ERROR);
+
+    auto result = ColumnString::create();
+    for (const auto value : enum_column->getData())
+    {
+        const auto name = getNameForValueOrEmpty(value);
+        result->insertData(name.data, name.size);
+    }
+    return result;
+}
+
+template <typename Type>
 Field DataTypeEnum<Type>::castToName(const Field & value_or_name) const
 {
     if (value_or_name.getType() == Field::Types::String)
@@ -292,11 +317,12 @@ Field DataTypeEnum<Type>::castToName(const Field & value_or_name) const
         getValue(value_or_name.get<String>()); /// Check correctness
         return value_or_name.get<String>();
     }
-    else if (value_or_name.getType() == Field::Types::Int64)
+    else if (value_or_name.getType() == Field::Types::Int64 || value_or_name.getType() == Field::Types::UInt64)
     {
-        Int64 value = value_or_name.get<Int64>();
+        Int64 value = value_or_name.getType() == Field::Types::Int64 ? value_or_name.get<Int64>()
+                                                                     : static_cast<Int64>(value_or_name.get<UInt64>());
         checkOverflow<Type>(value);
-        return getNameForValue(static_cast<Type>(value)).toString();
+        return getNameForValueOrEmpty(static_cast<Type>(value)).toString();
     }
     else
         throw Exception(
@@ -309,14 +335,21 @@ Field DataTypeEnum<Type>::castToValue(const Field & value_or_name) const
 {
     if (value_or_name.getType() == Field::Types::String)
     {
-        return static_cast<Int64>(getValue(value_or_name.get<String>()));
+        /// TiDB converts an unknown name to the invalid enum value 0.
+        return static_cast<Int64>(getValueOrZero(value_or_name.get<String>()));
     }
-    else if (value_or_name.getType() == Field::Types::Int64 || value_or_name.getType() == Field::Types::UInt64)
+    else if (value_or_name.getType() == Field::Types::Int64)
     {
         Int64 value = value_or_name.get<Int64>();
         checkOverflow<Type>(value);
-        getNameForValue(static_cast<Type>(value)); /// Check correctness
         return value;
+    }
+    else if (value_or_name.getType() == Field::Types::UInt64)
+    {
+        UInt64 value = value_or_name.get<UInt64>();
+        if (value > static_cast<UInt64>(std::numeric_limits<Type>::max()))
+            throw Exception("DataTypeEnum: Unexpected value " + toString(value), ErrorCodes::BAD_TYPE_OF_FIELD);
+        return static_cast<Int64>(value);
     }
     else
         throw Exception(

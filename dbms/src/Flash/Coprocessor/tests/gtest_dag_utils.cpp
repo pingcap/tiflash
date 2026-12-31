@@ -17,6 +17,8 @@
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/DAGUtils.h>
 #include <IO/Buffer/WriteBufferFromString.h>
+#include <Interpreters/convertFieldToType.h>
+#include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDBTypes.h>
 #include <gtest/gtest.h>
 
@@ -138,6 +140,68 @@ TEST(DAGUtilsTest, RejectsOutOfRangeMysqlTimeLiteral)
         expr.set_val(encodePacked(packed));
         EXPECT_THROW(decodeLiteral(expr), Exception);
     }
+}
+
+TEST(DAGUtilsTest, DecodeMysqlEnumLiteral)
+{
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::MysqlEnum);
+    auto * field_type = expr.mutable_field_type();
+    field_type->set_tp(TiDB::TypeEnum);
+    field_type->add_elems("a");
+    field_type->add_elems("b");
+    field_type->add_elems("c");
+
+    auto encode = [](UInt64 value) {
+        WriteBufferFromOwnString buf;
+        encodeDAGUInt64(value, buf);
+        return buf.str();
+    };
+
+    /// A valid enum literal is encoded as its value (index), which starts from 1.
+    /// TiDB uses a fixed-width 8-byte big-endian encoding (codec.EncodeUint).
+    expr.set_val(encode(2));
+    ASSERT_EQ(expr.val().size(), sizeof(UInt64));
+    ASSERT_EQ(expr.val().front(), '\0');
+    ASSERT_EQ(expr.val().back(), '\2');
+    const auto value = decodeLiteral(expr);
+    ASSERT_EQ(value.getType(), Field::Types::UInt64);
+    ASSERT_EQ(value.safeGet<UInt64>(), 2U);
+
+    /// The invalid enum value 0 is kept as is.
+    expr.set_val(encode(0));
+    ASSERT_EQ(decodeLiteral(expr).safeGet<UInt64>(), 0U);
+
+    /// The value is converted to the value of the enum type.
+    const DataTypePtr enum_type = getDataTypeByFieldTypeForComputingLayer(expr.field_type());
+    expr.set_val(encode(2));
+    ASSERT_EQ(convertFieldToType(decodeLiteral(expr), *enum_type).safeGet<Int64>(), 2);
+
+    /// Out-of-range values are rejected.
+    expr.set_val(encode(4));
+    EXPECT_THROW(decodeLiteral(expr), Exception);
+
+    /// Trailing bytes are rejected.
+    expr.set_val(encode(1) + String(1, '\0'));
+    EXPECT_THROW(decodeLiteral(expr), Exception);
+}
+
+TEST(DAGUtilsTest, ExprToStringMysqlEnumLiteral)
+{
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::MysqlEnum);
+    auto * field_type = expr.mutable_field_type();
+    field_type->set_tp(TiDB::TypeEnum);
+    field_type->add_elems("a");
+    field_type->add_elems("b");
+
+    WriteBufferFromOwnString buf;
+    encodeDAGUInt64(2, buf);
+    expr.set_val(buf.str());
+
+    /// exprToString is used to name literal columns when building expressions. An enum literal
+    /// must be nameable instead of hitting the "not supported" default branch.
+    ASSERT_EQ(exprToString(expr, {}), "2");
 }
 
 } // namespace tests

@@ -127,6 +127,34 @@ ColumnInfo getColumnInfo(ColumnID id)
     return column_info;
 }
 
+inline ColumnInfo getEnumColumnInfo(ColumnID id, size_t element_count, bool nullable = false)
+{
+    ColumnInfo column_info;
+    column_info.id = id;
+    column_info.tp = TiDB::TypeEnum;
+    column_info.name = getTestColumnName(id);
+    if (!nullable)
+        column_info.setNotNullFlag();
+    column_info.state = TiDB::SchemaState::StatePublic;
+    column_info.elems.reserve(element_count);
+    for (size_t i = 0; i < element_count; ++i)
+        column_info.elems.emplace_back("e" + std::to_string(i + 1), static_cast<Int16>(i + 1));
+    return column_info;
+}
+
+inline std::pair<TableInfo, std::vector<Field>> getEnumTableInfoAndFields(
+    ColumnID id,
+    size_t element_count,
+    const Field & value,
+    bool nullable = false)
+{
+    TableInfo table_info;
+    table_info.columns.emplace_back(getEnumColumnInfo(id, element_count, nullable));
+    table_info.pk_is_handle = false;
+    table_info.is_common_handle = false;
+    return {std::move(table_info), std::vector<Field>{value}};
+}
+
 template <typename T, bool is_null = false>
 struct ColumnIDValue
 {

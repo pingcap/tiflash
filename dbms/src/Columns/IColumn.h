@@ -186,11 +186,15 @@ public:
     /// when the column failed to decoding value from `data`, it will either
     ///   1) return false if `force_decode` is false
     ///   2) throw exception to describe why the decoding fails if `force_decode` is true
+    /// `decode_as_unsigned` should be set when the value is encoded as an unsigned
+    /// variable-length integer even though the column stores it in a signed integer
+    /// type, e.g. enum values are encoded by TiDB as unsigned but stored in Int16.
     virtual bool decodeTiDBRowV2Datum(
         size_t /* cursor */,
         const String & /* raw_value */,
         size_t /* length */,
-        bool /* force_decode */)
+        bool /* force_decode */,
+        bool /* decode_as_unsigned */)
     {
         throw Exception("Method decodeTiDBRowV2Datum is not supported for " + getName(), ErrorCodes::NOT_IMPLEMENTED);
     }

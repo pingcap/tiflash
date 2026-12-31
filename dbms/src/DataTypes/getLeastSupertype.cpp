@@ -213,18 +213,22 @@ DataTypePtr getLeastSupertype(const DataTypes & types)
         type_ids.insert(type->getTypeId());
 
     /// For String and FixedString, or for different FixedStrings, the common type is String.
-    /// No other types are compatible with Strings. TODO Enums?
+    /// Enums are compatible with String as well: TiDB treats an enum as the string of its
+    /// element name in string contexts, and compares different enums by their names, so
+    /// their common type is String.
     {
         UInt32 have_string = type_ids.count(TypeIndex::String);
         UInt32 have_fixed_string = type_ids.count(TypeIndex::FixedString);
+        UInt32 have_enum8 = type_ids.count(TypeIndex::Enum8);
+        UInt32 have_enum16 = type_ids.count(TypeIndex::Enum16);
 
-        if (have_string || have_fixed_string)
+        if (have_string || have_fixed_string || have_enum8 || have_enum16)
         {
-            bool all_strings = type_ids.size() == (have_string + have_fixed_string);
+            bool all_strings = type_ids.size() == (have_string + have_fixed_string + have_enum8 + have_enum16);
             if (!all_strings)
                 throw Exception(
                     getExceptionMessagePrefix(types)
-                        + " because some of them are String/FixedString and some of them are not",
+                        + " because some of them are String/FixedString/Enum and some of them are not",
                     ErrorCodes::NO_COMMON_TYPE);
 
             return std::make_shared<DataTypeString>();

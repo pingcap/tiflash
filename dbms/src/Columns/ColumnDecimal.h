@@ -122,7 +122,12 @@ public:
         data.push_back(static_cast<const Self &>(src).getData()[n]);
     }
     void insertData(const char * src, size_t /*length*/) override;
-    bool decodeTiDBRowV2Datum(size_t cursor, const String & raw_value, size_t length, bool force_decode) override;
+    bool decodeTiDBRowV2Datum(
+        size_t cursor,
+        const String & raw_value,
+        size_t length,
+        bool force_decode,
+        bool decode_as_unsigned) override;
     void insertDefault() override { data.push_back(T()); }
     void insertManyDefaults(size_t length) override { data.resize_fill(data.size() + length, T()); }
     void insert(const Field & x) override { data.push_back(DB::get<typename NearestFieldType<T>::Type>(x)); }

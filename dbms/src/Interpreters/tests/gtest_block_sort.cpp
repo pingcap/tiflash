@@ -14,6 +14,7 @@
 
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnsNumber.h>
+#include <DataTypes/DataTypeEnum.h>
 #include <Interpreters/sortBlock.h>
 #include <TestUtils/FunctionTestUtils.h>
 
@@ -140,6 +141,33 @@ try
             }
         }
     }
+}
+CATCH
+
+TEST_F(BlockSort, EnumSortedByIndex)
+try
+{
+    /// Like MySQL, TiDB sorts an enum by the indexes of its elements (the order in the
+    /// column definition) instead of by their names.
+    const auto enum_type = std::make_shared<DataTypeEnum16>(DataTypeEnum16::Values{{"b", 1}, {"a", 2}, {"2", 3}});
+    auto enum_col = enum_type->createColumn();
+    enum_col->insert(Field(Int64(3)));
+    enum_col->insert(Field(Int64(1)));
+    enum_col->insert(Field(Int64(2)));
+
+    Block block({ColumnWithTypeAndName{std::move(enum_col), enum_type, "e"}, toVec<Int64>("id", {0, 1, 2})});
+
+    SortDescription description;
+    description.emplace_back("e", 1, 0);
+    sortBlock(block, description);
+
+    const auto * id_col = typeid_cast<const ColumnInt64 *>(block.getByName("id").column.get());
+    ASSERT_TRUE(id_col);
+    ASSERT_EQ(id_col->size(), 3);
+    /// Sorted by the element indexes 1, 2, 3, i.e. b, a, '2'.
+    ASSERT_EQ(id_col->getInt(0), 1);
+    ASSERT_EQ(id_col->getInt(1), 2);
+    ASSERT_EQ(id_col->getInt(2), 0);
 }
 CATCH
 

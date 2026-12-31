@@ -13,14 +13,17 @@
 // limitations under the License.
 
 #include <AggregateFunctions/AggregateFunctionSum.h>
+#include <Columns/ColumnVector.h>
 #include <Columns/ColumnsNumber.h>
 #include <DataTypes/DataTypeDecimal.h>
+#include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <TestUtils/AggregationTestUtils.h>
 #include <TestUtils/TiFlashTestBasic.h>
 #include <TestUtils/mockExecutor.h>
+#include <TiDB/Collation/Collator.h>
 
 #include <tuple>
 #include <vector>
@@ -95,6 +98,37 @@ public:
     {
         return DB::AggregateFunctionFactory::instance().get(*TiFlashTestEnv::getContext(), agg_name, {data_type}, {});
     }
+
+    template <typename T>
+    Int64 evalMinMaxEnum(
+        const String & agg_name,
+        const DataTypePtr & enum_type,
+        const std::vector<Int64> & values,
+        const TiDB::TiDBCollatorPtr & collator)
+    {
+        auto agg_ptr
+            = DB::AggregateFunctionFactory::instance().get(*TiFlashTestEnv::getContext(), agg_name, {enum_type}, {});
+        TiDB::TiDBCollators collators;
+        if (collator != nullptr)
+            collators.push_back(collator);
+        agg_ptr->setCollators(collators);
+
+        auto data_col = ColumnVector<T>::create();
+        for (const auto value : values)
+            data_col->insert(static_cast<T>(value));
+
+        Arena arena;
+        auto * place = arena.alignedAlloc(agg_ptr->sizeOfData(), agg_ptr->alignOfData());
+        agg_ptr->create(place);
+        const IColumn * cols[] = {data_col.get()};
+        for (size_t i = 0; i < values.size(); ++i)
+            agg_ptr->add(place, cols, i, &arena);
+
+        auto result_col = agg_ptr->getReturnType()->createColumn();
+        agg_ptr->insertResultInto(place, *result_col, &arena);
+        agg_ptr->destroy(place);
+        return result_col->getInt(0);
+    }
 };
 
 TEST_F(ExecutorAggFuncReturnTypeTestRunner, AggregationSum)
@@ -145,6 +179,33 @@ try
             string_type,
             {Field(long_max), Field(long_min), Field(String("middle")), Field(long_min)}),
         2);
+}
+CATCH
+
+TEST_F(ExecutorAggFuncReturnTypeTestRunner, AggregationMinMaxEnumWithCollation)
+try
+{
+    const auto enum8_type = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{{"b", 1}, {"a", 2}, {"C", 3}});
+    const auto enum16_type = std::make_shared<DataTypeEnum16>(DataTypeEnum16::Values{{"b", 1}, {"a", 2}, {"C", 3}});
+    const auto * ci_collator = TiDB::ITiDBCollator::getCollator(TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+    /// The enum values 1, 2, 3 correspond to the element names "b", "a", "C".
+    const std::vector<Int64> values{1, 2, 3};
+
+    /// Without a collator the element names are compared by bytes: "C" < "a" < "b".
+    ASSERT_EQ(evalMinMaxEnum<Int8>("min", enum8_type, values, nullptr), 3);
+    ASSERT_EQ(evalMinMaxEnum<Int8>("max", enum8_type, values, nullptr), 1);
+    ASSERT_EQ(evalMinMaxEnum<Int16>("min", enum16_type, values, nullptr), 3);
+    ASSERT_EQ(evalMinMaxEnum<Int16>("max", enum16_type, values, nullptr), 1);
+
+    /// With utf8mb4_general_ci the element names are compared case-insensitively: "a" < "b" < "C".
+    ASSERT_EQ(evalMinMaxEnum<Int8>("min", enum8_type, values, ci_collator), 2);
+    ASSERT_EQ(evalMinMaxEnum<Int8>("max", enum8_type, values, ci_collator), 3);
+    ASSERT_EQ(evalMinMaxEnum<Int16>("min", enum16_type, values, ci_collator), 2);
+    ASSERT_EQ(evalMinMaxEnum<Int16>("max", enum16_type, values, ci_collator), 3);
+
+    /// Window aggregates must use the same comparison.
+    ASSERT_EQ(evalMinMaxEnum<Int8>("min_for_window", enum8_type, values, ci_collator), 2);
+    ASSERT_EQ(evalMinMaxEnum<Int8>("max_for_window", enum8_type, values, ci_collator), 3);
 }
 CATCH
 

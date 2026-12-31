@@ -17,10 +17,15 @@
 #pragma once
 
 #include <Columns/ColumnConst.h>
+#include <Columns/ColumnNullable.h>
+#include <Columns/ColumnString.h>
 #include <Columns/ColumnVector.h>
 #include <Common/HashTable/HashMap.h>
 #include <DataTypes/IDataType.h>
+#include <TiDB/Collation/Collator.h>
 
+#include <limits>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +43,23 @@ class IDataTypeEnum : public IDataType
 public:
     virtual Field castToName(const Field & value_or_name) const = 0;
     virtual Field castToValue(const Field & value_or_name) const = 0;
+
+    /// Check whether the string exactly matches an element name. Used by membership
+    /// conversion (e.g. native IN set), where an unknown name must not match any row.
+    /// The match is byte-exact and doesn't consider collation, since the native path has no
+    /// collator. TiDB's DAG/MPP path casts the enum to String before IN (the least supertype
+    /// of Enum and String is String), so it never relies on this check.
+    virtual bool hasElementName(StringRef name) const = 0;
+
+    /// Non-throwing name lookup by the numeric value of an element. Values that don't
+    /// correspond to any element (including the invalid value 0) are represented as an
+    /// empty string, which is the same as TiDB. Used to compare enum values by name.
+    virtual StringRef getNameForValueOrEmpty(Int64 value) const = 0;
+
+    /// Materialize the enum column as a String column that contains the names of the elements.
+    /// It follows TiDB's semantics: the value 0 and values without a corresponding element
+    /// are converted to an empty string. Used by string contexts, e.g. comparison and order by.
+    virtual ColumnPtr convertToNameColumn(const IColumn & column) const = 0;
 
     bool isParametric() const override { return true; }
     bool haveSubtypes() const override { return false; }
@@ -83,6 +105,19 @@ public:
     std::string getName() const override { return name; }
     const char * getFamilyName() const override;
 
+    bool hasElementName(StringRef name) const override
+    {
+        return name_to_value_map.find(name) != std::end(name_to_value_map);
+    }
+
+    /// Check whether the value is one of the enum's defined numeric values.
+    bool hasValue(UInt64 value) const
+    {
+        if (value > static_cast<UInt64>(std::numeric_limits<FieldType>::max()))
+            return false;
+        return value_to_name_map.find(static_cast<FieldType>(value)) != value_to_name_map.end();
+    }
+
     StringRef getNameForValue(const FieldType & value) const
     {
         const auto it = value_to_name_map.find(value);
@@ -97,6 +132,53 @@ public:
         }
 
         return it->second;
+    }
+
+    /// Non-throwing version of getNameForValue. Values that don't correspond to any
+    /// element (including the invalid value 0) are represented as an empty string,
+    /// which is the same as TiDB.
+    StringRef getNameForValueOrEmpty(Int64 value) const override
+    {
+        const auto converted = static_cast<FieldType>(value);
+        if (static_cast<Int64>(converted) != value)
+            return StringRef("", 0);
+
+        const auto it = value_to_name_map.find(converted);
+        if (it == std::end(value_to_name_map))
+            return StringRef("", 0);
+        return it->second;
+    }
+
+    /// Find the value of an element by name. If `collator` is not null, the name is
+    /// matched according to the collation, which is the same as TiDB's `ParseEnumName`.
+    /// Returns std::nullopt if the name doesn't match any element.
+    std::optional<FieldType> tryGetValue(StringRef name, const TiDB::TiDBCollatorPtr & collator = nullptr) const
+    {
+        const auto it = name_to_value_map.find(name);
+        if (it != std::end(name_to_value_map))
+            return it->getMapped();
+
+        /// The name may be equal to some element under the given collation even if
+        /// it is not byte-equal, e.g. when the collation is case-insensitive or ignores
+        /// trailing spaces. This is the same as TiDB's `ParseEnumName`.
+        if (collator != nullptr)
+        {
+            for (const auto & element : values)
+            {
+                if (collator->compare(element.first.data(), element.first.size(), name.data, name.size) == 0)
+                    return element.second;
+            }
+        }
+
+        return std::nullopt;
+    }
+
+    /// Same as tryGetValue, but returns 0 if the name doesn't match any element.
+    /// TiDB treats such a value as an invalid enum value.
+    FieldType getValueOrZero(StringRef name, const TiDB::TiDBCollatorPtr & collator = nullptr) const
+    {
+        const auto value = tryGetValue(name, collator);
+        return value.has_value() ? *value : 0;
     }
 
     bool hasElement(StringRef name) const
@@ -118,6 +200,7 @@ public:
 
     Field castToName(const Field & value_or_name) const override;
     Field castToValue(const Field & value_or_name) const override;
+    ColumnPtr convertToNameColumn(const IColumn & column) const override;
 
     void serializeBinary(const Field & field, WriteBuffer & ostr) const override;
     void deserializeBinary(Field & field, ReadBuffer & istr) const override;

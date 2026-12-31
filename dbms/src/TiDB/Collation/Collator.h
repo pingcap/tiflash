@@ -68,6 +68,10 @@ public:
     /// de-rewritten - the "New CI Collation" will flip the sign of the collation ID.
     static TiDBCollatorPtr getCollator(int32_t id);
 
+    /// Same as getCollator(int32_t), but returns nullptr with a warning for unimplemented
+    /// collation IDs instead of throwing, for collations carried by TiDB requests.
+    static TiDBCollatorPtr tryGetCollator(int32_t id);
+
     /// Get the collator according to collator name
     static TiDBCollatorPtr getCollator(const std::string & name);
 

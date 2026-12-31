@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/Logger.h>
 #include <Poco/String.h>
 #include <TiDB/Collation/Collator.h>
 #include <TiDB/Collation/CollatorUtils.h>
+#include <common/logger_useful.h>
 
 #include <cassert>
 #include <unordered_map>
@@ -997,6 +999,15 @@ TiDBCollatorPtr ITiDBCollator::getCollator(int32_t id)
     throw DB::Exception(
         fmt::format("{}: invalid collation ID: {}", __PRETTY_FUNCTION__, id),
         DB::ErrorCodes::LOGICAL_ERROR);
+}
+
+TiDBCollatorPtr ITiDBCollator::tryGetCollator(int32_t id)
+{
+    const auto & id_map = tidb_collator_map.id_map;
+    if (auto it = id_map.find(id); it != id_map.end())
+        return it->second;
+    LOG_WARNING(DB::Logger::get(), "Unsupported collation ID: {}, fallback to binary comparison", id);
+    return nullptr;
 }
 
 TiDBCollatorPtr ITiDBCollator::getCollator(const std::string & name)

@@ -72,7 +72,12 @@ public:
     StringRef getDataAt(size_t) const override;
     /// Will insert null value if pos=nullptr
     void insertData(const char * pos, size_t length) override;
-    bool decodeTiDBRowV2Datum(size_t cursor, const String & raw_value, size_t length, bool force_decode) override;
+    bool decodeTiDBRowV2Datum(
+        size_t cursor,
+        const String & raw_value,
+        size_t length,
+        bool force_decode,
+        bool decode_as_unsigned) override;
     void insertFromDatumData(const char *, size_t) override;
     StringRef serializeValueIntoArena(
         size_t n,
