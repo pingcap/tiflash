@@ -89,6 +89,48 @@ not_path	3	1
 path	1	1
 path	3	1
 
+# A partial component narrows the search to /src/. The SQL filter
+# still has to eliminate id 1 before taking the first match.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and path like '/src/c%' order by fts_match_word('parser',title) desc limit 1;
+    select id from test.fts_ci_files where fts_match_word('parser',title) and path like '/src/c%' order by fts_match_word('parser',title) desc limit 1;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection).*ftsIndex:(?!top[0-9]).*filter\([^()]*\.path\).*_FTS_SCORE.*
+id
+3
+
+# Both compiler rows contain mpil but neither starts with it. The OR
+# can use a prefilter only if both branches supply a necessary condition.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or path like '/src/c%');
+    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or path like '/src/c%');
+    explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or id=3);
+    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or id=3);
+TiDB_JSON
+{#REGEXP}^(?=.*Selection).*ftsIndex:.*\.body\b.*\bOR\b.*\.path\b.*
+id
+3
+TiDB_JSON
+{#REGEXP}^(?=.*Selection).*ftsIndex:[^ ()]+ IN [^ ]*\.title\b(?!.*\.body\b).*
+id
+3
+
+# Complementing a lossy term would drop both compiler rows.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_files where fts_match_word('parser',title) and body not like 'mpil%' order by id;
+    select id from test.fts_ci_files where fts_match_word('parser',title) and body ilike '%PIL%' order by id;
+    select id from test.fts_ci_files where fts_match_word('parser',title) and body like '%pi%' order by id;
+id
+1
+2
+3
+id
+1
+2
+id
+1
+2
+
 func> fts_state check {phase} fts_ci_files "id=1" title "body with parser ngram"
 endfor>
 func> fts_state resume
