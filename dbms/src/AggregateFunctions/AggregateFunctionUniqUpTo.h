@@ -25,6 +25,7 @@
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <IO/ReadHelpers.h>
+#include <common/unaligned.h>
 
 namespace DB
 {
@@ -37,21 +38,15 @@ namespace DB
   */
 
 template <typename T>
-struct __attribute__((__packed__)) AggregateFunctionUniqUpToData : AggregationCollatorsWrapper<false>
+struct AggregateFunctionUniqUpToData : AggregationCollatorsWrapper<false>
 {
-    /** If count == threshold + 1 - this means that it is "overflowed" (values greater than threshold).
-  * In this case (for example, after calling the merge function), the `data` array does not necessarily contain the initialized values
-  * - example: combine a state in which there are few values, with another state that has overflowed;
-  *   then set count to `threshold + 1`, and values from another state are not copied.
-  */
+    /// A count of threshold + 1 denotes overflow. The stored values are then unused.
     UInt8 count = 0;
 
-    T * data;
-
+    static size_t sizeOfData(UInt8 threshold) { return sizeof(AggregateFunctionUniqUpToData) + sizeof(T) * threshold; }
 
     size_t size() const { return count; }
 
-    /// threshold - for how many elements there is room in a `data`.
     void insert(T x, UInt8 threshold)
     {
         /// The state is already full - nothing needs to be done.
@@ -60,12 +55,12 @@ struct __attribute__((__packed__)) AggregateFunctionUniqUpToData : AggregationCo
 
         /// Linear search for the matching element.
         for (size_t i = 0; i < count; ++i)
-            if (data[i] == x)
+            if (valueAt(i) == x)
                 return;
 
         /// Did not find the matching element. If there is room for one more element, insert it.
         if (count < threshold)
-            data[count] = x;
+            unalignedStore<T>(values() + count * sizeof(T), x);
 
         /// After increasing count, the state may be overflowed.
         ++count;
@@ -84,16 +79,15 @@ struct __attribute__((__packed__)) AggregateFunctionUniqUpToData : AggregationCo
         }
 
         for (size_t i = 0; i < rhs.count; ++i)
-            insert(rhs.data[i], threshold);
+            insert(rhs.valueAt(i), threshold);
     }
 
     void write(WriteBuffer & wb, UInt8 threshold) const
     {
         writeBinary(count, wb);
 
-        /// Write values only if the state is not overflowed. Otherwise, they are not needed, and only the fact that the state is overflowed is important.
-        if (count <= threshold)
-            wb.write(reinterpret_cast<const char *>(&data[0]), count * sizeof(data[0]));
+        if (count && count <= threshold)
+            wb.write(values(), count * sizeof(T));
         writeCollators(wb);
     }
 
@@ -101,8 +95,8 @@ struct __attribute__((__packed__)) AggregateFunctionUniqUpToData : AggregationCo
     {
         readBinary(count, rb);
 
-        if (count <= threshold)
-            rb.read(reinterpret_cast<char *>(&data[0]), count * sizeof(data[0]));
+        if (count && count <= threshold)
+            rb.readStrict(values(), count * sizeof(T));
         readCollators(rb);
     }
 
@@ -110,6 +104,12 @@ struct __attribute__((__packed__)) AggregateFunctionUniqUpToData : AggregationCo
     {
         insert(static_cast<const ColumnVector<T> &>(column).getData()[row_num], threshold);
     }
+
+private:
+    /// The arena reserves space for the values immediately after the count, without alignment padding.
+    char * values() { return reinterpret_cast<char *>(this + 1); }
+    const char * values() const { return reinterpret_cast<const char *>(this + 1); }
+    T valueAt(size_t i) const { return unalignedLoad<T>(values() + i * sizeof(T)); }
 };
 
 
@@ -149,7 +149,7 @@ public:
         : threshold(threshold)
     {}
 
-    size_t sizeOfData() const override { return sizeof(AggregateFunctionUniqUpToData<T>) + sizeof(T) * threshold; }
+    size_t sizeOfData() const override { return AggregateFunctionUniqUpToData<T>::sizeOfData(threshold); }
 
     String getName() const override { return "uniqUpTo"; }
 
@@ -208,10 +208,7 @@ public:
             num_args = arguments.size();
     }
 
-    size_t sizeOfData() const override
-    {
-        return sizeof(AggregateFunctionUniqUpToData<UInt64>) + sizeof(UInt64) * threshold;
-    }
+    size_t sizeOfData() const override { return AggregateFunctionUniqUpToData<UInt64>::sizeOfData(threshold); }
 
     String getName() const override { return "uniqUpTo"; }
 
