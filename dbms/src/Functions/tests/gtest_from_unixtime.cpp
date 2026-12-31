@@ -412,6 +412,30 @@ try
             createColumn<Decimal256>(std::make_tuple(30, 20), decimal_30_20_data),
             createConstColumn<String>(1, format_data_with_fsp)));
 
+    /// Halfway values round up (round away from zero), matching TiDB's round-half-up behavior
+    std::vector<String> tie_data{"100.0000005", "100.0000025"};
+    InferredDataVector<MyDateTime> tie_date_time_result{
+        MyDateTime(1970, 1, 1, 0, 1, 40, 1).toPackedUInt(),
+        MyDateTime(1970, 1, 1, 0, 1, 40, 3).toPackedUInt(),
+    };
+    std::vector<String> tie_string_result{"1970-01-01 00:01:40.000001", "1970-01-01 00:01:40.000003"};
+    std::vector<Int32> tie_null_map{0, 0};
+
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), tie_date_time_result, tie_null_map),
+        executeFunction(func_name, createColumn<Decimal128>(std::make_tuple(12, 7), tie_data)));
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>(tie_string_result, tie_null_map),
+        executeFunction(
+            func_name,
+            createColumn<Decimal128>(std::make_tuple(12, 7), tie_data),
+            createConstColumn<String>(2, format_data_with_fsp)));
+
+    std::vector<String> tie_256_data{"100.00000050000000000000", "100.00000250000000000000"};
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), tie_date_time_result, tie_null_map),
+        executeFunction(func_name, createColumn<Decimal256>(std::make_tuple(30, 20), tie_256_data)));
+
     /// Carry past INT32_MAX must yield NULL instead of overflowing or keeping micro_second = 1000000
     std::vector<String> boundary_data{"2147483647.9999994", "2147483647.9999999"};
     InferredDataVector<MyDateTime> boundary_date_time_result{

@@ -1605,7 +1605,7 @@ public:
                     fsp_part *= scale_multiplier[scale];
                 else
                 {
-                    /// according to TiDB impl, should use half even round mode
+                    /// Round half up (round away from zero), matching TiDB's types.RoundFrac
                     if (fsp_part % scale_round_divisor_64 >= scale_round_divisor_64 / 2)
                         fsp_part = (fsp_part / scale_round_divisor_64) + 1;
                     else
