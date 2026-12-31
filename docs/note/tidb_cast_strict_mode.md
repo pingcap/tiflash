@@ -25,10 +25,11 @@ For example, combining `BIGINT(19) UNSIGNED` and `BIGINT(20) UNSIGNED` preserves
 `18446744073709551615` in TiFlash and MySQL 8.0.46. TiDB at `edfca069d099`
 returns zero for that value when the width change triggers `CastIntAsInt`.
 
-Nullable CASTs read the original column in place. Conversions that can fail or
-warn skip NULL rows, whose nested values may contain invalid text or overflowing
-numbers. Simple numeric widening can process the whole vector and reuse the
-input NULL map. A NULL input to a non-nullable target raises an error.
+CAST reads the original column in place. Only conversions between two nullable
+types need to check the input NULL map inside the loop. Conversions that can
+fail or warn skip NULL rows, while simple numeric widening can process the
+whole vector and reuse the map. For a non-nullable target, TiFlash checks a
+nullable input once per block and rejects any NULL produced during conversion.
 
 Short-circuited AND and OR expressions must also skip conversions that could
 throw on unselected rows. The planner conservatively treats ordinary CASTs
@@ -46,6 +47,7 @@ truncation and fails a strict INSERT.
 ## Verification
 
 `StrictCast.NullableInput` checks NULL propagation and reuse of the input NULL map.
+`StrictCast.InputAndResultNullability` covers all four input and result combinations.
 `StrictCast.NumericWhitespace` and `StrictCast.RealPrefixWithBinaryPadding`
 check trailing whitespace, NUL padding and incomplete exponents.
 Compare DOUBLE results numerically because the serializers can use different exponent formats.

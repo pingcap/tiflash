@@ -423,7 +423,9 @@ protected:
         ColumnsWithTypeAndName args{input, createConstColumn<String>(input.column->size(), target, "target")};
         auto function = builder.build(args);
         const auto warnings = getDAGContext().getWarningCount();
-        const bool can_reject_null = input.type->isNullable() && !function->getReturnType()->isNullable();
+        const auto & result_type = function->getReturnType();
+        const bool can_reject_null = (input.type->isNullable() && !result_type->isNullable())
+            || (result_type->isMyDateOrMyDateTime() && !input.type->isMyDateOrMyDateTime());
         EXPECT_EQ(function->canThrow(), can_reject_null || getDAGContext().canThrowOnTruncate());
         EXPECT_EQ(warnings, getDAGContext().getWarningCount());
         Block block(args);
@@ -728,6 +730,27 @@ TEST_F(StrictCast, NullAndMaskedRows)
     function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{0, 1});
     ASSERT_COLUMN_EQ(createColumn<Float64>({0, 3}), block.getByPosition(2));
     EXPECT_THROW(function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{1, 0}), TiFlashException);
+}
+
+TEST_F(StrictCast, InputAndResultNullability)
+{
+    const auto text = createColumn<String>({"3", "4"});
+    ASSERT_COLUMN_EQ(createColumn<Int64>({3, 4}), cast(text, "Int64"));
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({3, 4}), cast(text, "Nullable(Int64)"));
+    ASSERT_COLUMN_EQ(createColumn<Int64>({3, 4}), cast(createColumn<Nullable<String>>({"3", "4"}), "Int64"));
+    const auto nullable_text = createColumn<Nullable<String>>({"3", {}});
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({3, {}}), cast(nullable_text, "Nullable(Int64)"));
+    EXPECT_THROW(cast(nullable_text, "Int64"), Exception);
+
+    // Conversion itself may produce NULL even without an input NULL map.
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({{{2021, 10, 26, 16, 8, 59, 0}}, {}}, 6),
+        cast(createColumn<String>({"2021-10-26 16:08:59", "invalid"}), "Nullable(MyDateTime(6))"));
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn<false>({{{2021, 10, 26, 16, 8, 59, 0}}}, 6),
+        cast(createColumn<Int64>({20211026160859}), "MyDateTime(6)"));
+    policy(loose_mode, loose_flags);
+    EXPECT_THROW(cast(createColumn<String>({"invalid"}), "MyDateTime(6)"), Exception);
 }
 
 TEST_F(StrictCast, NullableInput)
