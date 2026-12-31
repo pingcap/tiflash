@@ -2264,20 +2264,79 @@ private:
             && !from_inner_type->isParametric() && !from_inner_type->isString();
     }
 
+    static WrapperType createNullableWrapper(WrapperType convert)
+    {
+        return [convert = std::move(convert)](
+                   Block & block,
+                   const ColumnNumbers & arguments,
+                   size_t result,
+                   bool in_union_,
+                   const tipb::FieldType & tidb_tp_,
+                   const Context & context_) {
+            const auto & arg = block.getByPosition(arguments.front());
+            const auto & input = static_cast<const ColumnNullable &>(*arg.column);
+            const auto & null_map = input.getNullMapData();
+            const size_t rows = null_map.size();
+            const size_t nulls = convert ? countBytesInFilter(null_map) : rows;
+            auto & res = block.getByPosition(result);
+            if (nulls && !res.type->isNullable())
+                throw Exception{
+                    "Cannot convert NULL value to non-Nullable type",
+                    ErrorCodes::CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN};
+            if (nulls == rows)
+            {
+                res.column = res.type->createColumnConstWithDefaultValue(rows)->convertToFullColumnIfConst();
+                return;
+            }
+
+            // A NULL row can hide invalid text or an overflowing number. Never cast its nested value.
+            auto nested = input.getNestedColumnPtr();
+            if (nulls)
+            {
+                IColumn::Filter keep(rows);
+                for (size_t i = 0; i < rows; ++i)
+                    keep[i] = !null_map[i];
+                nested = nested->filter(keep, rows - nulls);
+            }
+            Block tmp{{std::move(nested), removeNullable(arg.type), arg.name}, {nullptr, res.type, res.name}};
+            convert(tmp, {0}, 1, in_union_, tidb_tp_, context_);
+            auto & converted = tmp.getByPosition(1).column;
+            if (!nulls)
+            {
+                res.column = std::move(converted);
+                return;
+            }
+
+            // Copy whole nullable ranges so NULLs produced by the conversion are preserved too.
+            if (auto materialized = converted->convertToFullColumnIfConst())
+                converted = std::move(materialized);
+            RUNTIME_CHECK(converted->isColumnNullable() && converted->size() == rows - nulls);
+            auto expanded = converted->cloneEmpty();
+            expanded->reserve(rows);
+            size_t source = 0;
+            for (size_t begin = 0; begin < rows;)
+            {
+                size_t end = begin + 1;
+                while (end < rows && null_map[end] == null_map[begin])
+                    ++end;
+                if (null_map[begin])
+                    expanded->insertManyDefaults(end - begin);
+                else
+                {
+                    expanded->insertRangeFrom(*converted, source, end - begin);
+                    source += end - begin;
+                }
+                begin = end;
+            }
+            res.column = std::move(expanded);
+        };
+    }
+
     WrapperType prepare(const DataTypePtr & from_type, const DataTypePtr & to_type) const
     {
+        // Nullable(Nothing) has no nested conversion.
         if (from_type->onlyNull())
-        {
-            return [](Block & block,
-                      const ColumnNumbers &,
-                      const size_t result,
-                      bool,
-                      const tipb::FieldType &,
-                      const Context &) {
-                auto & res = block.getByPosition(result);
-                res.column = res.type->createColumnConstWithDefaultValue(block.rows())->convertToFullColumnIfConst();
-            };
-        }
+            return createNullableWrapper(nullptr);
 
         if (isIdentityCast(from_type, to_type))
             return createIdentityWrapper(from_type);
@@ -2286,35 +2345,7 @@ private:
 
         auto fn_convert = createWrapper(from_inner_type, to_inner_type, to_type->isNullable());
         if (from_type->isNullable())
-        {
-            return [fn_convert, to_type](
-                       Block & block,
-                       const ColumnNumbers & arguments,
-                       size_t result,
-                       bool in_union_,
-                       const tipb::FieldType & tidb_tp_,
-                       const Context & context_) {
-                const auto & from_col = block.getByPosition(arguments[0]).column;
-                const auto & from_nullable_col = static_cast<const ColumnNullable &>(*from_col);
-                const auto & from_null_map = from_nullable_col.getNullMapData();
-                const bool has_null = !mem_utils::memoryIsZero(from_null_map.data(), from_null_map.size());
-                if (has_null && !to_type->isNullable())
-                    throw Exception{
-                        "Cannot convert NULL value to non-Nullable type",
-                        ErrorCodes::CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN};
-
-                Block tmp_block = createBlockWithNestedColumns(block, arguments);
-                const auto convert = [&](Block & b, const ColumnNumbers & args, size_t res) {
-                    fn_convert(b, args, res, in_union_, tidb_tp_, context_);
-                };
-                // A NULL row can carry any nested value, including invalid text or an overflowing number.
-                if (has_null)
-                    executeOnNonNullRows("tidb_cast", tmp_block, arguments, result, from_null_map, convert);
-                else
-                    convert(tmp_block, arguments, result);
-                block.getByPosition(result).column = tmp_block.getByPosition(result).column;
-            };
-        }
+            return createNullableWrapper(std::move(fn_convert));
         else
         {
             if (isIdentityCast(from_inner_type, to_inner_type) && to_type->isNullable())

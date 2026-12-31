@@ -423,7 +423,8 @@ protected:
         ColumnsWithTypeAndName args{input, createConstColumn<String>(input.column->size(), target, "target")};
         auto function = builder.build(args);
         const auto warnings = getDAGContext().getWarningCount();
-        EXPECT_EQ(function->canThrow(), getDAGContext().canThrowOnTruncate());
+        const bool can_reject_null = input.type->isNullable() && !function->getReturnType()->isNullable();
+        EXPECT_EQ(function->canThrow(), can_reject_null || getDAGContext().canThrowOnTruncate());
         EXPECT_EQ(warnings, getDAGContext().getWarningCount());
         Block block(args);
         block.insert({nullptr, function->getReturnType(), "result"});
@@ -705,6 +706,28 @@ TEST_F(StrictCast, NullAndMaskedRows)
     function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{0, 1});
     ASSERT_COLUMN_EQ(createColumn<Float64>({0, 3}), block.getByPosition(2));
     EXPECT_THROW(function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{1, 0}), TiFlashException);
+}
+
+TEST_F(StrictCast, NullableInput)
+{
+    // Keep invalid nested values under NULLs, including a run between two valid ranges.
+    auto input = createColumn<String>({"2x", "3", "4", "bad", "1e309", "5", "6x"});
+    input.type = makeNullable(input.type);
+    input.column = ColumnNullable::create(input.column, createColumn<UInt8>({1, 0, 0, 1, 1, 0, 1}).column);
+    const auto expected = createColumn<Nullable<Float64>>({{}, 3, 4, {}, {}, 5, {}});
+    ASSERT_COLUMN_EQ(expected, cast(input, "Nullable(Float64)"));
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(expected, cast(input, "Nullable(Float64)"));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 0);
+
+    ASSERT_COLUMN_EQ(createColumn<Int64>({3, 4}), cast(createColumn<Nullable<Int64>>({3, 4}), "Int64"));
+    EXPECT_THROW(cast(createColumn<Nullable<Int64>>({3, {}}), "Int64"), Exception);
+    EXPECT_THROW(cast(createOnlyNullColumn(2), "Int64"), Exception);
+
+    // The invalid non-NULL input also produces a NULL during conversion.
+    ASSERT_COLUMN_EQ(
+        createDateTimeColumn({{}, {{2021, 10, 26, 16, 8, 59, 0}}, {}, {}}, 6),
+        cast(createColumn<Nullable<Int64>>({{}, 20211026160859, -20211026160859, {}}), "Nullable(MyDateTime(6))"));
 }
 
 TEST_F(TestTidbConversion, castIntAsInt)
