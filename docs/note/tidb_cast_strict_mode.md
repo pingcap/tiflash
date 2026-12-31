@@ -25,12 +25,15 @@ For example, combining `BIGINT(19) UNSIGNED` and `BIGINT(20) UNSIGNED` preserves
 `18446744073709551615` in TiFlash and MySQL 8.0.46. TiDB at `edfca069d099`
 returns zero for that value when the width change triggers `CastIntAsInt`.
 
-When the target is nullable, the conversion skips NULL rows because their
-nested values can contain invalid text or overflowing numbers. A NULL input
-to a non-nullable target raises an error. Short-circuited AND and OR expressions
-must also skip conversions on unselected rows. The planner conservatively treats
-ordinary CASTs as potentially throwing under the strict truncation policy.
-This can add filtering work for partially selected blocks.
+Nullable CASTs read the original column in place. Conversions that can fail or
+warn skip NULL rows, whose nested values may contain invalid text or overflowing
+numbers. Simple numeric widening can process the whole vector and reuse the
+input NULL map. A NULL input to a non-nullable target raises an error.
+
+Short-circuited AND and OR expressions must also skip conversions that could
+throw on unselected rows. The planner conservatively treats ordinary CASTs
+as potentially throwing under the strict truncation policy. This can add
+filtering work for partially selected blocks.
 
 ## String to DOUBLE
 
@@ -42,7 +45,9 @@ truncation and fails a strict INSERT.
 
 ## Verification
 
-`StrictCast.RealPrefixWithBinaryPadding` checks NUL handling and truncation.
+`StrictCast.NullableInput` checks NULL propagation and reuse of the input NULL map.
+`StrictCast.NumericWhitespace` and `StrictCast.RealPrefixWithBinaryPadding`
+check trailing whitespace, NUL padding and incomplete exponents.
 Compare DOUBLE results numerically because the serializers can use different exponent formats.
 `StrictCast.CastMetadata` checks both UNION policies in one expression chain.
 `ShortCircuit.StrictCastSkipsUnusedRows` selects and skips the same invalid input.

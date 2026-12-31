@@ -517,6 +517,28 @@ TEST_F(StrictCast, RealPrefixWithBinaryPadding)
     }
 }
 
+TEST_F(StrictCast, NumericWhitespace)
+{
+    // Go's strings.TrimSpace includes NEXT LINE, NO-BREAK SPACE and IDEOGRAPHIC SPACE.
+    const String spaces = " \t\r\n\xC2\x85\xC2\xA0\xE3\x80\x80";
+    ASSERT_COLUMN_EQ(
+        createColumn<Int64>({-12, 34}),
+        cast(createColumn<String>({spaces + "-12" + spaces, "+34 "}), "Int64"));
+    ASSERT_COLUMN_EQ(
+        createColumn<Float64>({0, 2, -125}),
+        cast(createColumn<String>({spaces, "2e" + spaces, spaces + "-1.25E+2" + spaces}), "Float64"));
+    ASSERT_EQ(getDAGContext().getWarningCount(), 0);
+    EXPECT_THROW(cast(createColumn<String>({"-" + spaces}), "UInt64", {}, true), TiFlashException);
+    EXPECT_THROW(cast(createColumn<String>({"+" + spaces}), "Int64"), TiFlashException);
+    EXPECT_THROW(cast(createColumn<String>({"2e+" + spaces}), "Float64"), TiFlashException);
+    for (const auto * target : {"Int64", "Float64"})
+        EXPECT_THROW(cast(createColumn<String>({"12" + spaces + "3"}), target), TiFlashException);
+
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(createColumn<Float64>({12, 0}), cast(createColumn<String>({"12 3", "0x10"}), "Float64"));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 2);
+}
+
 TEST_F(StrictCast, CastMetadata)
 {
     auto input = createColumn<String>({"-1"}, "input");
@@ -715,7 +737,15 @@ TEST_F(StrictCast, NullableInput)
     input.type = makeNullable(input.type);
     input.column = ColumnNullable::create(input.column, createColumn<UInt8>({1, 0, 0, 1, 1, 0, 1}).column);
     const auto expected = createColumn<Nullable<Float64>>({{}, 3, 4, {}, {}, 5, {}});
-    ASSERT_COLUMN_EQ(expected, cast(input, "Nullable(Float64)"));
+    const auto converted = cast(input, "Nullable(Float64)");
+    ASSERT_COLUMN_EQ(expected, converted);
+    ASSERT_EQ(
+        static_cast<const ColumnNullable &>(*input.column).getNullMapColumnPtr(),
+        static_cast<const ColumnNullable &>(*converted.column).getNullMapColumnPtr());
+    auto numbers = createColumn<Float64>({2, MAX_FLOAT64, 4});
+    numbers.type = makeNullable(numbers.type);
+    numbers.column = ColumnNullable::create(numbers.column, createColumn<UInt8>({0, 1, 0}).column);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({2, {}, 4}), cast(numbers, "Nullable(Int64)"));
     policy(loose_mode, loose_flags);
     ASSERT_COLUMN_EQ(expected, cast(input, "Nullable(Float64)"));
     ASSERT_EQ(getDAGContext().getWarningCount(), 0);
@@ -725,9 +755,11 @@ TEST_F(StrictCast, NullableInput)
     EXPECT_THROW(cast(createOnlyNullColumn(2), "Int64"), Exception);
 
     // The invalid non-NULL input also produces a NULL during conversion.
+    const auto dates = createColumn<Nullable<Int64>>({{}, 20211026160859, -20211026160859, {}});
     ASSERT_COLUMN_EQ(
         createDateTimeColumn({{}, {{2021, 10, 26, 16, 8, 59, 0}}, {}, {}}, 6),
-        cast(createColumn<Nullable<Int64>>({{}, 20211026160859, -20211026160859, {}}), "Nullable(MyDateTime(6))"));
+        cast(dates, "Nullable(MyDateTime(6))"));
+    EXPECT_FALSE(dates.column->isNullAt(2));
 }
 
 TEST_F(TestTidbConversion, castIntAsInt)

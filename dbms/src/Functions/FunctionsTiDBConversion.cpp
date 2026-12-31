@@ -49,31 +49,25 @@ namespace TiDBCast
 {
 namespace
 {
-std::string_view trimSpace(std::string_view value)
+// Match Go's strings.TrimSpace. Check trailing whitespace only if the number ends early.
+std::string_view trimLeadingSpace(std::string_view value)
 {
-    // strings.TrimSpace in TiDB includes Unicode separators and NEXT LINE.
-    const auto space_length = [](std::string_view text) -> size_t {
-        const auto c = static_cast<UInt8>(text.front());
-        if (c < 0x80)
-            return c == ' ' || (c >= '\t' && c <= '\r');
-        const auto [code, length] = UTF8::utf8Decode(text.data(), text.size());
-        return code != UTF8::UTF8_Error && (code == 0x85 || Poco::Unicode::isSpace(code)) ? length : 0;
-    };
     while (!value.empty())
     {
-        const auto length = space_length(value);
-        if (!length)
-            break;
-        value.remove_prefix(length);
-    }
-    while (!value.empty())
-    {
-        size_t pos = value.size() - 1;
-        while (pos && UTF8::isContinuationOctet(value[pos]))
-            --pos;
-        if (space_length(value.substr(pos)) != value.size() - pos)
-            break;
-        value.remove_suffix(value.size() - pos);
+        const auto c = static_cast<UInt8>(value.front());
+        if likely (c < 0x80)
+        {
+            if (c != ' ' && (c < '\t' || c > '\r'))
+                break;
+            value.remove_prefix(1);
+        }
+        else
+        {
+            const auto [code, length] = UTF8::utf8Decode(value.data(), value.size());
+            if (code == UTF8::UTF8_Error || (code != 0x85 && !Poco::Unicode::isSpace(code)))
+                break;
+            value.remove_prefix(length);
+        }
     }
     return value;
 }
@@ -92,7 +86,12 @@ std::string_view getValidFloatPrefix(std::string_view value, DAGContext & dag)
     for (size_t i = 0; i < value.size(); ++i)
     {
         const char c = value[i];
-        if (c == '+' || c == '-')
+        if likely (c >= '0' && c <= '9')
+        {
+            saw_digit = true;
+            valid_len = i + 1;
+        }
+        else if (c == '+' || c == '-')
         {
             if (i != 0 && i - 1 != exponent_pos)
                 break;
@@ -110,9 +109,6 @@ std::string_view getValidFloatPrefix(std::string_view value, DAGContext & dag)
             if (!saw_digit || exponent_pos != std::string_view::npos)
                 break;
             exponent_pos = i;
-            // TiDB accepts a final 'e' without a truncation warning.
-            if (i + 1 == value.size())
-                return value.substr(0, i);
         }
         else if (c == '\0')
         {
@@ -120,15 +116,17 @@ std::string_view getValidFloatPrefix(std::string_view value, DAGContext & dag)
             value = value.substr(0, valid_len);
             break;
         }
-        else if (c < '0' || c > '9')
-            break;
         else
-        {
-            saw_digit = true;
-            valid_len = i + 1;
-        }
+            break;
     }
-    if (valid_len == 0 || valid_len != value.size())
+    if likely (valid_len && valid_len == value.size())
+        return value;
+
+    // TiDB accepts a single final 'e' after trimming, but not an incomplete signed exponent.
+    auto tail = value.substr(valid_len);
+    if (valid_len == exponent_pos)
+        tail.remove_prefix(1);
+    if (valid_len == 0 || !trimLeadingSpace(tail).empty())
         dag.handleTruncateError("Truncated incorrect DOUBLE value");
     return valid_len ? value.substr(0, valid_len) : "0";
 }
@@ -136,8 +134,9 @@ std::string_view getValidFloatPrefix(std::string_view value, DAGContext & dag)
 
 UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext & dag)
 {
-    auto value = trimSpace({input.data, input.size});
-    const bool negative = value.size() > 1 && value.front() == '-';
+    auto value = trimLeadingSpace({input.data, input.size});
+    // A minus followed only by whitespace is a lone sign, even in an unsigned UNION.
+    const bool negative = value.starts_with('-') && !trimLeadingSpace(value.substr(1)).empty();
     if (negative && in_union && to_unsigned)
         return 0;
     if (negative || (!value.empty() && value.front() == '+'))
@@ -152,7 +151,7 @@ UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext
     UInt64 magnitude = 0;
     const auto * const end = value.data() + value.size();
     const auto [ptr, ec] = std::from_chars(value.data(), end, magnitude);
-    if (ptr != end)
+    if unlikely (ptr != end && (ptr == value.data() || !trimLeadingSpace({ptr, end}).empty()))
         dag.handleTruncateError("cast string as integer");
     constexpr UInt64 min_magnitude = UInt64{1} << 63;
     if (ec == std::errc::result_out_of_range || (negative && magnitude > min_magnitude))
@@ -167,10 +166,14 @@ UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext
     return negative ? -magnitude : magnitude;
 }
 
-Float64 parseReal(StringRef input, DAGContext & dag)
+Float64 parseReal(const ColumnString & column, size_t row, DAGContext & dag)
 {
-    const auto prefix = getValidFloatPrefix(trimSpace({input.data, input.size}), dag);
-    const auto result = std::strtod(String(prefix).c_str(), nullptr);
+    const auto input = column.getDataAt(row);
+    const auto value = trimLeadingSpace({input.data, input.size});
+    const auto prefix = getValidFloatPrefix(value, dag);
+    // ColumnString terminates each row with NUL. Only a truncated prefix needs its own terminator.
+    const auto result = likely(prefix.size() == value.size()) ? std::strtod(prefix.data(), nullptr)
+                                                              : std::strtod(String(prefix).c_str(), nullptr);
     if (std::isinf(result))
     {
         dag.handleOverflowError("Truncated incorrect DOUBLE value");
