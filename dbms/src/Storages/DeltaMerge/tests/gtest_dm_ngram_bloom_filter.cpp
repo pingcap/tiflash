@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <magic_enum.hpp>
 #include <random>
 #include <string>
 
@@ -39,13 +40,14 @@ auto compileTrigrams(std::string_view pattern, char escape = '\\')
 
 TEST(NGramBloomFilterTest, ValidatesGramSize)
 {
-    EXPECT_EQ(parseNGramSize(2), NGramSize::Bigram);
-    EXPECT_EQ(parseNGramSize(3), NGramSize::Trigram);
-    EXPECT_FALSE(parseNGramSize(0));
-    EXPECT_FALSE(parseNGramSize(1));
-    EXPECT_FALSE(parseNGramSize(4));
-    EXPECT_FALSE(parseNGramSize(256 + 2));
-    EXPECT_FALSE(parseNGramSize(256 + 3));
+    EXPECT_EQ(tryParseNGramSize(2), NGramSize::Bigram);
+    EXPECT_EQ(tryParseNGramSize(3), NGramSize::Trigram);
+    EXPECT_FALSE(tryParseNGramSize(0));
+    EXPECT_FALSE(tryParseNGramSize(1));
+    EXPECT_FALSE(tryParseNGramSize(4));
+    EXPECT_FALSE(tryParseNGramSize(256 + 2));
+    EXPECT_FALSE(tryParseNGramSize(256 + 3));
+    EXPECT_FALSE(tryParseNGramSize((UInt64{1} << 32) + 3));
 
     constexpr auto invalid = static_cast<NGramSize>(4);
     EXPECT_TRUE(NGramBloomFilter::compilePattern("needle", '!', invalid).empty());
@@ -396,7 +398,7 @@ TEST(NGramBloomFilterTest, NecessaryGramsSurviveLiteralAndWildcardCombinations)
                 std::string row = first.text + middle.text + last.text + "!";
                 matcher->compile(pattern, '!');
                 ASSERT_TRUE(matcher->match(row.data(), row.size()));
-                for (auto gram_size : {NGramSize::Bigram, NGramSize::Trigram})
+                for (auto gram_size : magic_enum::enum_values<NGramSize>())
                 {
                     NGramBloomFilter filter(gram_size);
                     filter.add(row);

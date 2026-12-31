@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <magic_enum.hpp>
 
 namespace DB::DM
 {
@@ -29,18 +30,13 @@ namespace
 {
 constexpr UInt32 default_bit_count = NGramBloomFilter::Bytes * 8;
 
-bool isValidNGramSize(NGramSize size)
-{
-    return parseNGramSize(static_cast<UInt8>(size)).has_value();
-}
-
 // Two or three normalized Unicode scalars fit in a UInt64 at 21 bits per scalar.
 // The mask retains the last 42 or 63 bits for the chosen gram size.
 class NGramWindow
 {
 public:
     explicit NGramWindow(NGramSize gram_size_)
-        : gram_size(static_cast<UInt8>(gram_size_))
+        : gram_size(magic_enum::enum_integer(gram_size_))
         , mask((UInt64{1} << (21 * gram_size)) - 1)
     {}
 
@@ -111,7 +107,7 @@ bool containsGrams(const std::vector<UInt64> & grams, NGramBloomParameters param
 NGramBloomFilter::NGramBloomFilter(NGramSize gram_size_, UInt64 hash_count_)
     : gram_size(gram_size_)
 {
-    RUNTIME_CHECK(isValidNGramSize(gram_size));
+    RUNTIME_CHECK(magic_enum::enum_contains(gram_size));
     RUNTIME_CHECK(NGramBloomParameters::supports(hash_count_, Bytes));
     hash_count = static_cast<UInt32>(hash_count_);
     // Stop when even 16 distinct absent grams pass with probability >= 1/2
@@ -160,7 +156,7 @@ void NGramBloomFilter::add(std::string_view value)
 
 std::vector<UInt64> NGramBloomFilter::compilePattern(std::string_view pattern, char escape, NGramSize gram_size)
 {
-    if (!isValidNGramSize(gram_size) || static_cast<UInt8>(escape) >= 0x80 || pattern.size() > MaxValueBytes)
+    if (!magic_enum::enum_contains(gram_size) || static_cast<UInt8>(escape) >= 0x80 || pattern.size() > MaxValueBytes)
         return {};
 
     // Every emitted gram is necessary. Bound probe costs for large patterns
