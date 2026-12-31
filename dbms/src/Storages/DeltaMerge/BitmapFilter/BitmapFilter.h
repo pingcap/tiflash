@@ -33,6 +33,7 @@ public:
     void set(BlockInputStreamPtr & stream);
     // f[start, start+limit) = value
     void set(UInt32 start, UInt32 limit, bool value = true);
+    // Caller should ensure every row_id is in [0, size()).
     void set(std::span<const UInt32> row_ids, const FilterPtr & f);
     // If return true, all data is match and do not fill the filter.
     bool get(IColumn::Filter & f, UInt32 start, UInt32 limit) const;

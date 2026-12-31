@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <IO/Buffer/ReadBufferFromString.h>
+#include <IO/Buffer/WriteBufferFromString.h>
 #include <Storages/DeltaMerge/Index/InvertedIndex/Reader.h>
 #include <Storages/DeltaMerge/Index/InvertedIndex/Writer.h>
 #include <TestUtils/FunctionTestUtils.h>
@@ -88,7 +90,7 @@ public:
                 builder.finalize();
             }
             {
-                auto viewer = std::make_shared<InvertedIndexMemoryReader<T>>(IndexFileName);
+                auto viewer = std::make_shared<InvertedIndexMemoryReader<T>>(IndexFileName, 30);
                 search(viewer);
             }
             {
@@ -211,7 +213,7 @@ public:
                 builder.finalize();
             }
             {
-                auto viewer = std::make_shared<InvertedIndexMemoryReader<T>>(IndexFileName);
+                auto viewer = std::make_shared<InvertedIndexMemoryReader<T>>(IndexFileName, block_size * block_count);
                 search(viewer);
             }
             {
@@ -234,7 +236,7 @@ public:
                 builder.finalize();
             }
             {
-                auto viewer = std::make_shared<InvertedIndexMemoryReader<T>>(IndexFileName);
+                auto viewer = std::make_shared<InvertedIndexMemoryReader<T>>(IndexFileName, block_size * block_count);
                 searchMultiThread(viewer);
             }
             {
@@ -328,7 +330,7 @@ try
         InvertedIndexTest<UInt8>::writeBlock(builder, {1, 2, 2, 2, 3, 3, 3, 4, 4, 128}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
         builder.finalize();
     }
-    auto viewer = std::make_shared<InvertedIndexMemoryReader<UInt8>>(IndexFileName);
+    auto viewer = std::make_shared<InvertedIndexMemoryReader<UInt8>>(IndexFileName, 30);
     // search key is in the range of UInt8
     {
         auto bitmap_filter = std::make_shared<BitmapFilter>(30, false);
@@ -352,6 +354,57 @@ try
         ASSERT_EQ(bitmap_filter->toDebugString(), "000000000000000000000000000000");
     }
     Poco::File(IndexFileName).remove();
+}
+CATCH
+
+TEST(InvertedIndex, RejectsOutOfRangeRowIds)
+try
+{
+    constexpr auto BoundsIndexFileName = "test.inverted_index.bounds";
+    {
+        auto builder = InvertedIndexWriterOnDisk<Int64>(0, BoundsIndexFileName);
+        InvertedIndexTest<Int64>::writeBlock(builder, {1, 1, 2}, {0, 0, 0});
+        builder.finalize();
+    }
+    {
+        auto viewer = std::make_shared<InvertedIndexFileReader<Int64>>(BoundsIndexFileName);
+        {
+            auto bitmap = std::make_shared<BitmapFilter>(3, false);
+            viewer->search(bitmap, 2);
+            ASSERT_EQ(bitmap->toDebugString(), "001");
+        }
+        {
+            auto bitmap = std::make_shared<BitmapFilter>(2, false);
+            ASSERT_THROW(viewer->search(bitmap, 2), Exception);
+        }
+        {
+            auto bitmap = std::make_shared<BitmapFilter>(2, false);
+            viewer->search(bitmap, 1);
+            ASSERT_EQ(bitmap->toDebugString(), "11");
+        }
+    }
+    Poco::File(BoundsIndexFileName).remove();
+
+    {
+        InvertedIndexWriterInMemory<Int64> writer(50);
+        const auto column = DB::tests::createColumn<Int64>({1, 1, 2}).column;
+        writer.addBlock(*column, nullptr, [] { return true; });
+        WriteBufferFromOwnString buffer;
+        writer.saveToBuffer(buffer);
+        const auto data = buffer.releaseStr();
+
+        {
+            ReadBufferFromString input(data);
+            ASSERT_THROW(std::make_shared<InvertedIndexMemoryReader<Int64>>(input, data.size(), 2), Exception);
+        }
+        {
+            ReadBufferFromString input(data);
+            auto viewer = std::make_shared<InvertedIndexMemoryReader<Int64>>(input, data.size(), 3);
+            auto bitmap = std::make_shared<BitmapFilter>(3, false);
+            viewer->search(bitmap, 2);
+            ASSERT_EQ(bitmap->toDebugString(), "001");
+        }
+    }
 }
 CATCH
 

@@ -74,7 +74,11 @@ BitmapFilterPtr InvertedIndexReaderFromColumnFileTiny::load(const SingleColumnRa
         ReadBufferFromOwnString read_buf(index_page.data);
         CompressedReadBuffer compressed(read_buf);
         const auto type = tiny_file.getDataType(column_range->column_id);
-        return InvertedIndexReader::view(type, compressed, inverted_index.inverted_index().uncompressed_size());
+        return InvertedIndexReader::view(
+            type,
+            compressed,
+            inverted_index.inverted_index().uncompressed_size(),
+            tiny_file.getRows());
     };
 
     InvertedIndexReaderPtr index_reader;

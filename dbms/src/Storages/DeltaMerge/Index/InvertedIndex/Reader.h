@@ -35,7 +35,7 @@ public:
     ~InvertedIndexReader() override = default;
 
     static InvertedIndexReaderPtr view(const DataTypePtr & type, std::string_view path);
-    static InvertedIndexReaderPtr view(const DataTypePtr & type, ReadBuffer & buf, size_t index_size);
+    static InvertedIndexReaderPtr view(const DataTypePtr & type, ReadBuffer & buf, size_t index_size, size_t max_rows);
 
     // All row ids that match the key will be set to 1 in bitmap_filter.
     // Key can be wider than the index type range.
@@ -56,13 +56,18 @@ private:
     void load(ReadBuffer & buf, size_t index_size);
 
 public:
-    explicit InvertedIndexMemoryReader(std::string_view path)
+    explicit InvertedIndexMemoryReader(std::string_view path, size_t max_rows_)
+        : max_rows(max_rows_)
     {
         ReadBufferFromFile buf(path.data());
         load(buf, Poco::File(path.data()).getSize());
     }
 
-    InvertedIndexMemoryReader(ReadBuffer & buf, size_t index_size) { load(buf, index_size); }
+    InvertedIndexMemoryReader(ReadBuffer & buf, size_t index_size, size_t max_rows_)
+        : max_rows(max_rows_)
+    {
+        load(buf, index_size);
+    }
 
     ~InvertedIndexMemoryReader() override = default;
 
@@ -70,6 +75,7 @@ public:
     void searchRange(BitmapFilterPtr & bitmap_filter, const Key & begin, const Key & end) const override;
 
 private:
+    size_t max_rows;
     std::map<T, std::vector<InvertedIndex::RowID>> index; // set by load
 };
 

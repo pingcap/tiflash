@@ -68,41 +68,45 @@ InvertedIndexReaderPtr InvertedIndexReader::view(const DataTypePtr & type, std::
     }
 }
 
-InvertedIndexReaderPtr InvertedIndexReader::view(const DataTypePtr & type, ReadBuffer & buf, size_t index_size)
+InvertedIndexReaderPtr InvertedIndexReader::view(
+    const DataTypePtr & type,
+    ReadBuffer & buf,
+    size_t index_size,
+    size_t max_rows)
 {
     auto type_id = removeNullable(type)->getTypeId();
     switch (type_id)
     {
     case TypeIndex::UInt8:
-        return std::make_shared<InvertedIndexMemoryReader<UInt8>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<UInt8>>(buf, index_size, max_rows);
     case TypeIndex::Int8:
-        return std::make_shared<InvertedIndexMemoryReader<Int8>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<Int8>>(buf, index_size, max_rows);
     case TypeIndex::UInt16:
-        return std::make_shared<InvertedIndexMemoryReader<UInt16>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<UInt16>>(buf, index_size, max_rows);
     case TypeIndex::Int16:
-        return std::make_shared<InvertedIndexMemoryReader<Int16>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<Int16>>(buf, index_size, max_rows);
     case TypeIndex::UInt32:
-        return std::make_shared<InvertedIndexMemoryReader<UInt32>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<UInt32>>(buf, index_size, max_rows);
     case TypeIndex::Int32:
-        return std::make_shared<InvertedIndexMemoryReader<Int32>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<Int32>>(buf, index_size, max_rows);
     case TypeIndex::UInt64:
-        return std::make_shared<InvertedIndexMemoryReader<UInt64>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<UInt64>>(buf, index_size, max_rows);
     case TypeIndex::Int64:
-        return std::make_shared<InvertedIndexMemoryReader<Int64>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<Int64>>(buf, index_size, max_rows);
     case TypeIndex::Date:
-        return std::make_shared<InvertedIndexMemoryReader<UInt16>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<UInt16>>(buf, index_size, max_rows);
     case TypeIndex::DateTime:
-        return std::make_shared<InvertedIndexMemoryReader<UInt32>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<UInt32>>(buf, index_size, max_rows);
     case TypeIndex::Enum8:
-        return std::make_shared<InvertedIndexMemoryReader<Int8>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<Int8>>(buf, index_size, max_rows);
     case TypeIndex::Enum16:
-        return std::make_shared<InvertedIndexMemoryReader<Int16>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<Int16>>(buf, index_size, max_rows);
     case TypeIndex::MyDate:
     case TypeIndex::MyDateTime:
     case TypeIndex::MyTimeStamp:
-        return std::make_shared<InvertedIndexMemoryReader<UInt64>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<UInt64>>(buf, index_size, max_rows);
     case TypeIndex::MyTime:
-        return std::make_shared<InvertedIndexMemoryReader<Int64>>(buf, index_size);
+        return std::make_shared<InvertedIndexMemoryReader<Int64>>(buf, index_size, max_rows);
     default:
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type_id: {}", magic_enum::enum_name(type_id));
     }
@@ -147,6 +151,7 @@ void InvertedIndexMemoryReader<T>::load(ReadBuffer & read_buf, size_t index_size
         for (const auto & block_entry : block.entries)
         {
             auto [value, row_ids] = block_entry;
+            InvertedIndex::validateRowIDs(row_ids, max_rows);
             index[value] = row_ids;
         }
     }

@@ -40,6 +40,11 @@ enum class Version
 using RowID = UInt32;
 using RowIDs = std::vector<RowID>;
 
+// Row ids read from an inverted index file / page must be < max_rows before they
+// are applied to a BitmapFilter. Check the maximum once with a branchless
+// reduction so the hot BitmapFilter write loop stays free of per-row branches.
+void validateRowIDs(const RowIDs & row_ids, size_t max_rows);
+
 // A block is a minimal unit of IO, it will be as small as possible, but >= 64KB.
 static constexpr size_t BlockSize = 64 * 1024; // 64 KB
 
