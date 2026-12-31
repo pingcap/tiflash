@@ -109,23 +109,13 @@ Replace `rev = "..."` with `branch = "cloud-engine"` (or another branch) on all 
 
 ### Option C: Local path override (fast iteration)
 
-Add path overrides for the cloud-storage-engine crates under `[patch."https://github.com/pingcap/ticse.git"]` in `Cargo.toml` (keep the existing `workspace-hack` entry) and point them to a local checkout, for example:
+Uncomment the path overrides already present under `[patch."https://github.com/pingcap/ticse.git"]` in `Cargo.toml` (keep the `workspace-hack` entry active) and point them to a local checkout, for example:
 
 ```toml
-[patch."https://github.com/pingcap/ticse.git"]
-api_version = { path = "../../../ticse/components/api_version" }
-builtin_dfs = { path = "../../../ticse/components/builtin_dfs" }
-cloud_encryption = { path = "../../../ticse/components/cloud_encryption" }
-keys = { path = "../../../ticse/components/keys" }
 kvengine = { path = "../../../ticse/components/kvengine" }
-kvenginepb = { path = "../../../ticse/components/kvenginepb" }
-pd_client = { path = "../../../ticse/components/pd_client" }
-security = { path = "../../../ticse/components/security" }
-tikv_util = { path = "../../../ticse/components/tikv_util" }
-workspace-hack = { path = "workspace-hack" }
 ```
 
-Adjust paths relative to `contrib/tiflash-columnar-hub/`. Then run `cargo check` / `make release` and rebuild TiFlash. Remember to remove the path overrides before committing lockfile changes meant for upstream CI.
+Adjust paths relative to `contrib/tiflash-columnar-hub/`. Then run `cargo check` / `make release` and rebuild TiFlash. Remember to comment the path overrides again before committing lockfile changes meant for upstream CI.
 
 ### Lockfile out of sync after cloud-storage-engine commit bump
 

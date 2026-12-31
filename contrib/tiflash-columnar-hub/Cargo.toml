@@ -40,3 +40,16 @@ tipb = { git = "https://github.com/pingcap/tipb.git" }
 # from the shared object causes allocator conflicts at runtime.
 [patch."https://github.com/pingcap/ticse.git"]
 workspace-hack = { path = "workspace-hack" }
+
+# For local builds against a temporary ticse branch, uncomment the path overrides
+# below (paths relative to this directory, pointing to a local ticse checkout
+# next to the tiflash repository).
+#api_version = { path = "../../../ticse/components/api_version" }
+#builtin_dfs = { path = "../../../ticse/components/builtin_dfs" }
+#cloud_encryption = { path = "../../../ticse/components/cloud_encryption" }
+#keys = { path = "../../../ticse/components/keys" }
+#kvengine = { path = "../../../ticse/components/kvengine" }
+#kvenginepb = { path = "../../../ticse/components/kvenginepb" }
+#pd_client = { path = "../../../ticse/components/pd_client" }
+#security = { path = "../../../ticse/components/security" }
+#tikv_util = { path = "../../../ticse/components/tikv_util" }
