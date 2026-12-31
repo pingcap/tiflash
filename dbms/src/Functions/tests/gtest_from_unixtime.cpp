@@ -367,5 +367,105 @@ try
             createConstColumn<String>(5, format_data)));
 }
 CATCH
+TEST_F(TestFromUnixTime, TestDecimalRoundCarry)
+try
+{
+    /// set timezone to UTC
+    context->getTimezoneInfo().resetByTimezoneName("UTC");
+    String format_data_with_fsp = "%Y-%m-%d %H:%i:%s.%f";
+    String format_data_without_fsp = "%Y-%m-%d %H:%i:%s";
+
+    /// Int64 path: rounding 100.9999999 up to 101.000000 must carry into the integer part
+    std::vector<String> decimal_12_7_data{"100.9999999"};
+    InferredDataVector<MyDateTime> decimal_12_7_date_time_result{
+        MyDateTime(1970, 1, 1, 0, 1, 41, 0).toPackedUInt(),
+    };
+    std::vector<String> decimal_12_7_string_result{"1970-01-01 00:01:41.000000"};
+    std::vector<String> decimal_12_7_string_without_fsp_result{"1970-01-01 00:01:41"};
+    std::vector<Int32> null_map{0};
+
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), decimal_12_7_date_time_result, null_map),
+        executeFunction(func_name, createColumn<Decimal128>(std::make_tuple(12, 7), decimal_12_7_data)));
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>(decimal_12_7_string_result, null_map),
+        executeFunction(
+            func_name,
+            createColumn<Decimal128>(std::make_tuple(12, 7), decimal_12_7_data),
+            createConstColumn<String>(1, format_data_with_fsp)));
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>(decimal_12_7_string_without_fsp_result, null_map),
+        executeFunction(
+            func_name,
+            createColumn<Decimal128>(std::make_tuple(12, 7), decimal_12_7_data),
+            createConstColumn<String>(1, format_data_without_fsp)));
+
+    /// Int256 path: the same value with scale 20 exceeds Int64 and takes the Int256 branch
+    std::vector<String> decimal_30_20_data{"100.99999990000000000000"};
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), decimal_12_7_date_time_result, null_map),
+        executeFunction(func_name, createColumn<Decimal256>(std::make_tuple(30, 20), decimal_30_20_data)));
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>(decimal_12_7_string_result, null_map),
+        executeFunction(
+            func_name,
+            createColumn<Decimal256>(std::make_tuple(30, 20), decimal_30_20_data),
+            createConstColumn<String>(1, format_data_with_fsp)));
+
+    /// Halfway values round up (round away from zero), matching TiDB's round-half-up behavior
+    std::vector<String> tie_data{"100.0000005", "100.0000025"};
+    InferredDataVector<MyDateTime> tie_date_time_result{
+        MyDateTime(1970, 1, 1, 0, 1, 40, 1).toPackedUInt(),
+        MyDateTime(1970, 1, 1, 0, 1, 40, 3).toPackedUInt(),
+    };
+    std::vector<String> tie_string_result{"1970-01-01 00:01:40.000001", "1970-01-01 00:01:40.000003"};
+    std::vector<Int32> tie_null_map{0, 0};
+
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), tie_date_time_result, tie_null_map),
+        executeFunction(func_name, createColumn<Decimal128>(std::make_tuple(12, 7), tie_data)));
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>(tie_string_result, tie_null_map),
+        executeFunction(
+            func_name,
+            createColumn<Decimal128>(std::make_tuple(12, 7), tie_data),
+            createConstColumn<String>(2, format_data_with_fsp)));
+
+    std::vector<String> tie_256_data{"100.00000050000000000000", "100.00000250000000000000"};
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), tie_date_time_result, tie_null_map),
+        executeFunction(func_name, createColumn<Decimal256>(std::make_tuple(30, 20), tie_256_data)));
+
+    /// Carry past INT32_MAX must yield NULL instead of overflowing or keeping micro_second = 1000000
+    std::vector<String> boundary_data{"2147483647.9999994", "2147483647.9999999"};
+    InferredDataVector<MyDateTime> boundary_date_time_result{
+        MyDateTime(2038, 1, 19, 3, 14, 7, 999999).toPackedUInt(),
+        MyDateTime(0, 0, 0, 0, 0, 0, 0).toPackedUInt(),
+    };
+    std::vector<String> boundary_string_result{"2038-01-19 03:14:07.999999", "0000-00-00 00:00:00.000000"};
+    std::vector<Int32> boundary_null_map{0, 1};
+
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), boundary_date_time_result, boundary_null_map),
+        executeFunction(func_name, createColumn<Decimal128>(std::make_tuple(20, 7), boundary_data)));
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<String>(boundary_string_result, boundary_null_map),
+        executeFunction(
+            func_name,
+            createColumn<Decimal128>(std::make_tuple(20, 7), boundary_data),
+            createConstColumn<String>(2, format_data_with_fsp)));
+
+    /// Int256 path: rounding near INT32_MAX as well
+    std::vector<String> boundary_256_data{"2147483647.999999999999", "2147483647.123456000000"};
+    InferredDataVector<MyDateTime> boundary_256_date_time_result{
+        MyDateTime(0, 0, 0, 0, 0, 0, 0).toPackedUInt(),
+        MyDateTime(2038, 1, 19, 3, 14, 7, 123456).toPackedUInt(),
+    };
+    std::vector<Int32> boundary_256_null_map{1, 0};
+    ASSERT_COLUMN_EQ(
+        createNullableColumn<MyDateTime>(std::make_tuple(6), boundary_256_date_time_result, boundary_256_null_map),
+        executeFunction(func_name, createColumn<Decimal256>(std::make_tuple(30, 12), boundary_256_data)));
+}
+CATCH
 } // namespace tests
 } // namespace DB

@@ -1605,7 +1605,7 @@ public:
                     fsp_part *= scale_multiplier[scale];
                 else
                 {
-                    /// according to TiDB impl, should use half even round mode
+                    /// Round half up (round away from zero), matching TiDB's types.RoundFrac
                     if (fsp_part % scale_round_divisor_64 >= scale_round_divisor_64 / 2)
                         fsp_part = (fsp_part / scale_round_divisor_64) + 1;
                     else
@@ -1628,6 +1628,14 @@ public:
                         fsp_part_256 = fsp_part_256 / scale_round_divisor;
                     fsp_part = static_cast<Int64>(fsp_part_256);
                 }
+            }
+            /// Rounding the fractional part can reach 1000000 (e.g. 100.9999999 -> 101.000000).
+            /// Carry it into the integer part so the resulting MyDateTime never holds an
+            /// out-of-range micro_second that formatting would index past int_to_2_width_string[100].
+            if (unlikely(fsp_part == 1000000))
+            {
+                fsp_part = 0;
+                ++integer_part;
             }
             if (integer_part > std::numeric_limits<Int32>::max() || integer_part < 0)
             {
