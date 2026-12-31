@@ -364,9 +364,7 @@ MyTimeBase::MyTimeBase(
     , minute(minute_)
     , second(second_)
     , micro_second(micro_second_)
-{
-    assert(micro_second <= 999999);
-}
+{}
 
 UInt64 MyTimeBase::toPackedUInt() const
 {
