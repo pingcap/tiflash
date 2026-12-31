@@ -62,14 +62,14 @@ All cloud-storage-engine crates are declared once in the workspace root `Cargo.t
 
 They must share the **same git source and revision**. Do not bump only `kvengine` and leave the others on an older commit.
 
-Upstream repository: `https://github.com/tidbcloud/cloud-storage-engine.git`
+Upstream repository: `https://github.com/pingcap/ticse.git` (branch `cloud-engine`). It is a normal Cargo git dependency; no submodule checkout is needed.
 
 ### Option A: Pin a git revision (default for CI / reproducible builds)
 
 1. Edit `Cargo.toml` and set the same `rev` on every `[workspace.dependencies]` entry sourced from cloud-storage-engine:
 
    ```toml
-   kvengine = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "<full-or-short-commit>" }
+   kvengine = { git = "https://github.com/pingcap/ticse.git", rev = "<full-or-short-commit>" }
    ```
 
 2. Refresh the lockfile:
@@ -100,7 +100,7 @@ Upstream repository: `https://github.com/tidbcloud/cloud-storage-engine.git`
 Verify the resolved revision in `Cargo.lock`:
 
 ```bash
-rg 'source = "git\+https://github.com/tidbcloud/cloud-storage-engine.git' Cargo.lock | head -3
+rg 'source = "git\+https://github.com/pingcap/ticse.git' Cargo.lock | head -3
 ```
 
 ### Option B: Track a branch
@@ -109,13 +109,23 @@ Replace `rev = "..."` with `branch = "cloud-engine"` (or another branch) on all 
 
 ### Option C: Local path override (fast iteration)
 
-Uncomment the `[patch."https://github.com/tidbcloud/cloud-storage-engine.git"]` block at the bottom of `Cargo.toml` and point crates to a local checkout, for example:
+Add path overrides for the cloud-storage-engine crates under `[patch."https://github.com/pingcap/ticse.git"]` in `Cargo.toml` (keep the existing `workspace-hack` entry) and point them to a local checkout, for example:
 
 ```toml
-kvengine = { path = "../../../cloud-storage-engine/components/kvengine" }
+[patch."https://github.com/pingcap/ticse.git"]
+api_version = { path = "../../../ticse/components/api_version" }
+builtin_dfs = { path = "../../../ticse/components/builtin_dfs" }
+cloud_encryption = { path = "../../../ticse/components/cloud_encryption" }
+keys = { path = "../../../ticse/components/keys" }
+kvengine = { path = "../../../ticse/components/kvengine" }
+kvenginepb = { path = "../../../ticse/components/kvenginepb" }
+pd_client = { path = "../../../ticse/components/pd_client" }
+security = { path = "../../../ticse/components/security" }
+tikv_util = { path = "../../../ticse/components/tikv_util" }
+workspace-hack = { path = "workspace-hack" }
 ```
 
-Adjust paths relative to `contrib/tiflash-columnar-hub/`. Then run `cargo check` / `make release` and rebuild TiFlash. Remember to revert path patches before committing lockfile changes meant for upstream CI.
+Adjust paths relative to `contrib/tiflash-columnar-hub/`. Then run `cargo check` / `make release` and rebuild TiFlash. Remember to remove the path overrides before committing lockfile changes meant for upstream CI.
 
 ### Lockfile out of sync after cloud-storage-engine commit bump
 
@@ -129,12 +139,14 @@ To fix:
 
 ```bash
 cd contrib/tiflash-columnar-hub
-cargo update -p workspace-hack   # re-resolve; commit submodule pointer + Cargo.lock together:
+cargo update -p kvengine -p kvenginepb -p api_version -p builtin_dfs \
+  -p cloud_encryption -p keys -p pd_client -p security -p tikv_util
 ```
 
 Notes:
 
-- `cargo update -p workspace-hack` is enough in most cases; the resolver may also pick up a few compatible upgrades because it re-solves the whole graph — that is fine as long as `make release` builds.
+- The resolved cloud-storage-engine revision is recorded in `Cargo.lock` (`source = "git+https://github.com/pingcap/ticse.git?branch=cloud-engine#<commit>"`); commit `Cargo.lock` together with the bump.
+- The resolver may also pick up a few compatible upgrades because it re-solves the whole graph — that is fine as long as `make release` builds.
 
 ## Standalone commands
 
@@ -159,6 +171,6 @@ make release ENABLE_FEATURES=external-jemalloc
 
 ## Notes
 
-- `workspace-hack/` exists to override cloud-storage-engine's generated workspace-hack so the cdylib does not export a second jemalloc into the TiFlash process. Note the `[patch]` in `Cargo.toml` does not actually take effect (path dependencies inside the submodule cannot be patched), yet the built `libtiflash_proxy.so` contains no jemalloc symbols, because the linker drops un-referenced allocator code from the cdylib.
+- `workspace-hack/` exists to override cloud-storage-engine's generated workspace-hack via `[patch."https://github.com/pingcap/ticse.git"]` so the cdylib does not export a second jemalloc into the TiFlash process.
 - Changing `Cargo.lock` alone is not enough for runtime behavior: always rebuild and redeploy `libtiflash_proxy.so`.
 - Columnar integration tests under `tests/fullstack-test-next-gen-columnar/` also use separate TiKV / TiDB binaries from `_env.sh`; upgrading proxy kvengine does not upgrade TiKV. For end-to-end columnar behavior, consider keeping proxy and TiKV cloud-storage-engine commits compatible.
