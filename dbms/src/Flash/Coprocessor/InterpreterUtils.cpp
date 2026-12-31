@@ -25,6 +25,7 @@
 #include <DataStreams/SortHelper.h>
 #include <DataStreams/UnionBlockInputStream.h>
 #include <Flash/Coprocessor/DAGContext.h>
+#include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Interpreters/Context.h>
@@ -35,6 +36,9 @@
 #include <Operators/MergeSortTransformOp.h>
 #include <Operators/PartialSortTransformOp.h>
 #include <Operators/SharedQueue.h>
+#include <Storages/MutableSupport.h>
+
+#include <unordered_set>
 
 namespace DB
 {
@@ -438,6 +442,130 @@ void executeCreatingSets(DAGPipeline & pipeline, const Context & context, size_t
             SizeLimits(settings.max_rows_to_transfer, settings.max_bytes_to_transfer, settings.transfer_overflow_mode),
             log->identifier());
     }
+}
+
+bool shouldEnableMultiStageLateMaterialization(
+    const Context & context,
+    bool keep_order,
+    bool is_fast_scan,
+    const FilterConditions & filter_conditions,
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters,
+    const TiDB::ColumnInfos & scan_column_infos,
+    const LoggerPtr & log)
+{
+    const auto & settings = context.getSettingsRef();
+    if (settings.dt_enable_multi_stage_late_materialization == 0)
+        return false;
+
+    auto disable = [&](const String & reason) {
+        LOG_DEBUG(log, "Disable multi-stage late materialization, reason={}", reason);
+        return false;
+    };
+
+    if (!filter_conditions.hasValue())
+        return disable("no residual filter conditions");
+    if (pushed_down_filters.empty())
+        return disable("no stage0 pushed down filters");
+    if (settings.force_push_down_all_filters_to_scan)
+        return disable("force_push_down_all_filters_to_scan is enabled");
+    if (!settings.dt_enable_bitmap_filter)
+        return disable("dt_enable_bitmap_filter is disabled");
+    if (keep_order)
+        return disable("keep_order is true");
+    if (is_fast_scan)
+        return disable("fast scan is enabled");
+
+    std::unordered_set<ColumnID> stage0_filter_col_id_set;
+    for (const auto & expr : pushed_down_filters)
+        getColumnIDsFromExpr(expr, scan_column_infos, stage0_filter_col_id_set);
+
+    bool stage0_filter_covers_all_scan_columns = true;
+    for (const auto & col : scan_column_infos)
+    {
+        if (col.id == MutSup::extra_table_id_col_id)
+            continue;
+        if (!stage0_filter_col_id_set.contains(col.id))
+        {
+            stage0_filter_covers_all_scan_columns = false;
+            break;
+        }
+    }
+    if (stage0_filter_covers_all_scan_columns)
+    {
+        return disable(fmt::format(
+            "stage0 pushed filters cover all table scan columns, stage0_filter_col_cnt={}, table_scan_col_cnt={}",
+            stage0_filter_col_id_set.size(),
+            scan_column_infos.size()));
+    }
+
+    std::unordered_set<ColumnID> stage1_filter_col_id_set;
+    for (const auto & expr : filter_conditions.conditions)
+        getColumnIDsFromExpr(expr, scan_column_infos, stage1_filter_col_id_set);
+    if (stage1_filter_col_id_set.contains(MutSup::extra_table_id_col_id))
+        return disable("residual filters reference extra table id column");
+
+    const auto stage1_filter_col_cnt = stage1_filter_col_id_set.size();
+    if (stage1_filter_col_cnt == 0)
+        return disable("residual filters do not reference real columns");
+    if (stage1_filter_col_cnt > 10)
+        return disable(fmt::format("too many stage1 filter columns: {}", stage1_filter_col_cnt));
+
+    size_t final_rest_col_cnt = 0;
+    for (const auto & col : scan_column_infos)
+    {
+        if (col.hasGeneratedColumnFlag())
+            return disable("generated columns are present in table scan");
+        if (col.id == MutSup::extra_table_id_col_id)
+            continue;
+        if (!stage1_filter_col_id_set.contains(col.id))
+            ++final_rest_col_cnt;
+    }
+
+    if (final_rest_col_cnt < 10)
+        return disable(fmt::format("too few final rest columns: {}", final_rest_col_cnt));
+    if (final_rest_col_cnt < 2 * stage1_filter_col_cnt)
+    {
+        return disable(fmt::format(
+            "final rest columns are not wide enough, final_rest_col_cnt={}, stage1_filter_col_cnt={}",
+            final_rest_col_cnt,
+            stage1_filter_col_cnt));
+    }
+
+    LOG_DEBUG(
+        log,
+        "Enable multi-stage late materialization, stage1_filter_col_cnt={} final_rest_col_cnt={}",
+        stage1_filter_col_cnt,
+        final_rest_col_cnt);
+    return true;
+}
+
+std::vector<UInt8> getMayNeedAddCastColumnAfterTableScan(
+    const TiDB::ColumnInfos & scan_column_infos,
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & pushed_down_filters,
+    const FilterConditions * filter_conditions,
+    const Context & context,
+    bool enable_multi_stage_late_materialization)
+{
+    std::unordered_set<ColumnID> filter_col_id_set;
+    // Normal late materialization returns casted filter columns. Multi-stage reads raw columns
+    // from stage1 and final-rest, so their output still needs the casts after TableScan.
+    if (!enable_multi_stage_late_materialization)
+    {
+        for (const auto & expr : pushed_down_filters)
+            getColumnIDsFromExpr(expr, scan_column_infos, filter_col_id_set);
+        if (unlikely(context.getSettingsRef().force_push_down_all_filters_to_scan) && filter_conditions != nullptr)
+        {
+            for (const auto & expr : filter_conditions->conditions)
+                getColumnIDsFromExpr(expr, scan_column_infos, filter_col_id_set);
+        }
+    }
+
+    std::vector<UInt8> may_need_add_cast_column;
+    may_need_add_cast_column.reserve(scan_column_infos.size());
+    for (const auto & col : scan_column_infos)
+        may_need_add_cast_column.push_back(
+            !col.hasGeneratedColumnFlag() && !filter_col_id_set.contains(col.id) && col.id != MutSup::extra_handle_id);
+    return may_need_add_cast_column;
 }
 
 void executePushedDownFilter(
