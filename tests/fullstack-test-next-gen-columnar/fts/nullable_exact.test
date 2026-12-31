@@ -101,6 +101,15 @@ hits
 id
 2
 
+# A NULL list item also keeps positive IN above the scan, before TopK.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    explain format='tidb_json' select id from test.fts_ci_nullable where fts_match_word('apple',body) and tenant in (2,null) order by fts_match_word('apple',body) desc limit 1;
+    select id from test.fts_ci_nullable where fts_match_word('apple',body) and tenant in (2,null) order by fts_match_word('apple',body) desc limit 1;
+TiDB_JSON
+{#REGEXP}^(?=.*Selection)(?=.*in\([^)]*\.tenant).*ftsIndex:(?!top[0-9])[^ ()]+ IN [^ ]*\.body.*_FTS_SCORE.*
+id
+2
+
 # Reuse one statement across the change in NULL semantics and back.
 mysql> set session tidb_isolation_read_engines='tiflash';
     prepare q from 'select count(*) as hits, min(id) as first_id from test.fts_ci_nullable where fts_match_word(''apple'',body) and tenant not in (1,?)';
@@ -143,6 +152,18 @@ id
 2
 3
 6
+8
+
+# Even on a NOT NULL column, a NULL list item prevents full OR coverage.
+# The NOT IN branch can never be TRUE, so searching for berry alone suffices.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_nullable where fts_match_word('berry',label with parser ngram) or tenant not in (1,null) order by id;
+{#REGEXP}^ERROR 1221 .*matching current TiFlash full-text index path.*
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_nullable where fts_match_word('berry',label with parser ngram) order by id;
+id
+2
 8
 
 mysql> set session tidb_isolation_read_engines='tiflash';

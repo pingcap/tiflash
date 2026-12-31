@@ -23,7 +23,7 @@ func> wait_table test fts_ci_files
 func> fts_state pause fts_ci_files
 mysql> insert into test.fts_ci_files values
     (1,'parser','compiler','/src/parser/a.go','go'),
-    (2,'parser','compiler','/src2/b.rs','rs'),
+    (2,'parser','mpiler','/src2/b.rs','rs'),
     (3,'parser','notes','/src/c.txt','txt'),
     (4,'other','compiler','/src/d.go','go');
 
@@ -99,30 +99,31 @@ TiDB_JSON
 id
 3
 
-# Both compiler rows contain mpil but neither starts with it. The OR
-# can use a prefilter only if both branches supply a necessary condition.
+# Only id 2 starts with mpil. Only id 3 matches the other OR branch.
+# The OR can use a prefilter only if both branches supply a necessary condition.
 mysql> set session tidb_isolation_read_engines='tiflash';
     explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or path like '/src/c%');
-    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or path like '/src/c%');
+    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or path like '/src/c%') order by id;
     explain format='tidb_json' select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or id=3);
-    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or id=3);
+    select id from test.fts_ci_files where fts_match_word('parser',title) and (body like 'mpil%' or id=3) order by id;
 TiDB_JSON
 {#REGEXP}^(?=.*Selection).*ftsIndex:.*\.body\b.*\bOR\b.*\.path\b.*
 id
+2
 3
 TiDB_JSON
 {#REGEXP}^(?=.*Selection).*ftsIndex:[^ ()]+ IN [^ ]*\.title\b(?!.*\.body\b).*
 id
+2
 3
 
-# Complementing a lossy term would drop both compiler rows.
+# Complementing the NGRAM prefilter would also drop id 1, which contains mpil in the middle.
 mysql> set session tidb_isolation_read_engines='tiflash';
     select id from test.fts_ci_files where fts_match_word('parser',title) and body not like 'mpil%' order by id;
     select id from test.fts_ci_files where fts_match_word('parser',title) and body ilike '%PIL%' order by id;
     select id from test.fts_ci_files where fts_match_word('parser',title) and body like '%pi%' order by id;
 id
 1
-2
 3
 id
 1
