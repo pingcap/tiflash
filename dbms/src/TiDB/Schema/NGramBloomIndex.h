@@ -16,14 +16,25 @@
 
 #include <Storages/KVStore/Types.h>
 
+#include <limits>
+#include <magic_enum.hpp>
 #include <map>
+#include <optional>
 
 namespace DB
 {
-using NGramBloomColumnSizes = std::map<ColumnID, UInt8>;
-
-inline constexpr bool isSupportedNGramBloomGramSize(UInt64 size)
+enum class NGramSize : UInt8
 {
-    return size == 2 || size == 3;
+    Bigram = 2,
+    Trigram = 3,
+};
+
+using NGramBloomColumnSizes = std::map<ColumnID, NGramSize>;
+
+constexpr std::optional<NGramSize> tryParseNGramSize(UInt64 size)
+{
+    if (size > std::numeric_limits<UInt8>::max())
+        return std::nullopt;
+    return magic_enum::enum_cast<NGramSize>(static_cast<UInt8>(size));
 }
 } // namespace DB
