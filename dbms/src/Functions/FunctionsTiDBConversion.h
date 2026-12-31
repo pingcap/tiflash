@@ -64,22 +64,22 @@
 
 namespace DB
 {
+String trim(const StringRef & value);
 namespace TiDBCast
 {
 UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext & dag);
 Float64 parseReal(StringRef input, DAGContext & dag);
-Int256 negativeIntToUnsignedDecimal(Int64 value, PrecType precision, ScaleType scale, DAGContext & dag);
-Int256 parseDecimal(
-    std::string_view input,
-    PrecType precision,
-    ScaleType scale,
-    DAGContext & dag,
-    bool from_real,
-    bool clip_negative);
 } // namespace TiDBCast
 
 template <typename T>
 void writeFloatTextNoExp(T x, WriteBuffer & buf);
+
+enum CastError
+{
+    NONE = 0,
+    TRUNCATED_ERR,
+    OVERFLOW_ERR,
+};
 
 namespace
 {
@@ -294,6 +294,63 @@ struct TiDBConvertToInteger
     using FromFieldType = typename FromDataType::FieldType;
     using ToFieldType = typename ToDataType::FieldType;
     static constexpr bool to_unsigned = std::is_unsigned_v<ToFieldType>;
+
+    template <typename T>
+    static std::tuple<T, CastError> toUInt(const StringRef & value)
+    {
+        static const T cut_off = std::numeric_limits<T>::max() / 10;
+        if (value.data[0] == '-')
+            return std::make_tuple(0, OVERFLOW_ERR);
+        size_t pos = value.data[0] == '+' ? 1 : 0;
+        T ret = 0;
+        for (; pos < value.size; pos++)
+        {
+            if (ret > cut_off)
+                /// overflow
+                return std::make_tuple(std::numeric_limits<T>::max(), OVERFLOW_ERR);
+            int next = value.data[pos] - '0';
+            if (static_cast<T>(ret * 10 + next) < ret)
+                /// overflow
+                return std::make_tuple(std::numeric_limits<T>::max(), OVERFLOW_ERR);
+            ret = ret * 10 + next;
+        }
+
+        return std::make_tuple(ret, NONE);
+    }
+
+    template <typename T>
+    static std::tuple<T, CastError> toInt(const StringRef & value)
+    {
+        bool is_negative = false;
+        UInt64 uint_value = 0;
+        CastError err = NONE;
+        if (value.data[0] == '-')
+        {
+            is_negative = true;
+            StringRef uint_string(value.data + 1, value.size - 1);
+            std::tie(uint_value, err) = toUInt<std::make_unsigned_t<T>>(uint_string);
+        }
+        else
+        {
+            std::tie(uint_value, err) = toUInt<std::make_unsigned_t<T>>(value);
+        }
+        if (err == OVERFLOW_ERR)
+            return std::make_tuple(is_negative ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max(), err);
+        // todo handle truncate error
+
+        if (is_negative)
+        {
+            if (uint_value > std::numeric_limits<std::make_unsigned_t<T>>::max() / 2 + 1)
+                return std::make_tuple(std::numeric_limits<T>::min(), OVERFLOW_ERR);
+            return std::make_tuple(static_cast<T>(-uint_value), NONE);
+        }
+        else
+        {
+            if (uint_value > std::numeric_limits<T>::max())
+                return std::make_tuple(std::numeric_limits<T>::max(), OVERFLOW_ERR);
+            return std::make_tuple(static_cast<T>(uint_value), NONE);
+        }
+    }
 
     static ToFieldType realToInt(Float64 value, bool in_union, DAGContext & dag)
     {
@@ -688,6 +745,7 @@ struct TiDBConvertToFloat
 };
 
 /// cast int/real/decimal/enum/string/time/string as decimal
+// todo TiKV does not check unsigned flag but TiDB checks, currently follow TiKV's code, maybe changed latter
 // There are two optimizations in TiDBConvertToDecimal:
 // 1. Skip overflow check if possible, such as cast(tiny_int_val as decimal(10, 0)),
 //    we can skip check overflow, because max_tiny_int(127) < to_max_val(10^9).
@@ -777,6 +835,50 @@ struct TiDBConvertToDecimal
     }
 
     template <typename T, typename U>
+    static std::enable_if_t<std::is_floating_point_v<T>, U> toTiDBDecimal(
+        T value,
+        PrecType prec,
+        ScaleType scale,
+        const Context & context)
+    {
+        using UType = typename U::NativeType;
+        bool neg = false;
+        if (value < 0)
+        {
+            neg = true;
+            value = -value;
+        }
+        for (ScaleType i = 0; i < scale; i++)
+        {
+            value *= 10;
+        }
+        auto max_value = DecimalMaxValue::get(prec);
+        if (value > static_cast<Float64>(max_value))
+        {
+            context.getDAGContext()->handleOverflowError("cast real to decimal");
+            if (!neg)
+                return static_cast<UType>(max_value);
+            else
+                return static_cast<UType>(-max_value);
+        }
+        // rounding
+        T ten_times_value = value * 10;
+        UType v(value);
+        Int32 remain = static_cast<Int32>(Int256(ten_times_value) % 10);
+        if (remain != 0)
+            context.getDAGContext()->handleTruncateError("cast real as decimal");
+        if (remain % 10 >= 5)
+        {
+            v++;
+        }
+        if (neg)
+        {
+            v = -v;
+        }
+        return v;
+    }
+
+    template <typename T, typename U>
     static std::enable_if_t<IsDecimal<T>, U> toTiDBDecimal(
         const T & v,
         ScaleType v_scale,
@@ -817,19 +919,186 @@ struct TiDBConvertToDecimal
         return handleOverflowErrorForIntAndDecimal<UType>(context, value, max_value, "cast decimal to decimal");
     }
 
+    struct DecimalParts
+    {
+        StringRef int_part;
+        StringRef frac_part;
+        StringRef exp_part;
+    };
+
+    static DecimalParts splitDecimalString(const StringRef & value)
+    {
+        DecimalParts ret;
+        ret.int_part.size = ret.frac_part.size = ret.exp_part.size = 0;
+        size_t start = 0;
+        size_t end = 0;
+        if (value.data[end] == '+' || value.data[end] == '-')
+            end++;
+        for (; end < value.size; end++)
+        {
+            if (value.data[end] > '9' || value.data[end] < '0')
+                break;
+        }
+        ret.int_part.data = &value.data[start];
+        ret.int_part.size = end - start;
+        if (end < value.size && value.data[end] == '.')
+        {
+            /// frac part
+            start = end + 1;
+            end = start;
+            for (; end < value.size; end++)
+            {
+                if (value.data[end] > '9' || value.data[end] < '0')
+                    break;
+            }
+            ret.frac_part.data = &value.data[start];
+            ret.frac_part.size = end - start;
+        }
+        if (end < value.size && (value.data[end] == 'e' || value.data[end] == 'E'))
+        {
+            /// exponent part
+            start = end + 1;
+            end = start;
+            if (value.data[end] == '+' || value.data[end] == '-')
+                end++;
+            for (; end < value.size; end++)
+            {
+                if (value.data[end] > '9' || value.data[end] < '0')
+                    break;
+            }
+            ret.exp_part.data = &value.data[start];
+            ret.exp_part.size = end - start;
+        }
+        return ret;
+    }
+
+    template <typename U>
+    static U strToTiDBDecimal(const StringRef & value, PrecType prec, ScaleType scale, const Context & context)
+    {
+        using UType = typename U::NativeType;
+        const StringRef trim_string = trim(value);
+        if (trim_string.size == 0)
+            return static_cast<UType>(0);
+        DecimalParts decimal_parts = splitDecimalString(value);
+        Int64 frac_offset_by_exponent = 0;
+        CastError err = NONE;
+        if (decimal_parts.exp_part.size != 0)
+        {
+            std::tie(frac_offset_by_exponent, err)
+                = TiDBConvertToInteger<DataTypeUInt8, DataTypeInt64, false>::toInt<Int64>(decimal_parts.exp_part);
+            /// follow TiDB's code
+            if (err == OVERFLOW_ERR || frac_offset_by_exponent > std::numeric_limits<Int32>::max() / 2
+                || frac_offset_by_exponent < std::numeric_limits<Int32>::min() / 2)
+            {
+                context.getDAGContext()->handleOverflowError("cast string as decimal");
+                if (decimal_parts.exp_part.data[0] == '-')
+                    return static_cast<UType>(0);
+                else
+                    return static_cast<UType>(DecimalMaxValue::get(prec));
+            }
+        }
+        Int256 v = 0;
+        bool is_negative = false;
+        size_t pos = 0;
+        if (decimal_parts.int_part.data[pos] == '+' || decimal_parts.int_part.data[pos] == '-')
+        {
+            if (decimal_parts.int_part.data[pos] == '-')
+                is_negative = true;
+            pos++;
+        }
+        Int256 max_value = DecimalMaxValue::get(prec);
+
+        Int64 current_scale = frac_offset_by_exponent >= 0
+            ? -(decimal_parts.int_part.size - pos + frac_offset_by_exponent)
+            : -frac_offset_by_exponent - (decimal_parts.int_part.size - pos + decimal_parts.frac_part.size);
+
+        /// handle original int part
+        for (; pos < decimal_parts.int_part.size; pos++)
+        {
+            if (current_scale == scale)
+                break;
+            v = v * 10 + decimal_parts.int_part.data[pos] - '0';
+            if (v > max_value)
+            {
+                context.getDAGContext()->handleOverflowError("cast string as decimal");
+                return static_cast<UType>(is_negative ? -max_value : max_value);
+            }
+            current_scale++;
+        }
+
+        if (current_scale == scale)
+        {
+            if (pos < decimal_parts.int_part.size || decimal_parts.frac_part.size > 0)
+                context.getDAGContext()->handleTruncateError("cast string as decimal");
+            /// do not need to handle original frac part, just do rounding
+            if (pos < decimal_parts.int_part.size)
+            {
+                if (decimal_parts.int_part.data[pos] >= '5')
+                    v++;
+            }
+            else if (decimal_parts.frac_part.size > 0 && decimal_parts.frac_part.data[0] >= '5')
+            {
+                v++;
+            }
+        }
+        else
+        {
+            /// handle original frac part
+            pos = 0;
+            for (; pos < decimal_parts.frac_part.size; pos++)
+            {
+                if (current_scale == scale)
+                    break;
+                v = v * 10 + decimal_parts.frac_part.data[pos] - '0';
+                if (v > max_value)
+                {
+                    context.getDAGContext()->handleOverflowError("cast string as decimal");
+                    return static_cast<UType>(is_negative ? -max_value : max_value);
+                }
+                current_scale++;
+            }
+            if (current_scale == scale)
+            {
+                if (pos < decimal_parts.frac_part.size)
+                    context.getDAGContext()->handleTruncateError("cast string as decimal");
+                if (pos < decimal_parts.frac_part.size && decimal_parts.frac_part.data[pos] >= '5')
+                    v++;
+            }
+            else
+            {
+                while (current_scale < scale)
+                {
+                    v *= 10;
+                    if (v > max_value)
+                    {
+                        context.getDAGContext()->handleOverflowError("cast string as decimal");
+                        return static_cast<UType>(is_negative ? -max_value : max_value);
+                    }
+                    current_scale++;
+                }
+            }
+        }
+
+        if (v > max_value)
+        {
+            context.getDAGContext()->handleOverflowError("cast string as decimal");
+            return static_cast<UType>(is_negative ? -max_value : max_value);
+        }
+        return static_cast<UType>(is_negative ? -v : v);
+    }
+
     /// cast int/real/enum/string/time/decimal as decimal
     static void execute(
         Block & block,
         const ColumnNumbers & arguments,
         size_t result,
-        PrecType prec,
+        PrecType prec [[maybe_unused]],
         ScaleType scale,
-        bool in_union,
-        const tipb::FieldType & tp,
+        bool,
+        const tipb::FieldType &,
         const Context & context)
     {
         size_t size = block.getByPosition(arguments[0]).column->size();
-        const bool clip_negative = in_union && hasUnsignedFlag(tp);
         auto col_to = ColumnDecimal<ToFieldType>::create(size, static_cast<ToFieldType>(0), scale);
         typename ColumnDecimal<ToFieldType>::Container & vec_to = col_to->getData();
 
@@ -851,14 +1120,13 @@ struct TiDBConvertToDecimal
             const CastInternalType max_value = getMaxValueIfNecessary(prec);
             const CastInternalType scale_mul = getScaleMulForDecimalToDecimal(col_from->getScale(), scale);
             for (size_t i = 0; i < size; ++i)
-                vec_to[i] = clip_negative && vec_from[i].value < 0 ? ToFieldType(0)
-                                                                   : toTiDBDecimal<FromFieldType, ToFieldType>(
-                                                                       vec_from[i],
-                                                                       vec_from.getScale(),
-                                                                       max_value,
-                                                                       scale,
-                                                                       scale_mul,
-                                                                       context);
+                vec_to[i] = toTiDBDecimal<FromFieldType, ToFieldType>(
+                    vec_from[i],
+                    vec_from.getScale(),
+                    max_value,
+                    scale,
+                    scale_mul,
+                    context);
         }
         else if constexpr (
             std::is_same_v<DataTypeMyDateTime, FromDataType> || std::is_same_v<DataTypeMyDate, FromDataType>)
@@ -883,8 +1151,8 @@ struct TiDBConvertToDecimal
             }
             else
             {
-                // Packed fractions are stored in microseconds, irrespective of the displayed precision.
-                const ScaleType from_scale = type.getFraction() ? 6 : 0;
+                // Check getMinPrecForHoldingDatetime() to see why from_scale is 6.
+                static constexpr ScaleType from_scale = 6;
                 const CastInternalType scale_mul = getScaleMulForDecimalToDecimal(from_scale, scale);
                 for (size_t i = 0; i < size; ++i)
                 {
@@ -913,13 +1181,7 @@ struct TiDBConvertToDecimal
                 size_t next_offset = (*offsets)[i];
                 size_t string_size = next_offset - current_offset - 1;
                 StringRef string_value(&(*chars)[current_offset], string_size);
-                vec_to[i] = static_cast<typename ToFieldType::NativeType>(TiDBCast::parseDecimal(
-                    {string_value.data, string_value.size},
-                    prec,
-                    scale,
-                    *context.getDAGContext(),
-                    false,
-                    clip_negative));
+                vec_to[i] = strToTiDBDecimal<ToFieldType>(string_value, prec, scale, context);
                 current_offset = next_offset;
             }
         }
@@ -935,35 +1197,16 @@ struct TiDBConvertToDecimal
                 const CastInternalType max_value = getMaxValueIfNecessary(prec);
                 const CastInternalType scale_mul = getScaleMultiplier<CastInternalType>(scale);
                 for (size_t i = 0; i < size; ++i)
-                {
-                    if constexpr (std::is_signed_v<FromFieldType>)
-                    {
-                        if (hasUnsignedFlag(tp) && vec_from[i] < 0)
-                        {
-                            if (!in_union)
-                                vec_to[i] = static_cast<typename ToFieldType::NativeType>(
-                                    TiDBCast::negativeIntToUnsignedDecimal(
-                                        vec_from[i],
-                                        prec,
-                                        scale,
-                                        *context.getDAGContext()));
-                            continue;
-                        }
-                    }
                     vec_to[i] = toTiDBDecimal<FromFieldType, ToFieldType>(vec_from[i], max_value, scale_mul, context);
-                }
             }
             else
             {
                 static_assert(std::is_floating_point_v<FromFieldType>);
                 /// cast real as decimal
                 for (size_t i = 0; i < size; ++i)
-                {
-                    // MyDecimal.FromFloat64 parses the shortest round-tripping double.
-                    const auto text = fmt::format("{}", static_cast<Float64>(vec_from[i]));
-                    vec_to[i] = static_cast<typename ToFieldType::NativeType>(
-                        TiDBCast::parseDecimal(text, prec, scale, *context.getDAGContext(), true, in_union));
-                }
+                    // Always use Float64 to avoid overflow for vec_from[i] * 10^scale.
+                    vec_to[i]
+                        = toTiDBDecimal<Float64, ToFieldType>(static_cast<Float64>(vec_from[i]), prec, scale, context);
             }
         }
         else
@@ -973,13 +1216,6 @@ struct TiDBConvertToDecimal
                     + " of first argument of function tidb_cast",
                 ErrorCodes::ILLEGAL_COLUMN);
         }
-        if (hasUnsignedFlag(tp))
-        {
-            for (auto & value : vec_to)
-                if (value.value < 0)
-                    value.value = 0;
-        }
-
         if constexpr (return_nullable)
             block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
         else

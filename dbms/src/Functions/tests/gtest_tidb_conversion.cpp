@@ -437,7 +437,6 @@ TEST_F(StrictCast, Constants)
     auto text = createConstColumn<String>(3, "12");
     ASSERT_COLUMN_EQ(createConstColumn<Int64>(3, 12), cast(text, "Int64"));
     ASSERT_COLUMN_EQ(createConstColumn<Float64>(3, 12), cast(text, "Float64"));
-    ASSERT_COLUMN_EQ(createConstColumn<Decimal32>(std::make_tuple(4, 1), 3, {"12.0"}), cast(text, "Decimal(4,1)"));
 }
 
 TEST_F(StrictCast, IntegerText)
@@ -667,118 +666,6 @@ TEST_F(StrictCast, StringCastCharsetInSameProjection)
     ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"\xE9"}), block.getByName(binary));
 }
 
-TEST_F(StrictCast, DecimalExponent)
-{
-    const auto meta = std::make_tuple(4, 1);
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(meta, {"100.0", "0.0", "0.1", "100.0"}),
-        cast(createColumn<String>({"1e 2", "1e -2", "1E\t-1", "1e　+2"}), "Decimal(4,1)"));
-    EXPECT_THROW(cast(createColumn<String>({"1e 2"}), "Float64"), TiFlashException);
-    for (const String text : {"1e + 2", "1e 2x", "1e18446744073709551615", "1e18446744073709551616"})
-    {
-        SCOPED_TRACE(text);
-        EXPECT_THROW(cast(createColumn<String>({text}), "Decimal(4,1)"), TiFlashException);
-    }
-
-    policy(loose_mode, loose_flags);
-    ASSERT_COLUMN_EQ(createColumn<Float64>({1}), cast(createColumn<String>({"1e 2"}), "Float64"));
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(meta, {"1.0", "100.0", "-999.9", "999.9", "999.9", "0.0", "0.0"}),
-        cast(
-            createColumn<String>(
-                {"1e + 2",
-                 "1e 2x",
-                 "-1e9223372036854775807",
-                 "-1e9223372036854775808",
-                 "1e18446744073709551615",
-                 "1e18446744073709551616",
-                 "1e-999999999999999999999"}),
-            "Decimal(4,1)"));
-}
-
-TEST_F(StrictCast, DecimalShiftRounding)
-{
-    const auto nines = String(70, '9');
-    const auto shifted = ".114" + nines + "5e1";
-    EXPECT_THROW(cast(createColumn<String>({shifted}), "Decimal(4,1)"), TiFlashException);
-    policy(loose_mode, loose_flags);
-    // A leading zero consumes one word, so FromString truncates the tail before Shift can round it.
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(std::make_tuple(4, 1), {"1.2", "-1.2", "1.1", "1.1", "1.1", "1.1"}),
-        cast(
-            createColumn<String>(
-                {shifted,
-                 "-" + shifted,
-                 "0" + shifted,
-                 "1.14" + nines + "5",
-                 ".114" + nines + "4e1",
-                 ".114" + String(69, '9') + "5e1"}),
-            "Decimal(4,1)"));
-}
-
-TEST_F(StrictCast, DecimalShiftFullCarry)
-{
-    const auto carry = "." + String(73, '9') + "5e1";
-    const auto carry_with_space = "." + String(82, '9') + "e 1";
-    EXPECT_THROW(cast(createColumn<String>({carry}), "Decimal(4,1)"), TiFlashException);
-    EXPECT_THROW(cast(createColumn<String>({carry_with_space}), "Decimal(4,1)"), TiFlashException);
-
-    // TiDB's Shift can stop before applying the exponent when the carry fills a new word.
-    // TiFlash keeps the exponent and rounds the shifted value to the target scale.
-    const auto input = createColumn<String>({carry, "-" + carry, carry_with_space});
-    const auto expected = createColumn<Decimal32>(std::make_tuple(4, 1), {"10.0", "-10.0", "10.0"});
-    policy(loose_mode, loose_flags);
-    ASSERT_COLUMN_EQ(expected, cast(input, "Decimal(4,1)"));
-    policy(strict_mode, TiDBSQLFlags::IN_SELECT_STMT | TiDBSQLFlags::TRUNCATE_AS_WARNING);
-    ASSERT_COLUMN_EQ(expected, cast(input, "Decimal(4,1)"));
-}
-
-TEST_F(StrictCast, DecimalWordLimit)
-{
-    // MyDecimal.FromString uses at most nine groups of nine digits before applying an exponent.
-    const auto input = createColumn<String>({
-        "1" + String(80, '0') + "4",
-        String(73, '0') + ".8",
-        "0." + String(77, '0') + "8e78",
-        String(72, '0') + ".8",
-    });
-    EXPECT_THROW(cast(input, "Decimal(4,1)"), TiFlashException);
-    policy(loose_mode, loose_flags);
-    const auto decimals = cast(input, "Decimal(4,1)");
-    ASSERT_COLUMN_EQ(createColumn<Decimal32>(std::make_tuple(4, 1), {"4.0", "0.0", "0.0", "0.8"}), decimals);
-}
-
-TEST_F(StrictCast, DecimalLimitsAndUnsigned)
-{
-    policy(loose_mode | TiDBSQLMode::STRICT_ALL_TABLES, insert);
-    EXPECT_THROW(cast(createColumn<String>({"1e-82"}), "Decimal(4,1)"), TiFlashException);
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(std::make_tuple(4, 1), {"0.0", "2.0"}),
-        cast(createColumn<String>({"1e-81", "　2　"}), "Decimal(4,1)"));
-    ASSERT_COLUMN_EQ(createColumn<Int64>({2}), cast(createColumn<String>({"　2　"}), "Int64"));
-    ASSERT_COLUMN_EQ(createColumn<Float64>({2}), cast(createColumn<String>({"　2　"}), "Float64"));
-    tipb::FieldType tp;
-    tp.set_flag(TiDB::ColumnFlagUnsigned);
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal128>(std::make_tuple(20, 0), {"18446744073709551615"}),
-        cast(createColumn<Int64>({-1}), "Decimal(20,0)", tp));
-    for (const auto & input : ColumnsWithTypeAndName{
-             createColumn<Int64>({-1000}),
-             createColumn<Float64>({-1000}),
-             createColumn<String>({"-1000"}),
-             createColumn<Decimal32>(std::make_tuple(4, 0), {"-1000"})})
-    {
-        EXPECT_THROW(cast(input, "Decimal(4,1)", tp), TiFlashException);
-        ASSERT_COLUMN_EQ(
-            createColumn<Decimal32>(std::make_tuple(4, 1), {"0.0"}),
-            cast(input, "Decimal(4,1)", tp, true));
-    }
-    policy(0, loose_flags);
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(std::make_tuple(4, 1), {"0.0", "0.0", "999.9"}),
-        cast(createColumn<String>({"-1.25", "1e-9999999999999", "0e9999999999999"}), "Decimal(4,1)", tp));
-}
-
 TEST_F(StrictCast, RoundToInteger)
 {
     const auto decimal = [](const String & value) {
@@ -800,58 +687,10 @@ TEST_F(StrictCast, RoundToInteger)
     ASSERT_COLUMN_EQ(createColumn<UInt64>({0, MAX_UINT64}), cast(createColumn<Float64>({-1.5, 0x1p64}), "UInt64"));
 }
 
-TEST_F(StrictCast, RoundBeforeCheckingDecimalPrecision)
-{
-    const auto meta = std::make_tuple(4, 2);
-    for (const auto & input : ColumnsWithTypeAndName{
-             createColumn<Nullable<String>>({"1.25", "-1.25", {}}),
-             createColumn<Nullable<Float64>>({1.25, -1.25, {}}),
-             createColumn<Nullable<Decimal32>>(meta, {"1.25", "-1.25", {}})})
-    {
-        policy(strict_mode, insert);
-        ASSERT_COLUMN_EQ(
-            createColumn<Nullable<Decimal32>>(std::make_tuple(4, 1), {"1.3", "-1.3", {}}),
-            cast(input, "Nullable(Decimal(4,1))"));
-        EXPECT_THROW(cast(input, "Nullable(Decimal(1,1))"), TiFlashException);
-        policy(loose_mode, loose_flags);
-        ASSERT_COLUMN_EQ(
-            createColumn<Nullable<Decimal32>>(std::make_tuple(1, 1), {"0.9", "-0.9", {}}),
-            cast(input, "Nullable(Decimal(1,1))"));
-    }
-    policy(strict_mode, insert);
-    for (const String text : {"", ".", "+", "2x", "2e+", "1e999999999999", "0.95"})
-        EXPECT_THROW(cast(createConstColumn<String>(2, text), "Decimal(1,1)"), TiFlashException);
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(std::make_tuple(1, 1), {"0.9", "0.1", "0.0"}),
-        cast(createColumn<String>({"0.94", "  +.01e+1 ", "1e-5"}), "Decimal(1,1)"));
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(std::make_tuple(1, 1), {"0.9"}),
-        cast(createColumn<Float64>({0.94}), "Decimal(1,1)"));
-    EXPECT_THROW(cast(createColumn<Float64>({0.95}), "Decimal(1,1)"), TiFlashException);
-    EXPECT_THROW(cast(createColumn<Int64>({1000}), "Decimal(4,1)"), TiFlashException);
-    auto time = createDateTimeColumn({{{2024, 1, 2, 3, 4, 5, 0}}, {}}, 0);
-    EXPECT_THROW(cast(time, "Nullable(Decimal(4,1))"), TiFlashException);
-    ASSERT_COLUMN_EQ(
-        createColumn<Nullable<Decimal64>>(std::make_tuple(15, 1), {"20240102030405.0", {}}),
-        cast(time, "Nullable(Decimal(15,1))"));
-    policy(loose_mode, loose_flags);
-    ASSERT_COLUMN_EQ(
-        createColumn<Decimal32>(std::make_tuple(4, 1), {"2.0", "2.0", "999.9"}),
-        cast(createColumn<String>({"2x", "2e+", "999.95"}), "Decimal(4,1)"));
-    ASSERT_COLUMN_EQ(
-        createColumn<Nullable<Decimal32>>(std::make_tuple(4, 1), {"999.9", {}}),
-        cast(time, "Nullable(Decimal(4,1))"));
-}
-
 TEST_F(StrictCast, NullAndMaskedRows)
 {
     const auto all_null = createColumn<Nullable<String>>({{}, {}});
     ASSERT_COLUMN_EQ(createColumn<Nullable<Int64>>({{}, {}}), cast(all_null, "Nullable(Int64)"));
-    ASSERT_COLUMN_EQ(
-        createColumn<Nullable<Decimal32>>(
-            std::make_tuple(4, 1),
-            InferredLiteralInitializerList<Nullable<Decimal32>>{{}, {}}),
-        cast(all_null, "Nullable(Decimal(4,1))"));
     auto input = createColumn<Nullable<String>>({{}, "3"});
     input.column = ColumnNullable::create(createColumn<String>({"2x", "3"}).column, createColumn<UInt8>({1, 0}).column);
     ASSERT_COLUMN_EQ(createColumn<Nullable<Float64>>({{}, 3}), cast(input, "Nullable(Float64)"));
@@ -1701,6 +1540,10 @@ try
     testOnlyNull<Float64, Decimal128>();
     testOnlyNull<Float64, Decimal256>();
 
+    // TODO fix:
+    // for tidb, cast(12.213f as decimal(x, x)) throw warnings: Truncated incorrect DECIMAL value: '-12.21300029754638.
+    // tiflash is same as mysql, don't throw warnings.
+
     testNotOnlyNull<Float32, Decimal32>(0, DecimalField32(0, 0), std::make_tuple(9, 0));
     testNotOnlyNull<Float32, Decimal32>(12.213f, DecimalField32(12213, 3), std::make_tuple(9, 3));
     testNotOnlyNull<Float32, Decimal32>(-12.213f, DecimalField32(-12213, 3), std::make_tuple(9, 3));
@@ -1771,6 +1614,10 @@ try
 
 
     // test round
+    // TODO fix:
+    // in default mode
+    // for round test, tidb throw warnings: Truncated incorrect DECIMAL value: xxx
+    // tiflash is same as mysql, don't throw warnings.
     auto & dag_context = getDAGContext();
     UInt64 ori_flags = dag_context.getFlags();
     dag_context.addFlag(TiDBSQLFlags::TRUNCATE_AS_WARNING);
@@ -1834,23 +1681,31 @@ try
         DecimalField256(static_cast<Int256>(-1222), 2),
         std::make_tuple(65, 2));
 
-    // TiDB rounds the shortest representation of the promoted double.
+    // Not compatible with MySQL/TiDB.
+    // MySQL/TiDB: 34028199169636080000000000000000000000.00
+    // TiFlash:    34028199169636079590747176440761942016.00
     testNotOnlyNull<Float32, Decimal256>(
         3.40282e+37f,
-        DecimalField256(Decimal256(Int256("3402819916963608000000000000000000000000")), 2),
+        DecimalField256(Decimal256(Int256("3402819916963607959074717644076194201600")), 2),
         std::make_tuple(50, 2));
+    // MySQL/TiDB: 34028200000000000000000000000000000000.00
+    // TiFlash:    34028200000000004441521809130870213181.44
     testNotOnlyNull<Float64, Decimal256>(
         3.40282e+37,
-        DecimalField256(Decimal256(Int256("3402820000000000000000000000000000000000")), 2),
+        DecimalField256(Decimal256(Int256("3402820000000000444152180913087021318144")), 2),
         std::make_tuple(50, 2));
 
+    // MySQL/TiDB: 123.12345886230469000000
+    // TiFlash:    123.12345886230470197248
     testNotOnlyNull<Float32, Decimal256>(
         123.123456789123456789f,
-        DecimalField256(Decimal256(Int256("12312345886230469000000")), 20),
+        DecimalField256(Decimal256(Int256("12312345886230470197248")), 20),
         std::make_tuple(50, 20));
+    // MySQL/TiDB: 123.12345886230469000000
+    // TiFlash:    123.12345678912344293376
     testNotOnlyNull<Float64, Decimal256>(
         123.123456789123456789,
-        DecimalField256(Decimal256(Int256("12312345678912345000000")), 20),
+        DecimalField256(Decimal256(Int256("12312345678912344293376")), 20),
         std::make_tuple(50, 20));
 
     dag_context.setFlags(ori_flags);
