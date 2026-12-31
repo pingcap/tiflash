@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <Columns/ShortCircuitExecution.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Functions/FunctionFactory.h>
 #include <Interpreters/ExpressionActions.h>
 #include <TestUtils/FunctionTestUtils.h>
@@ -104,6 +105,31 @@ TEST_F(ShortCircuit, RequiredDivisionStillThrows)
         actions.finalize({"result"});
         Block block = input;
         ASSERT_THROW(actions.execute(block), Exception);
+    }
+}
+
+TEST_F(ShortCircuit, StrictCastSkipsUnusedRows)
+{
+    getDAGContext().setSQLMode(TiDBSQLMode::STRICT_TRANS_TABLES);
+    getDAGContext().setFlags(TiDBSQLFlags::IN_INSERT_STMT);
+    for (const String name : {"and", "or"})
+    {
+        const bool is_or = name == "or";
+        Block input({
+            createColumn<String>({"2x", "3"}, "text"),
+            createColumn<UInt8>({is_or, !is_or}, "guard"),
+            createConstColumn<String>(2, "Float64", "type"),
+        });
+        ExpressionActions actions(input.getColumnsWithTypeAndName());
+        add(actions, "tidb_cast", {"text", "type"}, "number");
+        add(actions, name, {"guard", "number"}, "result");
+        actions.finalize({"result"});
+        ASSERT_EQ(lazyCount(actions), 1);
+        Block skipped = input;
+        actions.execute(skipped);
+        ASSERT_COLUMN_EQ(createColumn<UInt8>({is_or, 1}), skipped.getByName("result"));
+        input.getByName("guard").column = createColumn<UInt8>({!is_or, !is_or}).column;
+        EXPECT_THROW(actions.execute(input), TiFlashException);
     }
 }
 

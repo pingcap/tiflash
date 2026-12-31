@@ -18,7 +18,6 @@
 #include <Columns/ColumnFixedString.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
-#include <Columns/countBytesInFilter.h>
 #include <Common/FieldVisitors.h>
 #include <Common/MyDuration.h>
 #include <Common/MyTime.h>
@@ -65,6 +64,56 @@
 namespace DB
 {
 String trim(const StringRef & value);
+namespace TiDBCast
+{
+UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext & dag);
+Float64 parseReal(const ColumnString & column, size_t row, DAGContext & dag);
+
+[[noreturn]] inline void throwNullToNonNullable()
+{
+    throw Exception{
+        "Cannot convert NULL value to non-Nullable type",
+        ErrorCodes::CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN};
+}
+
+/// Borrow the nested column and its NULL map for the lifetime of one CAST.
+template <bool check_input_null>
+struct Input
+{
+    explicit Input(const ColumnWithTypeAndName & arg)
+        : nullable(checkAndGetColumn<ColumnNullable>(arg.column.get()))
+        , column(nullable ? nullable->getNestedColumnPtr() : arg.column)
+        , type(nullable ? static_cast<const DataTypeNullable &>(*arg.type).getNestedType() : arg.type)
+        , null_map(nullable ? nullable->getNullMapData().data() : nullptr)
+    {
+        if constexpr (check_input_null)
+            assert(nullable);
+        else if (nullable && !mem_utils::memoryIsZero(null_map, column->size()))
+            throwNullToNonNullable();
+    }
+
+    bool isNullAt(size_t i) const { return check_input_null && null_map[i]; }
+
+    /// Use this only for casts that cannot turn a non-NULL input into NULL.
+    /// The result can then share the input NULL map or use an all-zero map.
+    /// Casts that can produce new NULLs need their own writable NULL map (see TiDBConvertToTime).
+    void setResult(ColumnWithTypeAndName & result, ColumnPtr values) const
+    {
+        if constexpr (check_input_null)
+            result.column = ColumnNullable::create(values, nullable->getNullMapColumnPtr());
+        else if (result.type->isNullable())
+            result.column = ColumnNullable::create(values, ColumnUInt8::create(values->size(), 0));
+        else
+            result.column = std::move(values);
+    }
+
+    const ColumnNullable * nullable;
+    const ColumnPtr & column;
+    const DataTypePtr & type;
+    const UInt8 * null_map;
+};
+} // namespace TiDBCast
+
 template <typename T>
 void writeFloatTextNoExp(T x, WriteBuffer & buf);
 
@@ -109,7 +158,7 @@ ALWAYS_INLINE inline size_t charLengthToByteLengthFromUTF8(const char * data, si
 }
 
 /// cast int/real/decimal/time as string
-template <typename FromDataType, bool return_nullable>
+template <typename FromDataType, bool check_input_null>
 struct TiDBConvertToString
 {
     using FromFieldType = typename FromDataType::FieldType;
@@ -122,63 +171,57 @@ struct TiDBConvertToString
         const tipb::FieldType & tp,
         const Context & context)
     {
-        size_t size = block.getByPosition(arguments[0]).column->size();
-        ColumnUInt8::MutablePtr col_null_map_to;
-        ColumnUInt8::Container * vec_null_map_to [[maybe_unused]] = nullptr;
-        if constexpr (return_nullable)
-        {
-            col_null_map_to = ColumnUInt8::create(size, 0);
-            vec_null_map_to = &col_null_map_to->getData();
-        }
+        const TiDBCast::Input<check_input_null> input(block.getByPosition(arguments[0]));
+        const size_t size = input.column->size();
         bool need_padding = tp.tp() == TiDB::TypeString && tp.flen() > 0 && tp.collate() == TiDB::ITiDBCollator::BINARY;
 
         String padding_string;
         if (need_padding)
             padding_string.resize(tp.flen(), 0);
 
-        const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
-        const auto & type = static_cast<const FromDataType &>(*col_with_type_and_name.type);
+        const auto & type = static_cast<const FromDataType &>(*input.type);
 
         auto col_to = ColumnString::create();
         ColumnString::Chars_t & data_to = col_to->getChars();
         ColumnString::Offsets & offsets_to = col_to->getOffsets();
+        const auto write_null = [&](size_t i, auto & buffer) {
+            writeChar(0, buffer);
+            offsets_to[i] = buffer.count();
+        };
 
         if constexpr (std::is_same_v<FromDataType, DataTypeString>)
         {
             /// cast string as string
-            const IColumn * col_from = block.getByPosition(arguments[0]).column.get();
-            const auto * col_from_string = checkAndGetColumn<ColumnString>(col_from);
-            const ColumnString::Chars_t * data_from = &col_from_string->getChars();
-            const IColumn::Offsets * offsets_from = &col_from_string->getOffsets();
+            const auto * col_from_string = checkAndGetColumn<ColumnString>(input.column.get());
 
             offsets_to.resize(size);
 
             WriteBufferFromVector<ColumnString::Chars_t> write_buffer(data_to);
 
-            size_t current_offset = 0;
             for (size_t i = 0; i < size; i++)
             {
-                size_t next_offset = (*offsets_from)[i];
-                size_t org_length = next_offset - current_offset - 1;
+                if (input.isNullAt(i))
+                {
+                    write_null(i, write_buffer);
+                    continue;
+                }
+                const auto value = col_from_string->getDataAt(i);
+                const size_t org_length = value.size;
                 size_t byte_length = org_length;
                 if (tp.flen() >= 0)
                 {
                     byte_length = tp.flen();
                     if (tp.charset() == "utf8" || tp.charset() == "utf8mb4")
-                        byte_length = charLengthToByteLengthFromUTF8(
-                            reinterpret_cast<const char *>(&(*data_from)[current_offset]),
-                            org_length,
-                            byte_length);
+                        byte_length = charLengthToByteLengthFromUTF8(value.data, org_length, byte_length);
                     byte_length = std::min(byte_length, org_length);
                 }
                 if (byte_length < org_length)
                     context.getDAGContext()->handleTruncateError("Data Too Long");
-                write_buffer.write(reinterpret_cast<const char *>(&(*data_from)[current_offset]), byte_length);
+                write_buffer.write(value.data, byte_length);
                 if (need_padding && byte_length < static_cast<size_t>(tp.flen()))
                     write_buffer.write(padding_string.data(), tp.flen() - byte_length);
                 writeChar(0, write_buffer);
                 offsets_to[i] = write_buffer.count();
-                current_offset = next_offset;
             }
 
             data_to.resize(write_buffer.count());
@@ -186,8 +229,7 @@ struct TiDBConvertToString
         else if constexpr (IsDecimal<FromFieldType>)
         {
             /// cast decimal as string
-            const auto * col_from
-                = checkAndGetColumn<ColumnDecimal<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+            const auto * col_from = checkAndGetColumn<ColumnDecimal<FromFieldType>>(input.column.get());
             const typename ColumnDecimal<FromFieldType>::Container & vec_from = col_from->getData();
             ColumnString::Chars_t container_per_element;
 
@@ -199,6 +241,11 @@ struct TiDBConvertToString
 
             for (size_t i = 0; i < size; ++i)
             {
+                if (input.isNullAt(i))
+                {
+                    write_null(i, write_buffer);
+                    continue;
+                }
                 WriteBufferFromVector<ColumnString::Chars_t> element_write_buffer(container_per_element);
                 FormatImpl<FromDataType>::execute(vec_from[i], element_write_buffer, &type, nullptr);
                 size_t byte_length = element_write_buffer.count();
@@ -215,8 +262,7 @@ struct TiDBConvertToString
 
             data_to.resize(write_buffer.count());
         }
-        else if (
-            const auto col_from = checkAndGetColumn<ColumnVector<FromFieldType>>(col_with_type_and_name.column.get()))
+        else if (const auto col_from = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get()))
         {
             /// cast int/real/time as string
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
@@ -245,6 +291,11 @@ struct TiDBConvertToString
 
             for (size_t i = 0; i < size; ++i)
             {
+                if (input.isNullAt(i))
+                {
+                    write_null(i, write_buffer);
+                    continue;
+                }
                 WriteBufferFromVector<ColumnString::Chars_t> element_write_buffer(container_per_element);
                 if constexpr (std::is_floating_point_v<FromFieldType>)
                 {
@@ -270,127 +321,20 @@ struct TiDBConvertToString
         }
         else
             throw Exception(
-                "Illegal column " + block.getByPosition(arguments[0]).column->getName()
-                    + " of first argument of function tidb_cast",
+                "Illegal column " + input.column->getName() + " of first argument of function tidb_cast",
                 ErrorCodes::ILLEGAL_COLUMN);
 
-        if constexpr (return_nullable)
-            block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
-        else
-            block.getByPosition(result).column = std::move(col_to);
+        input.setResult(block.getByPosition(result), std::move(col_to));
     }
 };
 
 /// cast int/real/decimal/time/string as int
-template <typename FromDataType, typename ToDataType, bool return_nullable>
+template <typename FromDataType, typename ToDataType, bool check_input_null>
 struct TiDBConvertToInteger
 {
     using FromFieldType = typename FromDataType::FieldType;
     using ToFieldType = typename ToDataType::FieldType;
     static constexpr bool to_unsigned = std::is_unsigned_v<ToFieldType>;
-
-    template <typename T, typename ToFieldType>
-    static std::enable_if_t<std::is_floating_point_v<T>, ToFieldType> toUInt(const T & value, const Context & context)
-    {
-        T rounded_value = std::round(value);
-        if (rounded_value < 0)
-        {
-            context.getDAGContext()->handleOverflowError("Cast real as integer");
-            if (context.getDAGContext()->shouldClipToZero())
-                return static_cast<ToFieldType>(0);
-            return static_cast<ToFieldType>(rounded_value);
-        }
-        auto field_max = static_cast<T>(std::numeric_limits<ToFieldType>::max());
-        if (rounded_value > field_max)
-        {
-            context.getDAGContext()->handleOverflowError("Cast real as integer");
-            return std::numeric_limits<ToFieldType>::max();
-        }
-        else if (rounded_value == field_max)
-        {
-            context.getDAGContext()->handleOverflowError("cast real as int");
-            return std::numeric_limits<ToFieldType>::max();
-        }
-        else
-            return static_cast<ToFieldType>(rounded_value);
-    }
-
-    template <typename T, typename ToFieldType>
-    static std::enable_if_t<std::is_floating_point_v<T>, ToFieldType> toInt(const T & value, const Context & context)
-    {
-        T rounded_value = std::round(value);
-        auto field_min = static_cast<T>(std::numeric_limits<ToFieldType>::min());
-        auto field_max = static_cast<T>(std::numeric_limits<ToFieldType>::max());
-        if (rounded_value < field_min)
-        {
-            context.getDAGContext()->handleOverflowError("cast real as int");
-            return std::numeric_limits<ToFieldType>::min();
-        }
-        if (rounded_value >= field_max)
-        {
-            context.getDAGContext()->handleOverflowError("cast real as int");
-            return std::numeric_limits<ToFieldType>::max();
-        }
-        return static_cast<ToFieldType>(rounded_value);
-    }
-
-    template <typename T, typename ToFieldType>
-    static ToFieldType decToUInt(const DecimalField<T> & value, const Context & context)
-    {
-        auto v = value.getValue().value;
-        if (v < 0)
-        {
-            context.getDAGContext()->handleOverflowError("cast decimal as int");
-            return static_cast<ToFieldType>(0);
-        }
-        ScaleType scale = value.getScale();
-        for (ScaleType i = 0; i < scale; i++)
-        {
-            v = v / 10 + (i + 1 == scale && v % 10 >= 5);
-        }
-
-        Int128 max_value = std::numeric_limits<ToFieldType>::max();
-        if (v > max_value)
-        {
-            context.getDAGContext()->handleOverflowError("cast decimal as int");
-            return max_value;
-        }
-        return static_cast<ToFieldType>(v);
-    }
-
-    template <typename T, typename ToFieldType>
-    static ToFieldType decToInt(const DecimalField<T> & value, const Context & context)
-    {
-        auto v = value.getValue().value;
-        ScaleType scale = value.getScale();
-        for (ScaleType i = 0; i < scale; i++)
-        {
-            v = v / 10 + (i + 1 == scale && v % 10 >= 5);
-        }
-        if (v > std::numeric_limits<ToFieldType>::max() || v < std::numeric_limits<ToFieldType>::min())
-        {
-            context.getDAGContext()->handleOverflowError("cast decimal as int");
-            if (v > 0)
-                return std::numeric_limits<ToFieldType>::max();
-            return std::numeric_limits<ToFieldType>::min();
-        }
-        return static_cast<ToFieldType>(v);
-    }
-
-    static StringRef getValidIntPrefix(const StringRef & value)
-    {
-        StringRef ret;
-        ret.data = value.data;
-        ret.size = 0;
-        for (; ret.size < value.size; ret.size++)
-        {
-            char current = value.data[ret.size];
-            if ((current >= '0' && current <= '9') || (ret.size == 0 && (current == '+' || current == '-')))
-                continue;
-            break;
-        }
-        return ret;
-    }
 
     template <typename T>
     static std::tuple<T, CastError> toUInt(const StringRef & value)
@@ -449,97 +393,117 @@ struct TiDBConvertToInteger
         }
     }
 
-    template <typename T>
-    static T strToInt(const StringRef & value, const Context & context)
+    static ToFieldType realToInt(Float64 value, bool in_union, DAGContext & dag)
     {
-        // trim space
-        String trim_string = trim(value);
-        if (trim_string.empty())
+        // types.RoundFloat uses ties-to-even. Decimal inputs use ModeHalfUp instead.
+        const auto rounded = std::nearbyint(value);
+        constexpr auto upper = std::numeric_limits<ToFieldType>::max();
+        constexpr auto lower = std::numeric_limits<ToFieldType>::min();
+        if constexpr (to_unsigned)
         {
-            if (value.size != 0)
-                context.getDAGContext()->handleTruncateError("cast str as int");
-            return static_cast<T>(0);
-        }
-        StringRef int_string = getValidIntPrefix(StringRef(trim_string));
-        if (int_string.size == 0)
-        {
-            if (value.size != 0)
-                context.getDAGContext()->handleTruncateError("cast str as int");
-            return static_cast<T>(0);
-        }
-        bool is_negative = false;
-        if (int_string.data[0] == '-')
-        {
-            is_negative = true;
-        }
-        if (!is_negative)
-        {
-            auto [value, err] = toUInt<T>(int_string);
-            if (err == OVERFLOW_ERR)
-                context.getDAGContext()->handleOverflowError("cast str as int");
-            return static_cast<T>(value);
+            if (in_union && value < 0)
+                return 0;
+            if (rounded < 0)
+            {
+                dag.handleOverflowError("cast real as unsigned");
+                if (dag.shouldClipToZero())
+                    return 0;
+                return static_cast<UInt64>(
+                    static_cast<Int64>(std::max(rounded, static_cast<Float64>(std::numeric_limits<Int64>::min()))));
+            }
         }
         else
         {
-            /// TODO: append warning CastAsSignedOverflow if try to cast negative value to unsigned
-            auto [value, err] = toInt<T>(int_string);
-            if (err == OVERFLOW_ERR)
-                context.getDAGContext()->handleOverflowError("cast str as int");
-            return static_cast<T>(value);
+            if (rounded < static_cast<Float64>(lower))
+            {
+                dag.handleOverflowError("cast real as int");
+                return lower;
+            }
+            // TiDB accepts float64(MaxInt64), which rounds to 2^63.
+            if (rounded == static_cast<Float64>(upper))
+                return upper;
         }
+        if (!(rounded < static_cast<Float64>(upper)))
+        {
+            dag.handleOverflowError("cast real as int");
+            return upper;
+        }
+        return static_cast<ToFieldType>(rounded);
+    }
+
+    template <typename T>
+    static ToFieldType decimalToInt(T v, ScaleType scale, bool in_union, DAGContext & dag)
+    {
+        if (scale)
+        {
+            const auto divisor = getScaleMultiplier<T>(scale);
+            const auto remainder = v % divisor;
+            v /= divisor;
+            if (remainder >= divisor / 2)
+                ++v;
+            else if (remainder <= -(divisor / 2))
+                --v;
+        }
+        if constexpr (to_unsigned)
+        {
+            if (v < 0)
+            {
+                if (!in_union)
+                    dag.handleOverflowError("cast decimal as unsigned");
+                return 0;
+            }
+        }
+        else if (v < std::numeric_limits<Int64>::min())
+        {
+            dag.handleOverflowError("cast decimal as int");
+            return std::numeric_limits<Int64>::min();
+        }
+        if (v > static_cast<Int128>(std::numeric_limits<ToFieldType>::max()))
+        {
+            dag.handleOverflowError("cast decimal as int");
+            return std::numeric_limits<ToFieldType>::max();
+        }
+        return static_cast<ToFieldType>(v);
     }
 
     static void execute(
         Block & block,
         const ColumnNumbers & arguments,
         size_t result,
-        bool,
+        bool in_union,
         const tipb::FieldType &,
         const Context & context)
     {
-        size_t size = block.getByPosition(arguments[0]).column->size();
+        const TiDBCast::Input<check_input_null> input(block.getByPosition(arguments[0]));
+        const size_t size = input.column->size();
 
         auto col_to = ColumnVector<ToFieldType>::create(size, 0);
         typename ColumnVector<ToFieldType>::Container & vec_to = col_to->getData();
 
-        ColumnUInt8::MutablePtr col_null_map_to;
-        ColumnUInt8::Container * vec_null_map_to [[maybe_unused]] = nullptr;
-        if constexpr (return_nullable)
-        {
-            col_null_map_to = ColumnUInt8::create(size, 0);
-            vec_null_map_to = &col_null_map_to->getData();
-        }
-
         if constexpr (IsDecimal<FromFieldType>)
         {
             /// cast decimal as int
-            const auto * col_from
-                = checkAndGetColumn<ColumnDecimal<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+            const auto * col_from = checkAndGetColumn<ColumnDecimal<FromFieldType>>(input.column.get());
 
+            auto & dag = *context.getDAGContext();
             for (size_t i = 0; i < size; ++i)
             {
-                auto field = (*col_from)[i].template safeGet<DecimalField<FromFieldType>>();
-                if constexpr (to_unsigned)
-                {
-                    vec_to[i] = decToUInt<FromFieldType, ToFieldType>(field, context);
-                }
-                else
-                {
-                    vec_to[i] = decToInt<FromFieldType, ToFieldType>(field, context);
-                }
+                if (input.isNullAt(i))
+                    continue;
+                vec_to[i] = decimalToInt(col_from->getData()[i].value, col_from->getScale(), in_union, dag);
             }
         }
         else if constexpr (
             std::is_same_v<FromDataType, DataTypeMyDateTime> || std::is_same_v<FromDataType, DataTypeMyDate>)
         {
             /// cast time as int
-            const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
-
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(col_with_type_and_name.column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
             for (size_t i = 0; i < size; i++)
             {
+                if (input.isNullAt(i))
+                    continue;
                 if constexpr (std::is_same_v<DataTypeMyDate, FromDataType>)
                 {
                     MyDate date(vec_from[i]);
@@ -556,63 +520,59 @@ struct TiDBConvertToInteger
         else if constexpr (std::is_same_v<FromDataType, DataTypeString>)
         {
             /// cast string as int
-            const IColumn * col_from = block.getByPosition(arguments[0]).column.get();
-            const auto * col_from_string = checkAndGetColumn<ColumnString>(col_from);
-            const ColumnString::Chars_t * chars = &col_from_string->getChars();
-            const IColumn::Offsets * offsets = &col_from_string->getOffsets();
-            size_t current_offset = 0;
+            const auto * col_from_string = checkAndGetColumn<ColumnString>(input.column.get());
+            auto & dag = *context.getDAGContext();
             for (size_t i = 0; i < size; i++)
             {
-                size_t next_offset = (*offsets)[i];
-                size_t string_size = next_offset - current_offset - 1;
-                StringRef string_value(&(*chars)[current_offset], string_size);
-                vec_to[i] = strToInt<ToFieldType>(string_value, context);
-                current_offset = next_offset;
+                if (input.isNullAt(i))
+                    continue;
+                vec_to[i] = static_cast<ToFieldType>(
+                    TiDBCast::parseInteger(col_from_string->getDataAt(i), to_unsigned, in_union, dag));
             }
         }
         else if constexpr (std::is_integral_v<FromFieldType>)
         {
             /// cast enum/int as int
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
             for (size_t i = 0; i < size; i++)
+            {
+                if constexpr (to_unsigned && std::is_signed_v<FromFieldType>)
+                {
+                    if (in_union && vec_from[i] < 0)
+                        continue;
+                }
                 vec_to[i] = static_cast<ToFieldType>(vec_from[i]);
+            }
         }
         else if constexpr (std::is_floating_point_v<FromFieldType>)
         {
             /// cast real as int
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
-            if constexpr (to_unsigned)
+            auto & dag = *context.getDAGContext();
+            for (size_t i = 0; i < size; i++)
             {
-                for (size_t i = 0; i < size; i++)
-                    vec_to[i] = toUInt<FromFieldType, ToFieldType>(vec_from[i], context);
-            }
-            else
-            {
-                for (size_t i = 0; i < size; i++)
-                    vec_to[i] = toInt<FromFieldType, ToFieldType>(vec_from[i], context);
+                if (input.isNullAt(i))
+                    continue;
+                vec_to[i] = realToInt(vec_from[i], in_union, dag);
             }
         }
         else
         {
             throw Exception(
-                "Illegal column " + block.getByPosition(arguments[0]).column->getName()
-                    + " of first argument of function tidb_cast",
+                "Illegal column " + input.column->getName() + " of first argument of function tidb_cast",
                 ErrorCodes::ILLEGAL_COLUMN);
         }
 
-        if constexpr (return_nullable)
-            block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
-        else
-            block.getByPosition(result).column = std::move(col_to);
+        input.setResult(block.getByPosition(result), std::move(col_to));
     }
 };
 
 /// cast int/real/decimal/time/string as real
-template <typename FromDataType, typename ToDataType, bool return_nullable, bool to_unsigned>
+template <typename FromDataType, typename ToDataType, bool check_input_null, bool to_unsigned>
 struct TiDBConvertToFloat
 {
     static_assert(std::is_same_v<ToDataType, DataTypeFloat32> || std::is_same_v<ToDataType, DataTypeFloat64>);
@@ -629,7 +589,7 @@ struct TiDBConvertToFloat
         if (need_truncate)
         {
             value *= shift;
-            value = std::round(value) / shift;
+            value = std::nearbyint(value) / shift;
             if (value > max_f)
             {
                 context.getDAGContext()->handleOverflowError("cast as real");
@@ -676,131 +636,48 @@ struct TiDBConvertToFloat
         return static_cast<Float64>(value);
     }
 
-    static StringRef getValidFloatPrefix(const StringRef & value)
-    {
-        StringRef ret;
-        ret.data = value.data;
-        ret.size = 0;
-        bool saw_dot = false;
-        bool saw_digit = false;
-        int e_idx = -1;
-        int i = 0;
-        for (; i < static_cast<int>(value.size); i++)
-        {
-            char c = ret.data[i];
-            if (c == '+' || c == '-')
-            {
-                if (i != 0 && i != e_idx + 1)
-                    // "1e+1" is valid.
-                    break;
-            }
-            else if (c == '.')
-            {
-                if (saw_dot || e_idx > 0)
-                    // "1.1." or "1e1.1"
-                    break;
-                saw_dot = true;
-            }
-            else if (c == 'e' || c == 'E')
-            {
-                if (!saw_digit)
-                    // "+.e"
-                    break;
-                if (e_idx != -1)
-                    // "1e5e"
-                    break;
-                e_idx = i;
-            }
-            else if (c < '0' || c > '9')
-            {
-                break;
-            }
-            else
-            {
-                saw_digit = true;
-            }
-        }
-        ret.size = i;
-        return ret;
-    }
-
-    static Float64 strToFloat(
-        const StringRef & value,
-        bool need_truncate,
-        Float64 shift,
-        Float64 max_f,
-        const Context & context)
-    {
-        String trim_string = trim(value);
-        StringRef float_string = getValidFloatPrefix(StringRef(trim_string));
-        if (trim_string.empty() && value.size != 0)
-        {
-            context.getDAGContext()->handleTruncateError("Truncated incorrect DOUBLE value");
-            return 0.0;
-        }
-        if (float_string.size < trim_string.size())
-            trim_string[float_string.size] = '\0';
-        Float64 f = strtod(float_string.data, nullptr);
-        if (f == std::numeric_limits<Float64>::infinity())
-        {
-            context.getDAGContext()->handleOverflowError("Truncated incorrect DOUBLE value");
-            return std::numeric_limits<Float64>::max();
-        }
-        if (f == -std::numeric_limits<double>::infinity())
-        {
-            context.getDAGContext()->handleOverflowError("Truncated incorrect DOUBLE value");
-            return -std::numeric_limits<Float64>::max();
-        }
-        return produceTargetFloat64(f, need_truncate, shift, max_f, context);
-    }
-
     static void execute(
         Block & block,
         const ColumnNumbers & arguments,
         size_t result,
-        bool,
+        bool in_union,
         const tipb::FieldType & tp,
         const Context & context)
     {
-        size_t size = block.getByPosition(arguments[0]).column->size();
+        const TiDBCast::Input<check_input_null> input(block.getByPosition(arguments[0]));
+        const size_t size = input.column->size();
 
         /// NOTICE: Since ToFieldType only can be Float32 or Float64, convert from_value to Float64 and then implicitly cast to ToFieldType is fine.
         auto col_to = ColumnVector<ToFieldType>::create(size, 0);
         typename ColumnVector<ToFieldType>::Container & vec_to = col_to->getData();
 
-        ColumnUInt8::MutablePtr col_null_map_to;
-        ColumnUInt8::Container * vec_null_map_to [[maybe_unused]] = nullptr;
-        if constexpr (return_nullable)
-        {
-            col_null_map_to = ColumnUInt8::create(size, 0);
-            vec_null_map_to = &col_null_map_to->getData();
-        }
-
         if constexpr (IsDecimal<FromFieldType>)
         {
             /// cast decimal as real
-            const auto * col_from
-                = checkAndGetColumn<ColumnDecimal<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+            const auto * col_from = checkAndGetColumn<ColumnDecimal<FromFieldType>>(input.column.get());
 
             for (size_t i = 0; i < size; ++i)
             {
+                if (input.isNullAt(i))
+                    continue;
                 auto raw_field = (*col_from)[i];
                 const auto & field = raw_field.template safeGet<DecimalField<FromFieldType>>();
-                vec_to[i] = toFloat(field);
+                vec_to[i] = to_unsigned && in_union && field.getValue().value < 0 ? 0 : toFloat(field);
             }
         }
         else if constexpr (
             std::is_same_v<FromDataType, DataTypeMyDateTime> || std::is_same_v<FromDataType, DataTypeMyDate>)
         {
             /// cast time as real
-            const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
-            const auto & type = static_cast<const FromDataType &>(*col_with_type_and_name.type);
+            const auto & type = static_cast<const FromDataType &>(*input.type);
 
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(col_with_type_and_name.column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
             for (size_t i = 0; i < size; i++)
             {
+                if (input.isNullAt(i))
+                    continue;
                 if constexpr (std::is_same_v<DataTypeMyDate, FromDataType>)
                 {
                     MyDate date(vec_from[i]);
@@ -824,49 +701,60 @@ struct TiDBConvertToFloat
         else if constexpr (std::is_same_v<FromDataType, DataTypeString>)
         {
             /// cast string as real
-            const IColumn * col_from = block.getByPosition(arguments[0]).column.get();
-            const auto * col_from_string = checkAndGetColumn<ColumnString>(col_from);
-            const ColumnString::Chars_t * chars = &col_from_string->getChars();
-            const IColumn::Offsets * offsets = &col_from_string->getOffsets();
-            size_t current_offset = 0;
-            bool need_truncate = tp.flen() != -1 && tp.decimal() != -1 && tp.flen() >= tp.decimal();
+            const auto * col_from_string = checkAndGetColumn<ColumnString>(input.column.get());
+            auto & dag = *context.getDAGContext();
+            bool need_truncate = tp.has_flen() && tp.has_decimal() && tp.flen() != -1 && tp.decimal() != -1
+                && tp.flen() >= tp.decimal();
             Float64 shift = 0;
             Float64 max_f = 0;
             if (need_truncate)
             {
-                shift = std::pow(static_cast<Float64>(10), tp.flen());
+                shift = std::pow(static_cast<Float64>(10), tp.decimal());
                 max_f = std::pow(static_cast<Float64>(10), tp.flen() - tp.decimal()) - 1.0 / shift;
             }
             for (size_t i = 0; i < size; i++)
             {
-                size_t next_offset = (*offsets)[i];
-                size_t string_size = next_offset - current_offset - 1;
-                StringRef string_value(&(*chars)[current_offset], string_size);
-                vec_to[i] = strToFloat(string_value, need_truncate, shift, max_f, context);
-                current_offset = next_offset;
+                if (input.isNullAt(i))
+                    continue;
+                const auto parsed = TiDBCast::parseReal(*col_from_string, i, dag);
+                vec_to[i] = produceTargetFloat64(
+                    to_unsigned && in_union && parsed < 0 ? 0 : parsed,
+                    need_truncate,
+                    shift,
+                    max_f,
+                    context);
             }
         }
         else if constexpr (std::is_integral_v<FromFieldType> || std::is_floating_point_v<FromFieldType>)
         {
             /// cast enum/int/real as real
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
             for (size_t i = 0; i < size; i++)
-                vec_to[i] = toFloat(vec_from[i]);
+            {
+                const auto value = vec_from[i];
+                if constexpr (to_unsigned && std::is_signed_v<FromFieldType>)
+                {
+                    if (in_union && value < 0)
+                        continue;
+                    if constexpr (std::is_integral_v<FromFieldType>)
+                    {
+                        vec_to[i] = toFloat(static_cast<UInt64>(value));
+                        continue;
+                    }
+                }
+                vec_to[i] = toFloat(value);
+            }
         }
         else
         {
             throw Exception(
-                "Illegal column " + block.getByPosition(arguments[0]).column->getName()
-                    + " for first argument of function tidb_cast",
+                "Illegal column " + input.column->getName() + " for first argument of function tidb_cast",
                 ErrorCodes::ILLEGAL_COLUMN);
         }
 
-        if constexpr (return_nullable)
-            block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
-        else
-            block.getByPosition(result).column = std::move(col_to);
+        input.setResult(block.getByPosition(result), std::move(col_to));
     }
 };
 
@@ -889,7 +777,7 @@ struct TiDBConvertToFloat
 template <
     typename FromDataType,
     typename ToFieldType,
-    bool return_nullable,
+    bool check_input_null,
     bool can_skip_check_overflow,
     typename CastInternalType>
 struct TiDBConvertToDecimal
@@ -1224,28 +1112,23 @@ struct TiDBConvertToDecimal
         const tipb::FieldType &,
         const Context & context)
     {
-        size_t size = block.getByPosition(arguments[0]).column->size();
+        const TiDBCast::Input<check_input_null> input(block.getByPosition(arguments[0]));
+        const size_t size = input.column->size();
         auto col_to = ColumnDecimal<ToFieldType>::create(size, static_cast<ToFieldType>(0), scale);
         typename ColumnDecimal<ToFieldType>::Container & vec_to = col_to->getData();
-
-        ColumnUInt8::MutablePtr col_null_map_to;
-        ColumnUInt8::Container * vec_null_map_to [[maybe_unused]] = nullptr;
-        if constexpr (return_nullable)
-        {
-            col_null_map_to = ColumnUInt8::create(size, 0);
-            vec_null_map_to = &col_null_map_to->getData();
-        }
 
         if constexpr (IsDecimal<FromFieldType>)
         {
             /// cast decimal as decimal
-            const auto * col_from
-                = checkAndGetColumn<ColumnDecimal<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+            const auto * col_from = checkAndGetColumn<ColumnDecimal<FromFieldType>>(input.column.get());
             const typename ColumnDecimal<FromFieldType>::Container & vec_from = col_from->getData();
 
             const CastInternalType max_value = getMaxValueIfNecessary(prec);
             const CastInternalType scale_mul = getScaleMulForDecimalToDecimal(col_from->getScale(), scale);
             for (size_t i = 0; i < size; ++i)
+            {
+                if (input.isNullAt(i))
+                    continue;
                 vec_to[i] = toTiDBDecimal<FromFieldType, ToFieldType>(
                     vec_from[i],
                     vec_from.getScale(),
@@ -1253,16 +1136,16 @@ struct TiDBConvertToDecimal
                     scale,
                     scale_mul,
                     context);
+            }
         }
         else if constexpr (
             std::is_same_v<DataTypeMyDateTime, FromDataType> || std::is_same_v<DataTypeMyDate, FromDataType>)
         {
             /// cast time as decimal
-            const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
-            const auto & type = static_cast<const FromDataType &>(*col_with_type_and_name.type);
+            const auto & type = static_cast<const FromDataType &>(*input.type);
 
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(col_with_type_and_name.column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
 
             const CastInternalType max_value = getMaxValueIfNecessary(prec);
@@ -1271,6 +1154,8 @@ struct TiDBConvertToDecimal
                 const CastInternalType scale_mul = getScaleMultiplier<CastInternalType>(scale);
                 for (size_t i = 0; i < size; ++i)
                 {
+                    if (input.isNullAt(i))
+                        continue;
                     MyDate date(vec_from[i]);
                     vec_to[i] = toTiDBDecimal<ToFieldType>(date, max_value, scale_mul, context);
                 }
@@ -1282,6 +1167,8 @@ struct TiDBConvertToDecimal
                 const CastInternalType scale_mul = getScaleMulForDecimalToDecimal(from_scale, scale);
                 for (size_t i = 0; i < size; ++i)
                 {
+                    if (input.isNullAt(i))
+                        continue;
                     MyDateTime date_time(vec_from[i]);
                     vec_to[i] = toTiDBDecimal<ToFieldType>(
                         date_time,
@@ -1297,23 +1184,17 @@ struct TiDBConvertToDecimal
         else if constexpr (std::is_same_v<DataTypeString, FromDataType>)
         {
             /// cast string as decimal
-            const IColumn * col_from = block.getByPosition(arguments[0]).column.get();
-            const auto * col_from_string = checkAndGetColumn<ColumnString>(col_from);
-            const ColumnString::Chars_t * chars = &col_from_string->getChars();
-            const IColumn::Offsets * offsets = &col_from_string->getOffsets();
-            size_t current_offset = 0;
+            const auto * col_from_string = checkAndGetColumn<ColumnString>(input.column.get());
             for (size_t i = 0; i < size; i++)
             {
-                size_t next_offset = (*offsets)[i];
-                size_t string_size = next_offset - current_offset - 1;
-                StringRef string_value(&(*chars)[current_offset], string_size);
-                vec_to[i] = strToTiDBDecimal<ToFieldType>(string_value, prec, scale, context);
-                current_offset = next_offset;
+                if (input.isNullAt(i))
+                    continue;
+                vec_to[i] = strToTiDBDecimal<ToFieldType>(col_from_string->getDataAt(i), prec, scale, context);
             }
         }
         else if (
             const ColumnVector<FromFieldType> * col_from
-            = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get()))
+            = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get()))
         {
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
 
@@ -1323,29 +1204,33 @@ struct TiDBConvertToDecimal
                 const CastInternalType max_value = getMaxValueIfNecessary(prec);
                 const CastInternalType scale_mul = getScaleMultiplier<CastInternalType>(scale);
                 for (size_t i = 0; i < size; ++i)
+                {
+                    if (input.isNullAt(i))
+                        continue;
                     vec_to[i] = toTiDBDecimal<FromFieldType, ToFieldType>(vec_from[i], max_value, scale_mul, context);
+                }
             }
             else
             {
                 static_assert(std::is_floating_point_v<FromFieldType>);
                 /// cast real as decimal
                 for (size_t i = 0; i < size; ++i)
+                {
+                    if (input.isNullAt(i))
+                        continue;
                     // Always use Float64 to avoid overflow for vec_from[i] * 10^scale.
                     vec_to[i]
                         = toTiDBDecimal<Float64, ToFieldType>(static_cast<Float64>(vec_from[i]), prec, scale, context);
+                }
             }
         }
         else
         {
             throw Exception(
-                "Illegal column " + block.getByPosition(arguments[0]).column->getName()
-                    + " of first argument of function tidb_cast",
+                "Illegal column " + input.column->getName() + " of first argument of function tidb_cast",
                 ErrorCodes::ILLEGAL_COLUMN);
         }
-        if constexpr (return_nullable)
-            block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
-        else
-            block.getByPosition(result).column = std::move(col_to);
+        input.setResult(block.getByPosition(result), std::move(col_to));
     }
 
     template <typename ReturnType>
@@ -1391,7 +1276,7 @@ struct TiDBConvertToDecimal
 };
 
 /// cast int/real/decimal/time/string as Date/DateTime
-template <typename FromDataType, typename ToDataType, bool return_nullable>
+template <typename FromDataType, typename ToDataType, bool check_input_null>
 struct TiDBConvertToTime
 {
 public:
@@ -1408,15 +1293,12 @@ public:
         const tipb::FieldType &,
         const Context &)
     {
-        size_t size = block.getByPosition(arguments[0]).column->size();
+        const TiDBCast::Input<check_input_null> input(block.getByPosition(arguments[0]));
+        const size_t size = input.column->size();
         auto col_to = ColumnUInt64::create(size, 0);
         ColumnUInt64::Container & vec_to = col_to->getData();
 
-        ColumnUInt8::MutablePtr col_null_map_to;
-        ColumnUInt8::Container * vec_null_map_to [[maybe_unused]] = nullptr;
-
-        const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
-        const auto & type = static_cast<const FromDataType &>(*col_with_type_and_name.type);
+        const auto & type = static_cast<const FromDataType &>(*input.type);
 
         int to_fsp [[maybe_unused]] = 0;
         if constexpr (std::is_same_v<ToDataType, DataTypeMyDateTime>)
@@ -1426,35 +1308,33 @@ public:
             to_fsp = tp->getFraction();
         }
 
-        if constexpr (return_nullable)
-        {
+        // Invalid dates can produce new NULLs even when the input is not nullable.
+        ColumnUInt8::MutablePtr col_null_map_to;
+        if constexpr (check_input_null)
+            col_null_map_to = ColumnUInt8::create(input.nullable->getNullMapColumn());
+        else if (block.getByPosition(result).type->isNullable())
             col_null_map_to = ColumnUInt8::create(size, 0);
-            vec_null_map_to = &col_null_map_to->getData();
-        }
+
+        const auto set_null = [&](size_t i) {
+            if (!col_null_map_to)
+                TiDBCast::throwNullToNonNullable();
+            col_null_map_to->getData()[i] = 1;
+        };
         if constexpr (std::is_same_v<FromDataType, DataTypeString>)
         {
             // cast string as time
-            const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
-            const auto * col_from = checkAndGetColumn<ColumnString>(col_with_type_and_name.column.get());
-            const ColumnString::Chars_t * chars = &col_from->getChars();
-            const ColumnString::Offsets * offsets = &col_from->getOffsets();
-
-            size_t current_offset = 0;
+            const auto * col_from = checkAndGetColumn<ColumnString>(input.column.get());
             for (size_t i = 0; i < size; ++i)
             {
-                size_t next_offset = (*offsets)[i];
-                size_t string_size = next_offset - current_offset - 1;
-                StringRef string_ref(&(*chars)[current_offset], string_size);
-                String string_value = string_ref.toString();
+                if (input.isNullAt(i))
+                    continue;
+                String string_value = col_from->getDataAt(i).toString();
 
                 Field packed_uint_value = parseMyDateTime(string_value, to_fsp, checkTimeValidAllowMonthAndDayZero);
 
                 if (packed_uint_value.isNull())
                 {
-                    // Fill NULL if cannot parse
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
-                    current_offset = next_offset;
+                    set_null(i);
                     continue;
                 }
 
@@ -1469,19 +1349,19 @@ public:
                 {
                     vec_to[i] = packed_uint;
                 }
-
-                current_offset = next_offset;
             }
         }
         else if constexpr (
             std::is_same_v<FromDataType, DataTypeMyDate> || std::is_same_v<FromDataType, DataTypeMyDateTime>)
         {
             // cast time as time
-            const auto * col_from = checkAndGetColumn<ColumnUInt64>(block.getByPosition(arguments[0]).column.get());
+            const auto * col_from = checkAndGetColumn<ColumnUInt64>(input.column.get());
             const ColumnUInt64::Container & vec_from = col_from->getData();
 
             for (size_t i = 0; i < size; ++i)
             {
+                if (input.isNullAt(i))
+                    continue;
                 MyDateTime datetime(vec_from[i]);
 
                 if constexpr (std::is_same_v<ToDataType, DataTypeMyDate>)
@@ -1525,19 +1405,20 @@ public:
         {
             // cast int as time
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
 
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
 
             for (size_t i = 0; i < size; ++i)
             {
+                if (input.isNullAt(i))
+                    continue;
                 MyDateTime datetime(0, 0, 0, 0, 0, 0, 0);
                 bool is_null = numberToDateTime(vec_from[i], datetime, false);
 
                 if (is_null)
                 {
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
+                    set_null(i);
                     continue;
                 }
 
@@ -1550,21 +1431,21 @@ public:
                 {
                     vec_to[i] = datetime.toPackedUInt();
                 }
-                (*vec_null_map_to)[i] = is_null;
             }
         }
         else if constexpr (std::is_floating_point_v<FromFieldType>)
         {
             // cast float as time
             // MySQL compatibility: 0 should not be converted to null, see TiDB#11203
-            assert(return_nullable);
             const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+                = checkAndGetColumn<ColumnVector<FromFieldType>>(input.column.get());
 
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
 
             for (size_t i = 0; i < size; ++i)
             {
+                if (input.isNullAt(i))
+                    continue;
                 Float64 value = vec_from[i];
                 // Convert to string and then parse to time
                 String value_str = toString(value);
@@ -1573,9 +1454,7 @@ public:
 
                 if (packed_uint_value.isNull())
                 {
-                    // Fill NULL if cannot parse
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
+                    set_null(i);
                     continue;
                 }
 
@@ -1594,21 +1473,20 @@ public:
         }
         else if constexpr (IsDecimal<FromFieldType>)
         {
-            const auto * col_from
-                = checkAndGetColumn<ColumnDecimal<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
+            const auto * col_from = checkAndGetColumn<ColumnDecimal<FromFieldType>>(input.column.get());
             const typename ColumnDecimal<FromFieldType>::Container & vec_from = col_from->getData();
-
 
             for (size_t i = 0; i < size; i++)
             {
+                if (input.isNullAt(i))
+                    continue;
                 String value_str = vec_from[i].toString(type.getScale());
 
                 Field value = parseMyDateTimeFromFloat(value_str, to_fsp, noNeedCheckTime);
 
                 if (value.getType() == Field::Types::Null)
                 {
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
+                    set_null(i);
                     continue;
                 }
 
@@ -1627,13 +1505,11 @@ public:
         else
         {
             throw Exception(
-                fmt::format(
-                    "Illegal column {} of first argument of function tidb_cast",
-                    block.getByPosition(arguments[0]).column->getName()),
+                fmt::format("Illegal column {} of first argument of function tidb_cast", input.column->getName()),
                 ErrorCodes::ILLEGAL_COLUMN);
         }
 
-        if constexpr (return_nullable)
+        if (col_null_map_to)
             block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
         else
             block.getByPosition(result).column = std::move(col_to);
@@ -1651,7 +1527,7 @@ private:
 
 /// cast time/duration as duration
 /// TODO: support more types convert to duration
-template <typename FromDataType, typename ToDataType, bool return_nullable>
+template <typename FromDataType, typename ToDataType, bool check_input_null>
 struct TiDBConvertToDuration
 {
     static_assert(std::is_same_v<ToDataType, DataTypeMyDuration>);
@@ -1667,41 +1543,36 @@ struct TiDBConvertToDuration
         const tipb::FieldType &,
         [[maybe_unused]] const Context & context)
     {
-        size_t size = block.getByPosition(arguments[0]).column->size();
-        ColumnUInt8::MutablePtr col_null_map_to;
-        ColumnUInt8::Container * vec_null_map_to [[maybe_unused]] = nullptr;
-
-        if constexpr (return_nullable)
-        {
-            col_null_map_to = ColumnUInt8::create(size, 0);
-            vec_null_map_to = &col_null_map_to->getData();
-        }
+        const TiDBCast::Input<check_input_null> input(block.getByPosition(arguments[0]));
+        const size_t size = input.column->size();
+        ColumnPtr values;
 
         if constexpr (std::is_same_v<FromDataType, DataTypeMyDuration>)
         {
-            const auto & from_type
-                = checkAndGetDataType<DataTypeMyDuration>(block.getByPosition(arguments[0]).type.get());
+            const auto & from_type = checkAndGetDataType<DataTypeMyDuration>(input.type.get());
             int from_fsp = from_type->getFsp();
             const auto & to_type
                 = checkAndGetDataType<DataTypeMyDuration>(removeNullable(block.getByPosition(result).type).get());
             int to_fsp = to_type->getFsp();
             if (to_fsp > from_fsp)
-                block.getByPosition(result).column = block.getByPosition(arguments[0]).column;
+                values = input.column;
             else
             {
                 // round half up
-                const auto & from_col = checkAndGetColumn<ColumnVector<DataTypeMyDuration::FieldType>>(
-                    block.getByPosition(arguments[0]).column.get());
+                const auto & from_col
+                    = checkAndGetColumn<ColumnVector<DataTypeMyDuration::FieldType>>(input.column.get());
                 const auto & from_vec = from_col->getData();
                 auto to_col = ColumnVector<Int64>::create();
                 auto & to_vec = to_col->getData();
-                to_vec.resize(size);
+                to_vec.resize_fill_zero(size);
 
                 for (size_t i = 0; i < size; ++i)
                 {
+                    if (input.isNullAt(i))
+                        continue;
                     to_vec[i] = round(from_vec[i], (6 - to_fsp) + 3);
                 }
-                block.getByPosition(result).column = std::move(to_col);
+                values = std::move(to_col);
             }
         }
         else if constexpr (std::is_same_v<FromDataType, DataTypeMyDate>)
@@ -1709,7 +1580,7 @@ struct TiDBConvertToDuration
             // cast date as duration
             const auto & to_type
                 = checkAndGetDataType<DataTypeMyDuration>(removeNullable(block.getByPosition(result).type).get());
-            block.getByPosition(result).column = to_type->createColumnConst(
+            values = to_type->createColumnConst(
                 size,
                 toField(
                     0)); // The DATE type is used for values with a date part but no time part. The value of Duration is always zero.
@@ -1717,21 +1588,22 @@ struct TiDBConvertToDuration
         else if constexpr (std::is_same_v<FromDataType, DataTypeMyDateTime>)
         {
             // cast time as duration
-            const auto * col_from = checkAndGetColumn<ColumnUInt64>(block.getByPosition(arguments[0]).column.get());
+            const auto * col_from = checkAndGetColumn<ColumnUInt64>(input.column.get());
             const ColumnUInt64::Container & from_vec = col_from->getData();
-            const auto & from_type
-                = checkAndGetDataType<DataTypeMyDateTime>(block.getByPosition(arguments[0]).type.get());
+            const auto & from_type = checkAndGetDataType<DataTypeMyDateTime>(input.type.get());
             int from_fsp = from_type->getFraction();
 
             auto to_col = ColumnVector<Int64>::create();
             auto & vec_to = to_col->getData();
-            vec_to.resize(size);
+            vec_to.resize_fill_zero(size);
             const auto & to_type
                 = checkAndGetDataType<DataTypeMyDuration>(removeNullable(block.getByPosition(result).type).get());
             int to_fsp = to_type->getFsp();
 
             for (size_t i = 0; i < size; ++i)
             {
+                if (input.isNullAt(i))
+                    continue;
                 MyDateTime datetime(from_vec[i]);
                 MyDuration duration(
                     1 /*neg*/,
@@ -1749,20 +1621,16 @@ struct TiDBConvertToDuration
                     vec_to[i] = duration.nanoSecond();
                 }
             }
-            block.getByPosition(result).column = std::move(to_col);
+            values = std::move(to_col);
         }
         else
         {
             throw Exception(
-                fmt::format(
-                    "Illegal column {} of first argument of function tidb_cast",
-                    block.getByPosition(arguments[0]).column->getName()),
+                fmt::format("Illegal column {} of first argument of function tidb_cast", input.column->getName()),
                 ErrorCodes::ILLEGAL_COLUMN);
         }
 
-        if constexpr (return_nullable)
-            block.getByPosition(result).column
-                = ColumnNullable::create(std::move(block.getByPosition(result).column), std::move(col_null_map_to));
+        input.setResult(block.getByPosition(result), std::move(values));
     }
 
     static Int64 round(Int64 x, int fsp)
@@ -1830,37 +1698,25 @@ class FunctionTiDBCast final : public IFunctionBase
 public:
     bool isSuitableForShortCircuitArgumentsExecution() const override { return true; }
 
-    /// Deliberately not canThrow, with a flag-dependent caveat: value errors
-    /// (overflow/truncation/invalid datetime) go through DAGContext::
-    /// handleTruncateError / handleOverflowError / handleInvalidTime, which
-    /// warn and return boundary values or NULL only when the request flags
-    /// carry TRUNCATE_AS_WARNING / IGNORE_TRUNCATE; under strict DML flags
-    /// they throw instead. That throwing configuration is not reachable
-    /// today: TiDB pushes expressions to TiFlash only in SELECT contexts
-    /// (verified on TiDB v9.0 master - INSERT..SELECT / UPDATE / DELETE,
-    /// including their subqueries, keep expressions at the TiDB root layer
-    /// or push them to TiKV), and SELECT requests always carry
-    /// TRUNCATE_AS_WARNING even in strict sql_mode. One error path is not
-    /// flag-governed at all: casting an actual NULL to a non-nullable
-    /// target throws CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN unconditionally.
-    /// A real NULL under a not-null target violates TiDB's nullability
-    /// contract and throws in eager execution as well, so it is not a
-    /// short-circuit regression; the short-circuit-specific way to reach it
-    /// would be a not-null cast directly wrapping a deferred throwing
-    /// producer, whose masked rows carry null placeholders - if such a
-    /// shape ever shows up in a pushed plan, add that condition to
-    /// canThrow. Type-level errors are thrown at plan time; casting to
-    /// JSON goes through cast_string_as_json, which is marked. Masked rows
-    /// of a deferred cast read null placeholders from the throwing subtree
-    /// below, and CAST(null) is NULL for the nullable targets those shapes
-    /// have (see the not-null caveat above). If TiDB ever pushes
-    /// DML-context expressions to TiFlash, add a canThrow override
-    /// mirroring the flag condition.
-    ///
-    /// Warnings on masked-off rows (the default executeWithMask evaluates
-    /// them) are accepted: TiDB itself does not keep warning parity with
-    /// MySQL, and TiFlash warnings are not reliably reported back to the
-    /// client anyway.
+    bool canThrow() const override
+    {
+        // A non-nullable target rejects both input NULLs and NULLs from a failed date conversion.
+        if (!return_type->isNullable()
+            && (argument_types[0]->isNullable()
+                || (return_type->isMyDateOrMyDateTime() && !argument_types[0]->isMyDateOrMyDateTime())))
+            return true;
+
+        const auto from = removeNullable(argument_types[0]);
+        const auto to = removeNullable(return_type);
+        if (isIdentityCast(from, to))
+            return false;
+        // Integer inputs only need a static_cast or clipping to zero for unsigned UNIONs.
+        if (from->isInteger() && (checkDataType<DataTypeInt64>(to.get()) || checkDataType<DataTypeUInt64>(to.get())))
+            return false;
+
+        const auto * dag = context.getDAGContext();
+        return !dag || dag->canThrowOnTruncate();
+    }
 
     using WrapperType
         = std::function<void(Block &, const ColumnNumbers &, size_t, bool, const tipb::FieldType &, const Context &)>;
@@ -2094,7 +1950,7 @@ private:
 
     // Determine CastInternalType template argument for TiDBConvertToDecimal,
     // which is used as the type in the multiplication/division of from_int_val and scale_mul.
-    template <typename FromDataType, typename ToDataType, bool return_nullable>
+    template <typename FromDataType, typename ToDataType, bool check_input_null>
     WrapperType createWrapperForDecimal(const DataTypePtr & from_type, const ToDataType * decimal_type) const
     {
         const bool avoid_truncate_from_value = true;
@@ -2118,28 +1974,28 @@ private:
         // This could happen when calculating the max_value and the multiplication of from_int_val and scale_mul.
         if (from_scaled_prec <= IntPrec<Int32>::prec - 1)
         {
-            return createWrapperForDecimal<FromDataType, ToDataType, return_nullable, Int32>(decimal_type, can_skip);
+            return createWrapperForDecimal<FromDataType, ToDataType, check_input_null, Int32>(decimal_type, can_skip);
         }
         else if (from_scaled_prec <= IntPrec<Int64>::prec - 1)
         {
-            return createWrapperForDecimal<FromDataType, ToDataType, return_nullable, Int64>(decimal_type, can_skip);
+            return createWrapperForDecimal<FromDataType, ToDataType, check_input_null, Int64>(decimal_type, can_skip);
         }
         else if (from_scaled_prec <= IntPrec<Int128>::prec - 1)
         {
-            return createWrapperForDecimal<FromDataType, ToDataType, return_nullable, Int128>(decimal_type, can_skip);
+            return createWrapperForDecimal<FromDataType, ToDataType, check_input_null, Int128>(decimal_type, can_skip);
         }
         else if (from_scaled_prec <= IntPrec<Int256>::prec - 1)
         {
-            return createWrapperForDecimal<FromDataType, ToDataType, return_nullable, Int256>(decimal_type, can_skip);
+            return createWrapperForDecimal<FromDataType, ToDataType, check_input_null, Int256>(decimal_type, can_skip);
         }
         else
         {
-            return createWrapperForDecimal<FromDataType, ToDataType, return_nullable, Int512>(decimal_type, can_skip);
+            return createWrapperForDecimal<FromDataType, ToDataType, check_input_null, Int512>(decimal_type, can_skip);
         }
     }
 
     // Determine can_skip_overflow_check template argument for TiDBConvertToDecimal.
-    template <typename FromDataType, typename ToDataType, bool return_nullable, typename CastInternalType>
+    template <typename FromDataType, typename ToDataType, bool check_input_null, typename CastInternalType>
     WrapperType createWrapperForDecimal(const ToDataType * decimal_type, bool can_skip) const
     {
         using ToFieldType = typename ToDataType::FieldType;
@@ -2154,7 +2010,7 @@ private:
                        bool in_union_,
                        const tipb::FieldType & tidb_tp_,
                        const Context & context_) {
-                TiDBConvertToDecimal<FromDataType, ToFieldType, return_nullable, true, CastInternalType>::execute(
+                TiDBConvertToDecimal<FromDataType, ToFieldType, check_input_null, true, CastInternalType>::execute(
                     block,
                     arguments,
                     result,
@@ -2174,7 +2030,7 @@ private:
                        bool in_union_,
                        const tipb::FieldType & tidb_tp_,
                        const Context & context_) {
-                TiDBConvertToDecimal<FromDataType, ToFieldType, return_nullable, false, CastInternalType>::execute(
+                TiDBConvertToDecimal<FromDataType, ToFieldType, check_input_null, false, CastInternalType>::execute(
                     block,
                     arguments,
                     result,
@@ -2188,7 +2044,7 @@ private:
     }
 
     /// createWrapper creates lambda functions that do the real type conversion job
-    template <typename FromDataType, bool return_nullable>
+    template <typename FromDataType, bool check_input_null>
     WrapperType createWrapper(const DataTypePtr & from_type, const DataTypePtr & to_type) const
     {
         /// cast as int
@@ -2199,7 +2055,7 @@ private:
                       bool in_union_,
                       const tipb::FieldType & tidb_tp_,
                       const Context & context_) {
-                TiDBConvertToInteger<FromDataType, DataTypeUInt64, return_nullable>::execute(
+                TiDBConvertToInteger<FromDataType, DataTypeUInt64, check_input_null>::execute(
                     block,
                     arguments,
                     result,
@@ -2214,7 +2070,7 @@ private:
                       bool in_union_,
                       const tipb::FieldType & tidb_tp_,
                       const Context & context_) {
-                TiDBConvertToInteger<FromDataType, DataTypeInt64, return_nullable>::execute(
+                TiDBConvertToInteger<FromDataType, DataTypeInt64, check_input_null>::execute(
                     block,
                     arguments,
                     result,
@@ -2225,15 +2081,20 @@ private:
 
         /// cast as decimal
         if (const auto * decimal_type = checkAndGetDataType<DataTypeDecimal32>(to_type.get()))
-            return createWrapperForDecimal<FromDataType, DataTypeDecimal32, return_nullable>(from_type, decimal_type);
+            return createWrapperForDecimal<FromDataType, DataTypeDecimal32, check_input_null>(from_type, decimal_type);
         if (const auto * decimal_type = checkAndGetDataType<DataTypeDecimal64>(to_type.get()))
-            return createWrapperForDecimal<FromDataType, DataTypeDecimal64, return_nullable>(from_type, decimal_type);
+            return createWrapperForDecimal<FromDataType, DataTypeDecimal64, check_input_null>(from_type, decimal_type);
         if (const auto * decimal_type = checkAndGetDataType<DataTypeDecimal128>(to_type.get()))
-            return createWrapperForDecimal<FromDataType, DataTypeDecimal128, return_nullable>(from_type, decimal_type);
+            return createWrapperForDecimal<FromDataType, DataTypeDecimal128, check_input_null>(from_type, decimal_type);
         if (const auto * decimal_type = checkAndGetDataType<DataTypeDecimal256>(to_type.get()))
-            return createWrapperForDecimal<FromDataType, DataTypeDecimal256, return_nullable>(from_type, decimal_type);
+            return createWrapperForDecimal<FromDataType, DataTypeDecimal256, check_input_null>(from_type, decimal_type);
 
         /// cast as real
+        if constexpr (std::is_same_v<FromDataType, DataTypeFloat32>)
+        {
+            if (checkDataType<DataTypeFloat32>(to_type.get()) && hasUnsignedFlag(tidb_tp))
+                return TiDBConvertToFloat<FromDataType, DataTypeFloat32, check_input_null, true>::execute;
+        }
         if (checkDataType<DataTypeFloat64>(to_type.get()))
             return [](Block & block,
                       const ColumnNumbers & arguments,
@@ -2243,7 +2104,7 @@ private:
                       const Context & context_) {
                 if (hasUnsignedFlag(tidb_tp_))
                 {
-                    TiDBConvertToFloat<FromDataType, DataTypeFloat64, return_nullable, true>::execute(
+                    TiDBConvertToFloat<FromDataType, DataTypeFloat64, check_input_null, true>::execute(
                         block,
                         arguments,
                         result,
@@ -2253,7 +2114,7 @@ private:
                 }
                 else
                 {
-                    TiDBConvertToFloat<FromDataType, DataTypeFloat64, return_nullable, false>::execute(
+                    TiDBConvertToFloat<FromDataType, DataTypeFloat64, check_input_null, false>::execute(
                         block,
                         arguments,
                         result,
@@ -2270,7 +2131,7 @@ private:
                       bool in_union_,
                       const tipb::FieldType & tidb_tp_,
                       const Context & context_) {
-                TiDBConvertToString<FromDataType, return_nullable>::execute(
+                TiDBConvertToString<FromDataType, check_input_null>::execute(
                     block,
                     arguments,
                     result,
@@ -2286,7 +2147,7 @@ private:
                       bool in_union_,
                       const tipb::FieldType & tidb_tp_,
                       const Context & context_) {
-                TiDBConvertToTime<FromDataType, DataTypeMyDate, return_nullable>::execute(
+                TiDBConvertToTime<FromDataType, DataTypeMyDate, check_input_null>::execute(
                     block,
                     arguments,
                     result,
@@ -2301,7 +2162,7 @@ private:
                       bool in_union_,
                       const tipb::FieldType & tidb_tp_,
                       const Context & context_) {
-                TiDBConvertToTime<FromDataType, DataTypeMyDateTime, return_nullable>::execute(
+                TiDBConvertToTime<FromDataType, DataTypeMyDateTime, check_input_null>::execute(
                     block,
                     arguments,
                     result,
@@ -2318,7 +2179,7 @@ private:
                       bool in_union_,
                       const tipb::FieldType & tidb_tp_,
                       const Context & context_) {
-                TiDBConvertToDuration<FromDataType, DataTypeMyDuration, return_nullable>::execute(
+                TiDBConvertToDuration<FromDataType, DataTypeMyDuration, check_input_null>::execute(
                     block,
                     arguments,
                     result,
@@ -2331,7 +2192,8 @@ private:
         throw Exception{"tidb_cast to " + to_type->getName() + " is not supported", ErrorCodes::CANNOT_CONVERT_TYPE};
     }
 
-    static WrapperType createIdentityWrapper(const DataTypePtr &)
+    template <bool return_nullable>
+    static WrapperType createIdentityWrapper()
     {
         return [](Block & block,
                   const ColumnNumbers & arguments,
@@ -2339,55 +2201,57 @@ private:
                   bool,
                   const tipb::FieldType &,
                   const Context &) {
-            block.getByPosition(result).column = block.getByPosition(arguments.front()).column;
+            const auto & arg = block.getByPosition(arguments.front());
+            if constexpr (return_nullable)
+                block.getByPosition(result).column = makeNullable(arg.column);
+            else
+                block.getByPosition(result).column = TiDBCast::Input<false>(arg).column;
         };
     }
 
-    template <bool return_nullable>
+    template <bool check_input_null>
     WrapperType createWrapper(const DataTypePtr & from_type, const DataTypePtr & to_type) const
     {
-        if (isIdentityCast(from_type, to_type))
-            return createIdentityWrapper(from_type);
         if (checkAndGetDataType<DataTypeUInt8>(from_type.get()))
-            return createWrapper<DataTypeUInt8, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeUInt8, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeUInt16>(from_type.get()))
-            return createWrapper<DataTypeUInt16, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeUInt16, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeUInt32>(from_type.get()))
-            return createWrapper<DataTypeUInt32, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeUInt32, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeUInt64>(from_type.get()))
-            return createWrapper<DataTypeUInt64, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeUInt64, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeInt8>(from_type.get()))
-            return createWrapper<DataTypeInt8, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeInt8, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeInt16>(from_type.get()))
-            return createWrapper<DataTypeInt16, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeInt16, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeInt32>(from_type.get()))
-            return createWrapper<DataTypeInt32, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeInt32, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeInt64>(from_type.get()))
-            return createWrapper<DataTypeInt64, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeInt64, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeFloat32>(from_type.get()))
-            return createWrapper<DataTypeFloat32, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeFloat32, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeFloat64>(from_type.get()))
-            return createWrapper<DataTypeFloat64, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeFloat64, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeDecimal32>(from_type.get()))
-            return createWrapper<DataTypeDecimal32, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeDecimal32, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeDecimal64>(from_type.get()))
-            return createWrapper<DataTypeDecimal64, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeDecimal64, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeDecimal128>(from_type.get()))
-            return createWrapper<DataTypeDecimal128, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeDecimal128, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeDecimal256>(from_type.get()))
-            return createWrapper<DataTypeDecimal256, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeDecimal256, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeMyDate>(from_type.get()))
-            return createWrapper<DataTypeMyDate, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeMyDate, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeMyDateTime>(from_type.get()))
-            return createWrapper<DataTypeMyDateTime, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeMyDateTime, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeString>(from_type.get()))
-            return createWrapper<DataTypeString, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeString, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeEnum8>(from_type.get()))
-            return createWrapper<DataTypeEnum8, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeEnum8, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeEnum16>(from_type.get()))
-            return createWrapper<DataTypeEnum16, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeEnum16, check_input_null>(from_type, to_type);
         if (checkAndGetDataType<DataTypeMyDuration>(from_type.get()))
-            return createWrapper<DataTypeMyDuration, return_nullable>(from_type, to_type);
+            return createWrapper<DataTypeMyDuration, check_input_null>(from_type, to_type);
 
         // todo support convert to duration/json type
         throw Exception{
@@ -2395,14 +2259,14 @@ private:
             ErrorCodes::CANNOT_CONVERT_TYPE};
     }
 
-    static bool isIdentityCast(const DataTypePtr & from_type, const DataTypePtr & to_type)
+    bool isIdentityCast(const DataTypePtr & from_type, const DataTypePtr & to_type) const
     {
         // todo should remove !from_type->isParametric(), because when a type equals to
         //  other type, its parameter should be the same
-        DataTypePtr from_inner_type = removeNullable(from_type);
-        DataTypePtr to_inner_type = removeNullable(to_type);
-        return !(from_type->isNullable() ^ to_type->isNullable()) && from_inner_type->equals(*to_inner_type)
-            && !from_inner_type->isParametric() && !from_inner_type->isString();
+        // Only floating-point types can hide a change of signedness here. Decimal types are parametric.
+        if (in_union && hasUnsignedFlag(tidb_tp) && to_type->isFloatingPoint())
+            return false;
+        return from_type->equals(*to_type) && !from_type->isParametric() && !from_type->isString();
     }
 
     WrapperType prepare(const DataTypePtr & from_type, const DataTypePtr & to_type) const
@@ -2410,122 +2274,28 @@ private:
         if (from_type->onlyNull())
         {
             return [](Block & block,
-                      const ColumnNumbers &,
-                      const size_t result,
+                      const ColumnNumbers & arguments,
+                      size_t result,
                       bool,
                       const tipb::FieldType &,
                       const Context &) {
+                const auto rows = block.getByPosition(arguments.front()).column->size();
                 auto & res = block.getByPosition(result);
-                res.column = res.type->createColumnConstWithDefaultValue(block.rows())->convertToFullColumnIfConst();
+                if (rows && !res.type->isNullable())
+                    TiDBCast::throwNullToNonNullable();
+                res.column = res.type->createColumnConstWithDefaultValue(rows)->convertToFullColumnIfConst();
             };
         }
 
-        if (isIdentityCast(from_type, to_type))
-            return createIdentityWrapper(from_type);
-        DataTypePtr from_inner_type = removeNullable(from_type);
-        DataTypePtr to_inner_type = removeNullable(to_type);
+        const auto from = removeNullable(from_type);
+        const auto to = removeNullable(to_type);
+        if (isIdentityCast(from, to))
+            return to_type->isNullable() ? createIdentityWrapper<true>() : createIdentityWrapper<false>();
 
-        auto fn_convert = createWrapper(from_inner_type, to_inner_type, to_type->isNullable());
-        if (from_type->isNullable())
-        {
-            return [fn_convert, to_type](
-                       Block & block,
-                       const ColumnNumbers & arguments,
-                       size_t result,
-                       bool in_union_,
-                       const tipb::FieldType & tidb_tp_,
-                       const Context & context_) {
-                const auto & from_col = block.getByPosition(arguments[0]).column;
-                const auto & from_nullable_col = static_cast<const ColumnNullable &>(*from_col);
-                const auto & from_null_map = from_nullable_col.getNullMapData();
-                /// make sure if to_type is not nullable, then there is no null value in from_column
-                if (!to_type->isNullable())
-                {
-                    if (!mem_utils::memoryIsZero(from_null_map.data(), from_null_map.size()))
-                        throw Exception{
-                            "Cannot convert NULL value to non-Nullable type",
-                            ErrorCodes::CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN};
-                }
-                Block tmp_block = createBlockWithNestedColumns(block, arguments, result);
-                fn_convert(tmp_block, arguments, result, in_union_, tidb_tp_, context_);
-                if (!to_type->isNullable())
-                {
-                    block.getByPosition(result).column = tmp_block.getByPosition(result).column;
-                }
-                else
-                {
-                    ColumnPtr result_null_map_column
-                        = static_cast<const ColumnNullable &>(*tmp_block.getByPosition(result).column)
-                              .getNullMapColumnPtr();
-                    ColumnPtr result_not_nullable
-                        = static_cast<const ColumnNullable &>(*tmp_block.getByPosition(result).column)
-                              .getNestedColumnPtr();
-                    size_t size = result_null_map_column->size();
-                    MutableColumnPtr mutable_result_null_map_column = (*std::move(result_null_map_column)).mutate();
-                    NullMap & result_null_map = static_cast<ColumnUInt8 &>(*mutable_result_null_map_column).getData();
-                    for (size_t i = 0; i < size; i++)
-                    {
-                        if (from_null_map[i])
-                            result_null_map[i] = 1;
-                    }
-                    result_null_map_column = std::move(mutable_result_null_map_column);
-                    if (result_not_nullable->isColumnConst())
-                    {
-                        block.getByPosition(result).column = ColumnNullable::create(
-                            result_not_nullable->convertToFullColumnIfConst(),
-                            result_null_map_column);
-                    }
-                    else
-                    {
-                        block.getByPosition(result).column
-                            = ColumnNullable::create(result_not_nullable, result_null_map_column);
-                    }
-                }
-            };
-        }
-        else
-        {
-            if (isIdentityCast(from_inner_type, to_inner_type) && to_type->isNullable())
-            {
-                /// convert not_null type to nullable type
-                return [fn_convert, to_type](
-                           Block & block,
-                           const ColumnNumbers & arguments,
-                           size_t result,
-                           bool in_union_,
-                           const tipb::FieldType & tidb_tp_,
-                           const Context & context_) {
-                    auto & res = block.getByPosition(result);
-                    const auto & ret_type = res.type;
-                    const auto & nullable_type = static_cast<const DataTypeNullable &>(*ret_type);
-                    const auto & nested_type = nullable_type.getNestedType();
-
-                    Block tmp_block = block;
-                    size_t tmp_res_index = tmp_block.columns();
-                    tmp_block.insert({nullptr, nested_type, ""});
-
-                    fn_convert(tmp_block, arguments, tmp_res_index, in_union_, tidb_tp_, context_);
-                    /// This is a conversion from an ordinary type to a nullable type.
-                    /// So we create a trivial null map.
-                    ColumnPtr null_map = ColumnUInt8::create(block.rows(), 0);
-
-                    const auto & tmp_res = tmp_block.getByPosition(tmp_res_index);
-                    res.column = ColumnNullable::create(tmp_res.column, null_map);
-                };
-            }
-            else
-            {
-                return fn_convert;
-            }
-        }
-    }
-
-    WrapperType createWrapper(const DataTypePtr & from_type, const DataTypePtr & to_type, bool return_nullable) const
-    {
-        if (return_nullable)
-            return createWrapper<true>(from_type, to_type);
-        else
-            return createWrapper<false>(from_type, to_type);
+        // Only nullable-to-nullable casts need to skip NULL rows in the conversion loop.
+        if (from_type->isNullable() && to_type->isNullable())
+            return createWrapper<true>(from, to);
+        return createWrapper<false>(from, to);
     }
 };
 
@@ -2621,7 +2391,7 @@ private:
     }
 
     const Context & context;
-    bool in_union;
+    bool in_union = false;
     tipb::FieldType tidb_tp;
 };
 
