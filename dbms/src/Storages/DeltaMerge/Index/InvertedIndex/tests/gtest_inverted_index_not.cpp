@@ -52,7 +52,7 @@ protected:
         writer.saveToBuffer(buffer);
         const auto data = buffer.releaseStr();
         ReadBufferFromString input(data);
-        reader = std::make_shared<InvertedIndexMemoryReader<Int64>>(input, data.size());
+        reader = std::make_shared<InvertedIndexMemoryReader<Int64>>(input, data.size(), 3);
     }
 
     BitmapFilterPtr check(const ColumnRangePtr & range)

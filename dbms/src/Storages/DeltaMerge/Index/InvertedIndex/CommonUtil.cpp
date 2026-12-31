@@ -12,13 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/Exception.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/DeltaMerge/Index/InvertedIndex/CommonUtil.h>
 
+#include <algorithm>
+
 
 namespace DB::DM::InvertedIndex
 {
+
+void validateRowIDs(const RowIDs & row_ids, size_t max_rows)
+{
+    if (row_ids.empty())
+        return;
+
+    const auto max_row_id = *std::max_element(row_ids.begin(), row_ids.end());
+    RUNTIME_CHECK_MSG(max_row_id < max_rows, "row_id {} is out of range [0, {})", max_row_id, max_rows);
+}
 
 template <typename T>
 void Block<T>::serialize(WriteBuffer & write_buf) const
@@ -79,6 +91,7 @@ void Block<T>::search(BitmapFilterPtr & bitmap_filter, ReadBuffer & read_buf, T 
             read_buf.ignore(seek_offset);
             RowIDs row_ids(row_ids_size);
             read_buf.readStrict(reinterpret_cast<char *>(row_ids.data()), row_ids_size * sizeof(RowID));
+            validateRowIDs(row_ids, bitmap_filter->size());
             bitmap_filter->set(row_ids, nullptr);
             return;
         }
@@ -117,6 +130,7 @@ void Block<T>::searchRange(BitmapFilterPtr & bitmap_filter, ReadBuffer & read_bu
     read_buf.ignore(start_offset - read_count);
     RowIDs row_ids((end_offset - start_offset) / sizeof(RowID));
     read_buf.readStrict(reinterpret_cast<char *>(row_ids.data()), row_ids.size() * sizeof(RowID));
+    validateRowIDs(row_ids, bitmap_filter->size());
     bitmap_filter->set(row_ids, nullptr);
 }
 
