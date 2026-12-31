@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # TiDB #76075. The best apple match has a NULL tag. Of the two NULLs,
-# only id 2 matches berry. Rows 6 and 7 match ordinary filters but not apple.
+# only id 2 matches berry. Rows 6 through 8 do not match apple.
 mysql> drop table if exists test.fts_ci_nullable;
 mysql> create table test.fts_ci_nullable (
     id int primary key, body text, label text collate utf8mb4_bin,
@@ -29,7 +29,8 @@ mysql> insert into test.fts_ci_nullable values
     (4,'apple fruit fruit fruit','other','tenant',1),
     (5,'apple fruit fruit fruit','other','other',1),
     (6,'pear fruit fruit fruit','other','tenant',3),
-    (7,'pear fruit fruit fruit','other','allowed',1);
+    (7,'pear fruit fruit fruit','other','allowed',1),
+    (8,'pear fruit fruit fruit','berry','allowed',1);
 
 for> phase unindexed indexed mixed
 func> fts_state prepare {phase} fts_ci_nullable "id in (2,3)" body "label with parser ngram"
@@ -142,6 +143,7 @@ id
 2
 3
 6
+8
 
 mysql> set session tidb_isolation_read_engines='tiflash';
     select id from test.fts_ci_nullable where fts_match_word('berry',label with parser ngram) or tag not in ('tenant','other') order by id;
@@ -152,8 +154,9 @@ mysql> set session tidb_isolation_read_engines='tiflash';
     select id from test.fts_ci_nullable where fts_match_word('apple',body) and (fts_match_word('berry',label with parser ngram) or tag not in ('tenant','other')) order by id;
 {#REGEXP}^ERROR 1221 .*FTS_MATCH_WORD.*
 
-# Query TiFlash and TiKV separately. Only the FTS branch contributes id 2,
-# which a global IS NOT NULL would remove. Only the SQL branch finds id 7.
+# TiDB #76079: rewrite the mixed OR as a UNION of primary keys.
+# Only the FTS branch finds id 2 (NULL tag). Only the SQL branch finds
+# ids 3 and 7. Both branches find id 8, which must appear just once.
 mysql> set session tidb_isolation_read_engines='tikv,tiflash';
     explain format='tidb_json' select id from test.fts_ci_nullable where fts_match_word('berry',label with parser ngram)
     union select /*+ read_from_storage(tikv[t]) */ id from test.fts_ci_nullable t where tag not in ('tenant','other') order by id;
@@ -165,6 +168,30 @@ id
 2
 3
 7
+8
+
+# The same rewrite also works when both branches read from TiFlash.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id from test.fts_ci_nullable where fts_match_word('berry',label with parser ngram)
+    union select id from test.fts_ci_nullable where tag not in ('tenant','other') order by id;
+id
+2
+3
+7
+8
+
+# For apple AND (berry OR tag NOT IN (...)), intersect the union with
+# the apple matches. This drops ids 7 and 8 and keeps one hit from each branch.
+mysql> set session tidb_isolation_read_engines='tiflash';
+    with hits as (
+        select id from test.fts_ci_nullable where fts_match_word('berry',label with parser ngram)
+        union select id from test.fts_ci_nullable where tag not in ('tenant','other')
+    )
+    select id from test.fts_ci_nullable where fts_match_word('apple',body)
+    intersect select id from hits order by id;
+id
+2
+3
 
 # The highest-scoring row contains orchid but fails the suffix check.
 mysql> set session tidb_isolation_read_engines='tiflash';
