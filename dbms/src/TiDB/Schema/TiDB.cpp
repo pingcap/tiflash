@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cmath>
 #include <magic_enum.hpp>
+#include <set>
 #include <string>
 
 #if ENABLE_CLARA
@@ -1108,6 +1109,21 @@ try
     }
 
     json->set("tiflash_replica", replica_info.getJSONObject());
+    if (!tiflash_ngram_bloom.empty())
+    {
+        Poco::JSON::Array::Ptr entries = new Poco::JSON::Array();
+        for (const auto & [column_id, size] : tiflash_ngram_bloom)
+        {
+            if (column_id <= 0 || !magic_enum::enum_contains(size))
+                continue;
+            Poco::JSON::Object::Ptr entry = new Poco::JSON::Object();
+            entry->set("column_id", column_id);
+            entry->set("gram_size", static_cast<Int32>(size));
+            entries->add(entry);
+        }
+        if (entries->size() != 0)
+            json->set("tiflash_ngram_bloom", entries);
+    }
 
     std::stringstream buf;
     json->stringify(buf);
@@ -1199,6 +1215,36 @@ try
         {
             replica_info.deserialize(replica_obj);
         }
+    }
+    tiflash_ngram_bloom.clear();
+    if (auto entries = obj->getArray("tiflash_ngram_bloom"); entries)
+    {
+        std::set<ColumnID> invalid_columns;
+        for (size_t i = 0; i < entries->size(); ++i)
+        {
+            const auto entry = entries->getObject(i);
+            if (!entry)
+                continue;
+            const auto integer = [&](const char * key) -> Int64 {
+                const auto value = entry->get(key);
+                return value.isInteger() && !value.isBoolean() ? entry->optValue<Int64>(key, 0) : 0;
+            };
+            const auto column_id = integer("column_id");
+            if (column_id <= 0)
+                continue;
+            const auto size = DB::tryParseNGramSize(integer("gram_size"));
+            if (!size)
+            {
+                invalid_columns.insert(column_id);
+                continue;
+            }
+            const auto [it, inserted] = tiflash_ngram_bloom.try_emplace(column_id, *size);
+            if (!inserted && it->second != *size)
+                invalid_columns.insert(column_id);
+        }
+        // A later valid entry must not re-enable a column with invalid or conflicting sizes.
+        for (const auto column_id : invalid_columns)
+            tiflash_ngram_bloom.erase(column_id);
     }
     if (is_common_handle && !has_primary_index)
     {
@@ -1357,6 +1403,22 @@ const ColumnInfo & TableInfo::getColumnInfo(const ColumnID id) const
     throw DB::Exception(
         std::string(__PRETTY_FUNCTION__) + ": Invalidate column id " + std::to_string(id) + " for table " + name,
         DB::ErrorCodes::LOGICAL_ERROR);
+}
+
+DB::NGramBloomColumnSizes TableInfo::getNGramBloomColumns() const
+{
+    // Keep the desired map intact across lazy schema updates. Only enable locally available string columns.
+    DB::NGramBloomColumnSizes result;
+    for (const auto & [column_id, size] : tiflash_ngram_bloom)
+    {
+        const auto col = std::ranges::find(columns, column_id, &ColumnInfo::id);
+        if (column_id <= 0 || !magic_enum::enum_contains(size) || col == columns.end() || col->hasGeneratedColumnFlag())
+            continue;
+        if (col->tp == TypeVarchar || col->tp == TypeVarString || col->tp == TypeString
+            || (col->tp >= TypeTinyBlob && col->tp <= TypeBlob))
+            result.emplace(column_id, size);
+    }
+    return result;
 }
 
 std::optional<std::reference_wrapper<const ColumnInfo>> TableInfo::getPKHandleColumn() const
