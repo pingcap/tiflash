@@ -551,7 +551,7 @@ void DAGExpressionAnalyzer::fillArgumentDetail(
         /// Unlike strings, both old (positive) and new (negative) collation ids carry
         /// meaningful collation information for enum elements.
         const auto collation_id = arg.field_type().collate();
-        collator = TiDB::ITiDBCollator::getCollator(collation_id < 0 ? -collation_id : collation_id);
+        collator = TiDB::ITiDBCollator::tryGetCollator(collation_id < 0 ? -collation_id : collation_id);
     }
     arg_collators.push_back(collator);
 }

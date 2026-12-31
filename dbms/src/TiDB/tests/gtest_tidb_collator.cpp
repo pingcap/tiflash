@@ -669,6 +669,16 @@ TEST(CollatorSuite, OptimizedLikeRejectTruncatedUTF8)
     }
 }
 
+TEST(CollatorSuite, TryGetCollatorDegradesForUnsupportedId)
+{
+    EXPECT_EQ(
+        ITiDBCollator::tryGetCollator(ITiDBCollator::UTF8MB4_GENERAL_CI),
+        ITiDBCollator::getCollator(ITiDBCollator::UTF8MB4_GENERAL_CI));
+    /// 28 is gbk_chinese_ci, which is not implemented by TiFlash.
+    EXPECT_EQ(ITiDBCollator::tryGetCollator(28), nullptr);
+    EXPECT_THROW(ITiDBCollator::getCollator(28), DB::Exception);
+}
+
 TEST(CollatorSuite, PatternBacktrackingRespectsLength)
 {
     for (const auto collator_id : {

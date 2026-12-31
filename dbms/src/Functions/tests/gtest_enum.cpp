@@ -173,6 +173,29 @@ ColumnWithTypeAndName createStringTupleArrayColumn(const std::vector<std::vector
         "string_tuple_array"};
 }
 
+ColumnWithTypeAndName createEnumTupleColumn(const DataTypePtr & enum_type, std::initializer_list<Int16> values)
+{
+    auto data = ColumnVector<Int16>::create();
+    for (const auto value : values)
+        data->insert(value);
+    ColumnPtr data_ptr = std::move(data);
+    Columns tuple_columns{data_ptr};
+    return {ColumnTuple::create(tuple_columns), std::make_shared<DataTypeTuple>(DataTypes{enum_type}), "enum_tuple"};
+}
+
+ColumnWithTypeAndName createStringTupleColumn(std::initializer_list<String> values)
+{
+    auto data = ColumnString::create();
+    for (const auto & value : values)
+        data->insertData(value.data(), value.size());
+    ColumnPtr data_ptr = std::move(data);
+    Columns tuple_columns{data_ptr};
+    return {
+        ColumnTuple::create(tuple_columns),
+        std::make_shared<DataTypeTuple>(DataTypes{std::make_shared<DataTypeString>()}),
+        "string_tuple"};
+}
+
 ColumnWithTypeAndName createFixedStringArrayColumn(const std::vector<std::vector<String>> & rows)
 {
     auto data = ColumnFixedString::create(1);
@@ -254,6 +277,18 @@ TEST_F(TestEnumFunctions, CastNumberToEnum)
             {createColumn<Int64>({1, 3, 4, -1}), createCastTypeConstColumn(enum_type->getName())}));
 }
 
+TEST_F(TestEnumFunctions, CastFloatToEnumOverflow)
+{
+    const auto enum_type = createEnumType({{"a", 1}, {"b", 2}, {"c", 3}});
+    /// Values >= 2^63 must not reach std::llround; they are out of enum range and become 0.
+    ASSERT_COLUMN_EQ(
+        createEnumColumn(enum_type, {1, 2, 0, 0, 0}),
+        executeFunction(
+            cast_func_name,
+            {createColumn<Float64>({1.0, 2.0, 9223372036854775808.0, 1e19, 18446744073709551616.0}),
+             createCastTypeConstColumn(enum_type->getName())}));
+}
+
 TEST_F(TestEnumFunctions, CastNumberToNonContiguousEnum)
 {
     const auto enum_type = createEnumType({{"a", 10}, {"b", 20}});
@@ -281,6 +316,20 @@ TEST_F(TestEnumFunctions, CastEnumToEnum)
         executeFunction(
             cast_func_name,
             {createEnumColumn(from_type, {1, 2}), createCastTypeConstColumn(to_type->getName())}));
+}
+
+TEST_F(TestEnumFunctions, GenericCastEnumToEnumPreservesInvalidValue)
+{
+    const auto from_type = createEnumType({{"a", 1}});
+    const auto to_type = createEnumType({{"", 1}, {"a", 2}});
+    /// Generic CAST and tidb_cast both keep the source invalid enum value 0.
+    ASSERT_COLUMN_EQ(
+        createEnumColumn(to_type, {0, 2}),
+        executeFunction(
+            "CAST",
+            ColumnsWithTypeAndName{createEnumColumn(from_type, {0, 1}), createCastTypeConstColumn(to_type->getName())},
+            nullptr,
+            true));
 }
 
 TEST_F(TestEnumFunctions, CastEnumToEnumPreservesInvalidValue)
@@ -511,6 +560,22 @@ TEST_F(TestEnumFunctions, IfWithNullableEnumArrayAndStringArray)
                 createColumn<UInt8>({1, 0}),
                 createNullableEnumArrayColumn(enum_type, {{1}, {1}}),
                 createStringArrayColumn({{"a"}, {"a"}})},
+            nullptr,
+            true));
+}
+
+TEST_F(TestEnumFunctions, IfWithEnumTupleAndStringTuple)
+{
+    const auto enum_type = createEnumType({{"x", 1}, {"y", 2}});
+    /// A Tuple(Enum) branch must be converted to element names when the result is Tuple(String).
+    ASSERT_COLUMN_EQ(
+        createStringTupleColumn({"x", "a"}),
+        executeFunction(
+            "if",
+            ColumnsWithTypeAndName{
+                createColumn<UInt8>({1, 0}),
+                createEnumTupleColumn(enum_type, {1, 1}),
+                createStringTupleColumn({"a", "a"})},
             nullptr,
             true));
 }

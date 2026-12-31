@@ -1103,7 +1103,8 @@ private:
             return false;
         const bool result_is_string = result_nested->isStringOrFixedString();
         const bool result_is_array = typeid_cast<const DataTypeArray *>(result_nested.get()) != nullptr;
-        if (!result_is_string && !result_is_array)
+        const bool result_is_tuple = typeid_cast<const DataTypeTuple *>(result_nested.get()) != nullptr;
+        if (!result_is_string && !result_is_array && !result_is_tuple)
             return false;
 
         const auto & arg_then = block.getByPosition(arguments[1]);

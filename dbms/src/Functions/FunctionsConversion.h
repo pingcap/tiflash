@@ -2914,17 +2914,25 @@ private:
     WrapperType createEnumToEnumWrapper() const
     {
         return [](Block & block, const ColumnNumbers & arguments, const size_t result) {
-            const auto * from_enum_type
-                = dynamic_cast<const IDataTypeEnum *>(block.getByPosition(arguments[0]).type.get());
+            const auto & from_col = block.getByPosition(arguments[0]);
+            const auto * from_enum_type = dynamic_cast<const IDataTypeEnum *>(from_col.type.get());
+            if (!from_enum_type)
+                throw Exception{"Generic CAST expects an enum source type", ErrorCodes::LOGICAL_ERROR};
             const auto & to_enum_type = typeid_cast<const EnumType &>(*block.getByPosition(result).type);
 
-            auto names = from_enum_type->convertToNameColumn(*block.getByPosition(arguments[0]).column);
+            auto names = from_enum_type->convertToNameColumn(*from_col.column);
 
             auto res = to_enum_type.createColumn();
             auto & out_data = static_cast<typename EnumType::ColumnType &>(*res).getData();
             out_data.resize(names->size());
             for (size_t i = 0; i < names->size(); ++i)
-                out_data[i] = to_enum_type.getValueOrZero(names->getDataAt(i));
+            {
+                /// The invalid enum value 0 stays 0 even if the target enum has an element named "".
+                if (from_col.column->getInt(i) == 0)
+                    out_data[i] = 0;
+                else
+                    out_data[i] = to_enum_type.getValueOrZero(names->getDataAt(i));
+            }
 
             block.getByPosition(result).column = std::move(res);
         };

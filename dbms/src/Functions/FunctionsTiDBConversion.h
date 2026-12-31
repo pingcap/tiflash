@@ -2196,7 +2196,7 @@ private:
         if (tp.collate() == 0)
             return nullptr;
         const auto collation_id = tp.collate() < 0 ? -tp.collate() : tp.collate();
-        return TiDB::ITiDBCollator::getCollator(collation_id);
+        return TiDB::ITiDBCollator::tryGetCollator(collation_id);
     }
 
     /// Convert a numeric field to an enum value. TiDB treats an out-of-range value as 0.
@@ -2318,7 +2318,9 @@ private:
             const Float64 value = field.get<Float64>();
             if (value <= 0)
                 return 0;
-            if (value >= static_cast<Float64>(std::numeric_limits<UInt64>::max()))
+            /// std::llround returns long long, so values >= 2^63 are out of range and UB.
+            /// Such values are beyond any enum boundary, saturate them like larger doubles.
+            if (value >= 9223372036854775808.0)
                 return std::numeric_limits<UInt64>::max();
             return static_cast<UInt64>(std::llround(value));
         }

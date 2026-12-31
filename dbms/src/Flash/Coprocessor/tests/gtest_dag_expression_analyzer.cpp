@@ -497,6 +497,31 @@ TEST_F(DAGExpressionAnalyzerTest, EnumComparisonUsesCollationOfExpression)
     EXPECT_EQ(result->getUInt(0), 0);
 }
 
+TEST_F(DAGExpressionAnalyzerTest, EnumUnsupportedCollationFallsBackToBinary)
+{
+    const auto enum_type = createEnumTestType({{"a", 1}, {"B", 2}});
+
+    tipb::FieldType enum_field_type;
+    enum_field_type.set_tp(TiDB::TypeEnum);
+    /// 28 is gbk_chinese_ci, which is not implemented by TiFlash.
+    enum_field_type.set_collate(28);
+    enum_field_type.add_elems("a");
+    enum_field_type.add_elems("B");
+
+    Block block({createEnumTestColumn(enum_type, 2, "e")});
+    tipb::Aggregation aggregation;
+    auto * expr = aggregation.add_agg_func();
+    expr->set_tp(tipb::ExprType::Count);
+    *expr->add_children() = createEnumTestColumnRef(0, enum_field_type);
+
+    DAGExpressionAnalyzer analyzer(block, *context);
+    auto actions = std::make_shared<ExpressionActions>(block.getColumnsWithTypeAndName());
+    AggregateDescriptions aggregate_descriptions;
+    NamesAndTypes aggregated_columns;
+    ASSERT_NO_THROW(analyzer.buildAggFuncs(aggregation, actions, aggregate_descriptions, aggregated_columns));
+    ASSERT_EQ(aggregate_descriptions.size(), 1);
+}
+
 TEST_F(DAGExpressionAnalyzerTest, EnumProbeKeepsNativeEnumArguments)
 {
     const auto enum_type = createEnumTestType({{"a", 1}, {"B", 2}});
