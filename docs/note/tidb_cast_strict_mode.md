@@ -31,10 +31,10 @@ fail or warn skip NULL rows, while simple numeric widening can process the
 whole vector and reuse the map. For a non-nullable target, TiFlash checks a
 nullable input once per block and rejects any NULL produced during conversion.
 
-Short-circuited AND and OR expressions must also skip conversions that could
-throw on unselected rows. The planner conservatively treats ordinary CASTs
-as potentially throwing under the strict truncation policy. This can add
-filtering work for partially selected blocks.
+Short-circuited AND and OR expressions skip conversions that could throw on
+unselected rows. Identity casts and integer conversions to Int64 or UInt64
+can run on the whole block even under strict truncation handling, unless
+they convert a nullable input to a non-nullable result.
 
 ## String to DOUBLE
 

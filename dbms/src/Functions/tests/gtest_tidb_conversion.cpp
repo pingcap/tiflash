@@ -422,18 +422,32 @@ protected:
         builder.setInUnion(in_union);
         ColumnsWithTypeAndName args{input, createConstColumn<String>(input.column->size(), target, "target")};
         auto function = builder.build(args);
-        const auto warnings = getDAGContext().getWarningCount();
-        const auto & result_type = function->getReturnType();
-        const bool can_reject_null = (input.type->isNullable() && !result_type->isNullable())
-            || (result_type->isMyDateOrMyDateTime() && !input.type->isMyDateOrMyDateTime());
-        EXPECT_EQ(function->canThrow(), can_reject_null || getDAGContext().canThrowOnTruncate());
-        EXPECT_EQ(warnings, getDAGContext().getWarningCount());
         Block block(args);
         block.insert({nullptr, function->getReturnType(), "result"});
         function->execute(block, {0, 1}, 2);
         return block.getByPosition(2);
     }
 };
+
+TEST_F(StrictCast, CanThrow)
+{
+    const auto can_throw = [&](const ColumnWithTypeAndName & input, const String & target) {
+        return FunctionBuilderTiDBCast(*context).build({input, createCastTypeConstColumn(target)})->canThrow();
+    };
+    EXPECT_FALSE(can_throw(createColumn<Float64>({1}), "Nullable(Float64)"));
+    EXPECT_FALSE(can_throw(createColumn<Int32>({1}), "Int64"));
+    EXPECT_FALSE(can_throw(createColumn<UInt32>({1}), "UInt64"));
+    EXPECT_FALSE(can_throw(createColumn<Nullable<UInt32>>({{}}), "Nullable(Int64)"));
+    EXPECT_TRUE(can_throw(createColumn<Nullable<Int32>>({{}}), "Int64"));
+    EXPECT_TRUE(can_throw(createColumn<Float64>({1}), "Int64"));
+    EXPECT_TRUE(can_throw(createColumn<String>({"2x"}), "Float64"));
+
+    policy(loose_mode, loose_flags);
+    EXPECT_FALSE(can_throw(createColumn<String>({"2x"}), "Float64"));
+    EXPECT_TRUE(can_throw(createColumn<Nullable<Int64>>({{}}), "Int64"));
+    EXPECT_TRUE(can_throw(createColumn<String>({"invalid"}), "MyDateTime(6)"));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 0);
+}
 
 TEST_F(StrictCast, Constants)
 {

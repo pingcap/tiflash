@@ -94,7 +94,9 @@ struct Input
 
     bool isNullAt(size_t i) const { return check_input_null && null_map[i]; }
 
-    /// For conversions that only propagate NULLs, share the input map or create an all-zero map.
+    /// Use this only for casts that cannot turn a non-NULL input into NULL.
+    /// The result can then share the input NULL map or use an all-zero map.
+    /// Casts that can produce new NULLs need their own writable NULL map (see TiDBConvertToTime).
     void setResult(ColumnWithTypeAndName & result, ColumnPtr values) const
     {
         if constexpr (check_input_null)
@@ -1703,6 +1705,15 @@ public:
             && (argument_types[0]->isNullable()
                 || (return_type->isMyDateOrMyDateTime() && !argument_types[0]->isMyDateOrMyDateTime())))
             return true;
+
+        const auto from = removeNullable(argument_types[0]);
+        const auto to = removeNullable(return_type);
+        if (isIdentityCast(from, to))
+            return false;
+        // Integer inputs only need a static_cast or clipping to zero for unsigned UNIONs.
+        if (from->isInteger() && (checkDataType<DataTypeInt64>(to.get()) || checkDataType<DataTypeUInt64>(to.get())))
+            return false;
+
         const auto * dag = context.getDAGContext();
         return !dag || dag->canThrowOnTruncate();
     }
