@@ -475,10 +475,16 @@ try
     auto spill_future = std::async(std::launch::async, [&] { return cte->spillBlocks(/*partition_id=*/0); });
     sync_point.waitAndPause();
 
+    // Readers and other spillers must still wait while the spill thread reacquires the locks.
+    Block received_block;
+    const auto read_during_spill_status = readers[0]->fetchNextBlock(/*source_id=*/0, received_block);
+    const auto second_spill_status = cte->spillBlocks(/*partition_id=*/0);
     const auto push_during_spill_status = cte->pushBlock<true>(/*partition_id=*/0, sink_blocks[1]);
     sync_point.next();
     const auto spill_status = spill_future.get();
 
+    ASSERT_EQ(read_during_spill_status, CTEOpStatus::WAIT_SPILL);
+    ASSERT_EQ(second_spill_status, CTEOpStatus::WAIT_SPILL);
     ASSERT_EQ(push_during_spill_status, CTEOpStatus::WAIT_SPILL);
     ASSERT_EQ(spill_status, CTEOpStatus::OK);
     ASSERT_EQ(getTotalSpilledBlockNum(cte), 1);
@@ -489,7 +495,6 @@ try
 
     ASSERT_EQ(cte->pushBlock<true>(/*partition_id=*/0, sink_blocks[2]), CTEOpStatus::NEED_SPILL);
 
-    Block received_block;
     ASSERT_EQ(readers[0]->fetchNextBlock(/*source_id=*/0, received_block), CTEOpStatus::IO_IN);
     ASSERT_EQ(readers[0]->fetchBlockFromDisk(/*source_id=*/0, received_block), CTEOpStatus::OK);
     assertBlockContainsRange(received_block, /*start_i=*/0, MAX_BLOCK_ROW_NUM);

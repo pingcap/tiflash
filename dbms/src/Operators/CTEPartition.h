@@ -183,6 +183,9 @@ struct CTEPartition
     CTEPartitionStatus status;
     Blocks tmp_blocks;
 
+    // Protects `blocks`, `fetch_block_idxs`, `spillers`, `cte_reader_restore_streams`,
+    // `total_block_in_disk_num`, and `total_block_released_num`.
+    // Writers update `memory_usage` under this lock, but the spill context reads it atomically without the lock.
     std::unique_ptr<std::mutex> mu;
     std::vector<BlockWithCounter> blocks;
     // Maps each CTE reader ID to the logical index of the next block to read in this partition.

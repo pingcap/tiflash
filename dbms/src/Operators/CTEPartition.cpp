@@ -251,8 +251,12 @@ CTEOpStatus CTEPartition::spillBlocks()
     this->blocks.clear();
     this->memory_usage.store(0);
 
+    // Reacquire aux_lock before mu, as in pushBlock and tryGetBlock.
+    // IN_SPILLING keeps readers waiting and directs new writes to tmp_blocks in the meantime.
+    lock.unlock();
     SYNC_FOR("before_CTEPartition::spillBlocks_merge_tmp_blocks");
     std::lock_guard<std::mutex> aux_lock(*(this->aux_lock));
+    lock.lock();
     this->putTmpBlocksIntoBlocksNoLock();
     this->status = CTEPartitionStatus::NORMAL;
 
