@@ -15,10 +15,9 @@ This is a source-repository notice for third-party C/C++ source inputs:
 It intentionally includes conditional and test-only source components so that
 the source tree retains their notices. It is not a release-binary notice and
 does not cover the Rust/Cargo dependency graph; first-party submodules
-(kvproto, tipb, client-c, and TiFlash proxy); the private cloud-storage-engine
-submodule; system libraries and compiler/runtime dependencies; or container
-base images and package-manager inputs. Those must be assembled per release
-target.
+(kvproto, tipb, client-c, and TiFlash proxy); system libraries and
+compiler/runtime dependencies; or container base images and package-manager
+inputs. Those must be assembled per release target.
 
 GitHub evidence URLs are pinned to the revision recorded by this source tree.
 Components whose original upstream revision is not recorded say so explicitly;

@@ -43,7 +43,7 @@ This document describes how to run tests under `tests/`.
 **Configure local component binaries (optional):** edit `_env.sh`:
   ```bash
   export LOCAL_TiFLASH_BIN_DIR="${LOCAL_TiFLASH_BIN_DIR:-/path/to/tiflash/install/dir}"
-  export LOCAL_TIKV_BIN_DIR="${LOCAL_TIKV_BIN_DIR:-/path/to/cloud-storage-engine/target/release}"
+  export LOCAL_TIKV_BIN_DIR="${LOCAL_TIKV_BIN_DIR:-/path/to/ticse/target/release}"
   export LOCAL_TIDB_BIN_DIR="${LOCAL_TIDB_BIN_DIR:-/path/to/tidb/bin}"
   export LOCAL_PD_BIN_DIR="${LOCAL_PD_BIN_DIR:-/path/to/pd/bin}"   # optional
   ```
@@ -64,7 +64,7 @@ This document describes how to run tests under `tests/`.
 **Configure local component binaries (optional):** edit `_env.sh`:
   ```bash
   export LOCAL_TiFLASH_BIN_DIR="${LOCAL_TiFLASH_BIN_DIR:-/path/to/tiflash/install/dir}"
-  export LOCAL_TIKV_BIN_DIR="${LOCAL_TIKV_BIN_DIR:-/path/to/cloud-storage-engine/target/release}"
+  export LOCAL_TIKV_BIN_DIR="${LOCAL_TIKV_BIN_DIR:-/path/to/ticse/target/release}"
   export LOCAL_TIDB_BIN_DIR="${LOCAL_TIDB_BIN_DIR:-/path/to/tidb/bin}"
   export LOCAL_PD_BIN_DIR="${LOCAL_PD_BIN_DIR:-/path/to/pd/bin}"   # optional
   ```

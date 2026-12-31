@@ -73,7 +73,7 @@ if [ "${CMAKE_ENABLE_NEXT_GEN}" = "ON" ]; then
   CMAKE_ENABLE_NEXT_GEN_COLUMNAR="ON"
   echo "Building TiFlash columnar (ENABLE_NEXT_GEN=${CMAKE_ENABLE_NEXT_GEN})"
 
-  # workaround compile issue of cloud-storage-engine dependency
+  # fetch git dependencies with the git CLI
   export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
   # prepare build dir and install dir for columnar
