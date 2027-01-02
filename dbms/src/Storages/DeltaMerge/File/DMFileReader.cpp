@@ -273,10 +273,14 @@ Block DMFileReader::readImpl(const ReadBlockInfo & read_info)
             for (size_t i = start_pack_id; i < next_pack_id; ++i)
             {
                 // If delete rows is 0, we do not need to read del column.
+                // Clean read returns a ColumnConst(first_tag), and DMDeleteFilterBlockInputStream
+                // treats any const del column as all-zero. Only clean read when that const is 0:
+                // deleted_rows == 0 implies first_tag == 0 for packs written by the COMPACT
+                // stream, and checking first_tag as well keeps the const at 0 even if the pack
+                // meta and the data disagree (for example an old or migrated DMFile).
                 if (static_cast<size_t>(pack_properties.property_size()) > i
-                    && pack_properties.property(i).has_deleted_rows()
-                    && (pack_properties.property(i).deleted_rows() == 0
-                        || pack_properties.property(i).deleted_rows() == pack_stats[i].rows))
+                    && pack_properties.property(i).has_deleted_rows() && pack_properties.property(i).deleted_rows() == 0
+                    && pack_stats[i].first_tag == 0)
                 {
                     del_column_clean_read_packs.push_back(i);
                 }
