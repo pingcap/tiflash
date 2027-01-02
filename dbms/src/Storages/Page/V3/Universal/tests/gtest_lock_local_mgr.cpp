@@ -14,6 +14,7 @@
 
 #include <Common/Exception.h>
 #include <Common/Logger.h>
+#include <Common/SyncPoint/Ctl.h>
 #include <Debug/TiFlashTestEnv.h>
 #include <Flash/Disaggregated/MockS3LockClient.h>
 #include <Storages/Page/V3/PageDirectory.h>
@@ -26,6 +27,7 @@
 #include <common/logger_useful.h>
 #include <gtest/gtest.h>
 
+#include <future>
 
 namespace DB::ErrorCodes
 {
@@ -131,6 +133,41 @@ try
     ASSERT_EQ(0, info.pre_lock_keys.size()); // empty
 }
 CATCH
+
+#ifdef FIU_ENABLE
+TEST_F(S3LockLocalManagerTest, CheckpointWaitsForBatchPreLocks)
+try
+{
+    constexpr StoreID store_id = 100;
+    PS::V3::S3LockLocalManager mgr;
+    mgr.initStoreInfo(store_id, nullptr, {});
+    UniversalWriteBatch batch;
+    std::unordered_set<String> expected_locks;
+    for (UInt64 file_id : {1, 2})
+    {
+        auto file = S3::S3Filename::fromDMFileOID({.store_id = store_id, .table_id = 10, .file_id = file_id});
+        batch.putRemoteExternal(std::to_string(file_id), {.data_file_id = std::make_shared<String>(file.toFullKey())});
+        expected_locks.insert(file.toView().getLockKey(store_id, 1));
+    }
+
+    auto before_publish = SyncPointCtl::enableInScope("before_S3LockLocalManager::publishPreLockKeys");
+    auto writer = std::async(std::launch::async, [&] { return mgr.createS3LockForWriteBatch(batch); });
+    before_publish.waitAndPause();
+    std::promise<void> started;
+    auto checkpoint = std::async(std::launch::async, [&] {
+        started.set_value();
+        return mgr.allocateNewUploadLocksInfo();
+    });
+    started.get_future().wait();
+    EXPECT_EQ(checkpoint.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+    before_publish.next();
+    EXPECT_EQ(writer.get(), expected_locks);
+    auto info = checkpoint.get();
+    EXPECT_EQ(info.upload_sequence, 1);
+    EXPECT_EQ(info.pre_lock_keys, expected_locks);
+}
+CATCH
+#endif
 
 TEST_F(S3LockLocalManagerTest, LockForFAPIngestFail)
 try
