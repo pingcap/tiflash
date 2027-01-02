@@ -13,12 +13,18 @@
 // limitations under the License.
 
 
+#include <Common/Exception.h>
 #include <IO/Compression/CompressionCodecNone.h>
 #include <IO/Compression/CompressionInfo.h>
 
+#include <cstring>
 
 namespace DB
 {
+namespace ErrorCodes
+{
+extern const int CANNOT_DECOMPRESS;
+} // namespace ErrorCodes
 
 CompressionCodecNone::CompressionCodecNone() = default;
 
@@ -35,10 +41,19 @@ UInt32 CompressionCodecNone::doCompressData(const char * source, UInt32 source_s
 
 void CompressionCodecNone::doDecompressData(
     const char * source,
-    UInt32 /*source_size*/,
+    UInt32 source_size,
     char * dest,
     UInt32 uncompressed_size) const
 {
+    // NONE stores the original bytes as-is, so the payload size must match the
+    // decompressed size from the frame header. A larger uncompressed_size would
+    // otherwise memcpy past the end of the source buffer.
+    if (unlikely(uncompressed_size != source_size))
+        throw Exception(
+            ErrorCodes::CANNOT_DECOMPRESS,
+            "Cannot decompress NONE-encoded data, uncompressed size {} does not match source size {}",
+            uncompressed_size,
+            source_size);
     memcpy(dest, source, uncompressed_size);
 }
 

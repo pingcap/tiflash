@@ -1,0 +1,95 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FTS-DDL-040. Backfill the generated value itself, then change only its input.
+mysql> drop table if exists test.fts_ci_stored;
+mysql> create table test.fts_ci_stored (id int primary key, src varchar(100),
+    body varchar(200) as (concat('doc',lower(src))) stored);
+mysql> insert into test.fts_ci_stored (id,src) values (1,'Alpine Blue'),(2,'Bright Red'),(3,null);
+mysql> alter table test.fts_ci_stored set tiflash replica 1;
+func> wait_table test fts_ci_stored
+mysql> alter table test.fts_ci_stored add fulltext index ft(body);
+func> wait_table test fts_ci_stored
+mysql> set session tidb_isolation_read_engines='tikv';
+    select id,src,body from test.fts_ci_stored order by id;
+id	src	body
+1	Alpine Blue	docalpine blue
+2	Bright Red	docbright red
+3	NULL	NULL
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,src,body from test.fts_ci_stored where fts_match_word('docalpine',body);
+    select count(*) as hits from test.fts_ci_stored where fts_match_word('alpine',body);
+id	src	body
+1	Alpine Blue	docalpine blue
+hits
+0
+
+mysql> update test.fts_ci_stored set src='Bright Green' where id=1;
+mysql> update test.fts_ci_stored set src='Bright Yellow' where id=3;
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_stored where fts_match_word('docalpine',body);
+    select id,src,body from test.fts_ci_stored where fts_match_word('docbright',body) order by id;
+hits
+0
+id	src	body
+1	Bright Green	docbright green
+2	Bright Red	docbright red
+3	Bright Yellow	docbright yellow
+
+mysql> update test.fts_ci_stored set src=null where id=2;
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,src,body from test.fts_ci_stored where fts_match_word('docbright',body) order by id;
+id	src	body
+1	Bright Green	docbright green
+3	Bright Yellow	docbright yellow
+mysql> drop table test.fts_ci_stored;
+
+# FTS-DDL-021. Reject a collation change on an indexed column and verify
+# both historical and newly inserted rows before dropping the index.
+mysql> drop table if exists test.fts_ci_indexed_collation;
+mysql> create table test.fts_ci_indexed_collation (id int primary key, body varchar(100) character set utf8mb4 collate utf8mb4_bin);
+mysql> insert into test.fts_ci_indexed_collation values (1,'Alpine Blue'),(2,'Bright Red');
+mysql> alter table test.fts_ci_indexed_collation set tiflash replica 1;
+func> wait_table test fts_ci_indexed_collation
+mysql> alter table test.fts_ci_indexed_collation add fulltext index ft(body);
+func> wait_table test fts_ci_indexed_collation
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,body from test.fts_ci_indexed_collation where fts_match_word('alpine',body);
+id	body
+1	Alpine Blue
+
+mysql> alter table test.fts_ci_indexed_collation modify column body varchar(100) character set utf8mb4 collate utf8mb4_general_ci;
+{#REGEXP}^ERROR 8200 .*Unsupported (modifying collation|modify column: columnar indexes on the column).*
+mysql> select collation_name as body_collation from information_schema.columns where table_schema='test' and table_name='fts_ci_indexed_collation' and column_name='body';
+body_collation
+utf8mb4_bin
+mysql> insert into test.fts_ci_indexed_collation values (3,'Alpine Green');
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select id,body from test.fts_ci_indexed_collation where fts_match_word('alpine',body) order by id;
+id	body
+1	Alpine Blue
+3	Alpine Green
+
+mysql> alter table test.fts_ci_indexed_collation drop index ft;
+mysql> alter table test.fts_ci_indexed_collation modify column body varchar(100) character set utf8mb4 collate utf8mb4_general_ci;
+mysql> select collation_name as body_collation from information_schema.columns where table_schema='test' and table_name='fts_ci_indexed_collation' and column_name='body';
+body_collation
+utf8mb4_general_ci
+mysql> select id,body from test.fts_ci_indexed_collation order by id;
+id	body
+1	Alpine Blue
+2	Bright Red
+3	Alpine Green
+mysql> drop table test.fts_ci_indexed_collation;

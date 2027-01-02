@@ -358,8 +358,7 @@ template <>
 void deltaFORDecoding<UInt32>(const char * src, UInt32 source_size, char * dest, UInt32 dest_size)
 {
     static constexpr auto TYPE_BYTE_SIZE = sizeof(UInt32);
-    assert(source_size >= TYPE_BYTE_SIZE);
-    assert(dest_size >= TYPE_BYTE_SIZE);
+    checkDeltaFORDecodingSize<UInt32>(source_size, dest_size);
 
     const auto deltas_count = dest_size / TYPE_BYTE_SIZE - 1;
     if (unlikely(deltas_count == 0))
@@ -387,8 +386,7 @@ template <>
 void deltaFORDecoding<UInt64>(const char * src, UInt32 source_size, char * dest, UInt32 dest_size)
 {
     static constexpr auto TYPE_BYTE_SIZE = sizeof(UInt64);
-    assert(source_size >= TYPE_BYTE_SIZE);
-    assert(dest_size >= TYPE_BYTE_SIZE);
+    checkDeltaFORDecodingSize<UInt64>(source_size, dest_size);
 
     const auto deltas_count = dest_size / TYPE_BYTE_SIZE - 1;
     if (unlikely(deltas_count == 0))

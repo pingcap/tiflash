@@ -1,0 +1,71 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# DML-023/024. First run both forms of TopK on an unindexed corpus.
+# Also retain stale high-scoring postings in a second pair of tables.
+for> kind updated deleted mixed_update mixed_delete
+mysql> drop table if exists test.fts_ci_rank_{kind};
+mysql> create table test.fts_ci_rank_{kind} (
+    id int primary key clustered, body text, gate int, fulltext index ft(body));
+endfor>
+func> wait_table test fts_ci_rank_updated fts_ci_rank_deleted fts_ci_rank_mixed_update fts_ci_rank_mixed_delete
+func> fts_state pause fts_ci_rank_updated fts_ci_rank_deleted fts_ci_rank_mixed_update fts_ci_rank_mixed_delete
+
+mysql> insert into test.fts_ci_rank_updated (id, body, gate) with recursive seq(n) as (
+    select 0 union all select n+1 from seq where n<999) select k,
+    case when k<5000 then 'needle needle needle needle' when k<7000 then 'needle other other other' else 'other' end,
+    if(k<5000,2,3) from (select a.n*1000+b.n as k from seq a cross join seq b where a.n<10) as ids;
+for> kind deleted mixed_update mixed_delete
+mysql> insert into test.fts_ci_rank_{kind} select * from test.fts_ci_rank_updated;
+endfor>
+
+# QRY-043. Both tiers must be present before the MOD filter excludes the
+# 5000 best hits. Keep the index state fixed between the scan and TopK.
+for> kind updated deleted
+func> fts_state check unindexed fts_ci_rank_{kind} "id<5000" body
+func> fts_rank tiers {kind}
+endfor>
+mysql> update test.fts_ci_rank_updated set body='other' where id<5000; select row_count() as changed;
+changed
+5000
+mysql> delete from test.fts_ci_rank_deleted where id<5000; select row_count() as changed;
+changed
+5000
+for> kind updated deleted
+func> fts_rank surviving {kind}
+endfor>
+
+for> kind mixed_update mixed_delete
+func> fts_state prepare indexed fts_ci_rank_{kind} "id<5000" body
+endfor>
+func> fts_state pause fts_ci_rank_mixed_update fts_ci_rank_mixed_delete
+for> kind mixed_update mixed_delete
+func> fts_rank tiers {kind}
+endfor>
+mysql> update test.fts_ci_rank_mixed_update set body='other' where id<5000; select row_count() as changed;
+changed
+5000
+mysql> delete from test.fts_ci_rank_mixed_delete where id<5000; select row_count() as changed;
+changed
+5000
+func> fts_state check mixed fts_ci_rank_mixed_update "id<5000" body
+
+# Score-only pushdown caps candidates before merging pending writes.
+# Check exact pages and score-only queries with a residual filter.
+# To exercise the unfiltered pushdown too, replace mixed_pages with surviving.
+for> kind mixed_update mixed_delete
+func> fts_rank mixed_pages {kind}
+endfor>
+func> fts_state resume
+mysql> drop table test.fts_ci_rank_updated, test.fts_ci_rank_deleted, test.fts_ci_rank_mixed_update, test.fts_ci_rank_mixed_delete;

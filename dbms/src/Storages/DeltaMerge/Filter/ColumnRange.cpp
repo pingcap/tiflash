@@ -123,7 +123,10 @@ BitmapFilterPtr AndColumnRange::check(std::function<BitmapFilterPtr(const Single
         if (child->type == ColumnRangeType::Unsupported)
             continue;
         auto child_result = child->check(search, size);
-        if (!result || !child_result)
+        // A child that cannot be evaluated must not narrow the intersection.
+        if (!child_result)
+            continue;
+        if (!result)
             result = child_result;
         else
             result->logicalAnd(*child_result);
@@ -200,7 +203,10 @@ BitmapFilterPtr OrColumnRange::check(std::function<BitmapFilterPtr(const SingleC
     for (const auto & child : children)
     {
         auto child_result = child->check(search, size);
-        if (!result || !child_result)
+        // A child that cannot be evaluated makes the whole disjunction unknown.
+        if (!child_result)
+            return nullptr;
+        if (!result)
             result = child_result;
         else
             result->logicalOr(*child_result);

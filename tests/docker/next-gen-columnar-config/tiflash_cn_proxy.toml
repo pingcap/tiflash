@@ -14,6 +14,11 @@
 
 log-file = "/log/tiflash_tikv.log"
 
+# Keep flushed, unindexed rows on the SingleDocument path while the FTS
+# tests pause background indexing on TiKV.
+[fts-delta-cache]
+cache-cap = "0B"
+
 [storage]
 # Enable keyspace and ttl for next-gen
 api-version = 2

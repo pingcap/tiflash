@@ -53,9 +53,23 @@ Int32 getValidatedDivPrecisionIncrement(const tipb::DAGRequest & request)
     return increment;
 }
 
-bool strictSqlMode(UInt64 sql_mode)
+enum class DivisionByZeroAction
 {
-    return sql_mode & TiDBSQLMode::STRICT_ALL_TABLES || sql_mode & TiDBSQLMode::STRICT_TRANS_TABLES;
+    Ignore,
+    Warn,
+    Throw,
+};
+
+DivisionByZeroAction divisionByZeroAction(const DAGContext & context)
+{
+    if (!context.hasFlag(TiDBSQLFlags::IN_INSERT_STMT | TiDBSQLFlags::IN_UPDATE_OR_DELETE_STMT))
+        return DivisionByZeroAction::Warn;
+    if (!context.hasSQLMode(TiDBSQLMode::ERROR_FOR_DIVISION_BY_ZERO))
+        return DivisionByZeroAction::Ignore;
+    if (context.hasSQLMode(TiDBSQLMode::STRICT_ALL_TABLES | TiDBSQLMode::STRICT_TRANS_TABLES)
+        && !context.hasFlag(TiDBSQLFlags::DIVIDED_BY_ZERO_AS_WARNING))
+        return DivisionByZeroAction::Throw;
+    return DivisionByZeroAction::Warn;
 }
 } // namespace
 
@@ -81,8 +95,6 @@ DAGContext::DAGContext(
     , tables_regions_info(std::move(tables_regions_info_))
     , log(std::move(log_))
     , operator_spill_contexts(std::make_shared<TaskOperatorSpillContexts>())
-    , flags(dag_request->flags())
-    , sql_mode(dag_request->sql_mode())
     , max_recorded_error_count(getMaxErrorCount(*dag_request))
     , warnings(max_recorded_error_count)
     , warning_count(0)
@@ -92,7 +104,7 @@ DAGContext::DAGContext(
     , connection_alias(connection_alias_)
 {
     RUNTIME_ASSERT(kind != DAGRequestKind::MPP, log, "DAGContext non-mpp constructor get a mpp kind");
-    div_precision_increment = getValidatedDivPrecisionIncrement(*dag_request);
+    initSQLSettings();
     initOutputInfo();
 }
 
@@ -106,8 +118,6 @@ DAGContext::DAGContext(tipb::DAGRequest & dag_request_, const mpp::TaskMeta & me
     , kind(DAGRequestKind::MPP)
     , is_root_mpp_task(is_root_mpp_task_)
     , operator_spill_contexts(std::make_shared<TaskOperatorSpillContexts>())
-    , flags(dag_request->flags())
-    , sql_mode(dag_request->sql_mode())
     , mpp_task_meta(meta_)
     , mpp_task_id(mpp_task_meta)
     , max_recorded_error_count(getMaxErrorCount(*dag_request))
@@ -120,7 +130,7 @@ DAGContext::DAGContext(tipb::DAGRequest & dag_request_, const mpp::TaskMeta & me
     , sql_digest(meta_.sql_digest())
     , plan_digest(meta_.plan_digest())
 {
-    div_precision_increment = getValidatedDivPrecisionIncrement(*dag_request);
+    initSQLSettings();
     // only mpp task has join executor.
     initExecutorIdToJoinIdMap();
     initOutputInfo();
@@ -145,8 +155,6 @@ DAGContext::DAGContext(
     , tables_regions_info(std::move(tables_regions_info_))
     , log(std::move(log_))
     , operator_spill_contexts(std::make_shared<TaskOperatorSpillContexts>())
-    , flags(dag_request->flags())
-    , sql_mode(dag_request->sql_mode())
     , disaggregated_id(std::make_unique<DM::DisaggTaskId>(task_meta_))
     , max_recorded_error_count(getMaxErrorCount(*dag_request))
     , warnings(max_recorded_error_count)
@@ -155,7 +163,7 @@ DAGContext::DAGContext(
     , connection_id(task_meta_.connection_id())
     , connection_alias(task_meta_.connection_alias())
 {
-    div_precision_increment = getValidatedDivPrecisionIncrement(*dag_request);
+    initSQLSettings();
     initOutputInfo();
 }
 
@@ -167,8 +175,6 @@ DAGContext::DAGContext(UInt64 max_error_count_)
     , kind(DAGRequestKind::Cop)
     , is_root_mpp_task(false)
     , operator_spill_contexts(std::make_shared<TaskOperatorSpillContexts>())
-    , flags(0)
-    , sql_mode(0)
     , max_recorded_error_count(max_error_count_)
     , warnings(max_recorded_error_count)
     , warning_count(0)
@@ -187,14 +193,12 @@ DAGContext::DAGContext(tipb::DAGRequest & dag_request_, String log_identifier, s
     , is_root_mpp_task(false)
     , log(Logger::get(log_identifier))
     , operator_spill_contexts(std::make_shared<TaskOperatorSpillContexts>())
-    , flags(dag_request->flags())
-    , sql_mode(dag_request->sql_mode())
     , max_recorded_error_count(getMaxErrorCount(*dag_request))
     , warnings(max_recorded_error_count)
     , warning_count(0)
     , connection_id(0)
 {
-    div_precision_increment = getValidatedDivPrecisionIncrement(*dag_request);
+    initSQLSettings();
     query_operator_spill_contexts
         = std::make_shared<QueryOperatorSpillContexts>(MPPQueryId(0, 0, 0, 0, "", 0, ""), 100);
     initOutputInfo();
@@ -203,6 +207,29 @@ DAGContext::DAGContext(tipb::DAGRequest & dag_request_, String log_identifier, s
 DAGContext::~DAGContext()
 {
     operator_spill_contexts->finish();
+}
+
+void DAGContext::initSQLSettings()
+{
+    flags = dag_request->flags();
+    if (dag_request->has_sql_mode())
+        sql_mode = dag_request->sql_mode();
+    if (dag_request->has_max_allowed_packet())
+        max_allowed_packet = dag_request->max_allowed_packet();
+    div_precision_increment = getValidatedDivPrecisionIncrement(*dag_request);
+}
+
+void DAGContext::fillSQLSettings(tipb::DAGRequest & request) const
+{
+    request.set_flags(flags);
+    if (sql_mode)
+        request.set_sql_mode(*sql_mode);
+    else
+        request.clear_sql_mode();
+    if (max_allowed_packet)
+        request.set_max_allowed_packet(*max_allowed_packet);
+    else
+        request.clear_max_allowed_packet();
 }
 
 void DAGContext::initOutputInfo()
@@ -258,7 +285,7 @@ bool DAGContext::allowZeroInDate() const
 
 bool DAGContext::allowInvalidDate() const
 {
-    return sql_mode & TiDBSQLMode::ALLOW_INVALID_DATES;
+    return hasSQLMode(TiDBSQLMode::ALLOW_INVALID_DATES);
 }
 
 void DAGContext::addSubquery(const String & subquery_id, SubqueryForSet && subquery)
@@ -385,12 +412,22 @@ std::unordered_map<String, BlockInputStreams> & DAGContext::getInBoundIOInputStr
     return inbound_io_input_streams_map;
 }
 
+bool DAGContext::canThrowOnTruncate() const
+{
+    return !hasFlag(TiDBSQLFlags::IGNORE_TRUNCATE | TiDBSQLFlags::TRUNCATE_AS_WARNING);
+}
+
+bool DAGContext::canThrowOnDivisionByZero() const
+{
+    return divisionByZeroAction(*this) == DivisionByZeroAction::Throw;
+}
+
 void DAGContext::handleTruncateErrorInternal(const String & msg)
 {
-    if (!(flags & TiDBSQLFlags::IGNORE_TRUNCATE || flags & TiDBSQLFlags::TRUNCATE_AS_WARNING))
-    {
+    if (hasFlag(TiDBSQLFlags::IGNORE_TRUNCATE))
+        return;
+    if (canThrowOnTruncate())
         throw TiFlashException(msg, Errors::Types::Truncated);
-    }
     appendWarning(msg);
 }
 
@@ -407,16 +444,16 @@ void DAGContext::handleOverflowError(const String & msg)
 
 void DAGContext::handleDivisionByZero()
 {
-    if (flags & TiDBSQLFlags::IN_INSERT_STMT || flags & TiDBSQLFlags::IN_UPDATE_OR_DELETE_STMT)
+    switch (divisionByZeroAction(*this))
     {
-        if (!(sql_mode & TiDBSQLMode::ERROR_FOR_DIVISION_BY_ZERO))
-            return;
-        if (strictSqlMode(sql_mode) && !(flags & TiDBSQLFlags::DIVIDED_BY_ZERO_AS_WARNING))
-        {
-            throw TiFlashException("Division by 0", Errors::Expression::DivisionByZero);
-        }
+    case DivisionByZeroAction::Ignore:
+        return;
+    case DivisionByZeroAction::Warn:
+        appendWarning("Division by 0");
+        return;
+    case DivisionByZeroAction::Throw:
+        throw TiFlashException("Division by 0", Errors::Expression::DivisionByZero);
     }
-    appendWarning("Division by 0");
 }
 
 void DAGContext::handleInvalidTime(const String & msg, const TiFlashError & error)
@@ -425,12 +462,8 @@ void DAGContext::handleInvalidTime(const String & msg, const TiFlashError & erro
     {
         throw TiFlashException(msg, error);
     }
+    // TiDB resolves these errors through the truncation policy, including for INSERT IGNORE.
     handleTruncateError(msg);
-    if (strictSqlMode(sql_mode)
-        && (flags & TiDBSQLFlags::IN_INSERT_STMT || flags & TiDBSQLFlags::IN_UPDATE_OR_DELETE_STMT))
-    {
-        throw TiFlashException(msg, error);
-    }
 }
 
 void DAGContext::appendWarning(const String & msg, int32_t code)

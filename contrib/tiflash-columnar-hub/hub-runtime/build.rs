@@ -17,24 +17,28 @@ use std::{
     process::Command,
 };
 
+/// Local ticse checkout used by the commented path overrides in `Cargo.toml`.
+const LOCAL_TICSE_REPO: &str = "../../../ticse";
+
 fn main() {
     let workspace_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()))
             .join("..");
     let lock_path = workspace_dir.join("Cargo.lock");
-    let cloud_storage_engine_repo = workspace_dir.join("../cloud-storage-engine");
 
     println!("cargo:rerun-if-changed={}", lock_path.display());
-    watch_git_head(&cloud_storage_engine_repo);
 
-    // The workspace patches cloud-storage-engine crates to local paths, so the
-    // lockfile may not carry a git source for `kvengine`. Prefer the local
-    // submodule HEAD and keep the lockfile parser as a fallback.
-    let hash = get_repo_git_hash(&cloud_storage_engine_repo)
+    // Normally cloud-storage-engine is a git dependency and the lockfile
+    // records the resolved revision of `kvengine`. When the crates are
+    // overridden with local `path` dependencies, the lockfile carries no git
+    // source for them, so fall back to the local checkout's HEAD.
+    let hash = std::fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|content| extract_kvengine_git_hash(&content))
         .or_else(|| {
-            std::fs::read_to_string(&lock_path)
-                .ok()
-                .and_then(|content| extract_kvengine_git_hash(&content))
+            let local_repo = workspace_dir.join(LOCAL_TICSE_REPO);
+            watch_git_head(&local_repo);
+            get_repo_git_hash(&local_repo)
         })
         .unwrap_or_else(|| "Unknown".to_string());
 
@@ -154,7 +158,7 @@ mod tests {
 [[package]]
 name = "kvengine"
 version = "0.0.1"
-source = "git+https://github.com/tidbcloud/cloud-storage-engine.git?rev=a9d93252f2ad0cba95eec51a857cd867cd5e6567#a9d93252f2ad0cba95eec51a857cd867cd5e6567"
+source = "git+https://github.com/pingcap/ticse.git?rev=a9d93252f2ad0cba95eec51a857cd867cd5e6567#a9d93252f2ad0cba95eec51a857cd867cd5e6567"
 "#;
         assert_eq!(
             extract_kvengine_git_hash(lock),
@@ -168,12 +172,23 @@ source = "git+https://github.com/tidbcloud/cloud-storage-engine.git?rev=a9d93252
 [[package]]
 name = "kvengine"
 version = "0.0.1"
-source = "git+https://github.com/tidbcloud/cloud-storage-engine.git?branch=cloud-engine#a9d93252f2ad0cba95eec51a857cd867cd5e6567"
+source = "git+https://github.com/pingcap/ticse.git?branch=cloud-engine#a9d93252f2ad0cba95eec51a857cd867cd5e6567"
 "#;
         assert_eq!(
             extract_kvengine_git_hash(lock),
             Some("a9d93252f2ad0cba95eec51a857cd867cd5e6567".to_string())
         );
+    }
+
+    #[test]
+    fn test_extract_kvengine_git_hash_from_local_path() {
+        let lock = r#"
+[[package]]
+name = "kvengine"
+version = "0.0.1"
+dependencies = []
+"#;
+        assert_eq!(extract_kvengine_git_hash(lock), None);
     }
 
     #[test]

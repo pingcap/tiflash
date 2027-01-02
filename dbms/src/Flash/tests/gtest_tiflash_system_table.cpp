@@ -58,6 +58,8 @@ TEST(TiFlashSystemTableQueryTest, AllowsTiDBSystemTableSelects)
         "SELECT * FROM system.dt_local_indexes WHERE tidb_database IN ('db') AND tidb_table IN ('t') LIMIT 0, 1024",
         "SELECT 1 FROM system.one WHERE 1 IN system.one",
         "SELECT 1 FROM system.one WHERE 1 IN (1, 2)",
+        "SELECT 1 FROM system.one WHERE tidbIn(1, system.one)",
+        "SELECT 1 FROM system.one WHERE tidbNotIn(1, system.one)",
         "SELECT 1",
         "SELECT 1 UNION ALL SELECT 2",
     };
@@ -95,6 +97,9 @@ TEST(TiFlashSystemTableQueryTest, RejectsTablesOutsideSystem)
     expectError("SELECT 1 FROM system.one WHERE 1 NOT IN ks_1_db_2.t_3", ErrorCodes::READONLY);
     expectError("SELECT 1 FROM system.one WHERE 1 GLOBAL IN ks_1_db_2.t_3", ErrorCodes::READONLY);
     expectError("SELECT 1 FROM system.one WHERE 1 IN t_3", ErrorCodes::READONLY);
+    expectError("SELECT 1 FROM system.one WHERE tidbIn(1, ks_1_db_2.t_3)", ErrorCodes::READONLY);
+    expectError("SELECT 1 FROM system.one WHERE tidbNotIn(1, ks_1_db_2.t_3)", ErrorCodes::READONLY);
+    expectError("SELECT 1 FROM system.one WHERE tidbIn(1, t_3)", ErrorCodes::READONLY);
     expectError(
         "SELECT hasColumnInTable('other_db', 't', 'secret') FROM system.dt_tables LIMIT 1",
         ErrorCodes::READONLY);

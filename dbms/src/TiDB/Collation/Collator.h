@@ -345,7 +345,13 @@ private:
 
     static inline bool regexEq(CharType a, CharType b) { return T::regexEq(a, b); }
 
-    static inline void weight(uint64_t & first, uint64_t & second, size_t & offset, size_t length, const char * s);
+    // Keep UTF-8 decoding in the caller's character loop.
+    ALWAYS_INLINE static inline void weight(
+        uint64_t & first,
+        uint64_t & second,
+        size_t & offset,
+        size_t length,
+        const char * s);
 
     static inline std::string_view preprocess(const char * s, size_t length);
     friend class Pattern<UCACICollator>;

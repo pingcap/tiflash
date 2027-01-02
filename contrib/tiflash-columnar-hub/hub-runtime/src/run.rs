@@ -446,6 +446,8 @@ fn resolve_hub_log_config(config: &ConfigFile) -> ResolvedHubLogConfig {
         config.log.file.filename.clone()
     };
 
+    // Same compatibility rule as tiflash-proxy: nested Text is the default, so
+    // a legacy top-level log-format still applies unless nested format is Json.
     let format = if matches!(config.log.format, LogFormat::Text) {
         config.log_format.unwrap_or(LogFormat::Text)
     } else {
@@ -1709,6 +1711,19 @@ log-level = "debug"
     }
 
     #[test]
+    fn test_resolve_hub_log_config_uses_legacy_format() {
+        let config: ConfigFile = toml::from_str(
+            r#"
+log-format = "json"
+"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_hub_log_config(&config);
+        assert_eq!(resolved.format, LogFormat::Json);
+    }
+
+    #[test]
     fn test_prepared_doc_cache_defaults_to_disabled() {
         let config: ConfigFile = toml::from_str("").unwrap();
         assert_eq!(config.fts_prepared_doc_cache.cache_cap.as_memory_size(), 0);
@@ -1793,7 +1808,7 @@ engine-addr = "1.2.3.4:3930"
         .unwrap();
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(config.ia.mem_cap, AbsoluteOrPercentSize::Percent(20.0));
+            assert_eq!(config.ia.mem_cap, AbsoluteOrPercentSize::Percent(10.0));
             assert_eq!(config.ia.disk_cap, AbsoluteOrPercentSize::Percent(70.0));
         }
         #[cfg(target_os = "macos")]
@@ -1835,7 +1850,8 @@ max-backups = 7
         let resolved = resolve_hub_log_config(&config);
         assert_eq!(resolved.filename, "/tmp/nested.log");
         assert_eq!(resolved.level, slog::Level::Error);
-        assert_eq!(resolved.format, LogFormat::Text);
+        // Nested Text is the default, so the legacy log-format=json still applies.
+        assert_eq!(resolved.format, LogFormat::Json);
         assert!(!resolved.enable_timestamp);
         assert_eq!(resolved.max_size, 512);
         assert_eq!(resolved.max_days, 3);

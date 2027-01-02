@@ -23,6 +23,7 @@
 #include <IO/FileProvider/ChecksumWriteBufferBuilder.h>
 #include <IO/FileProvider/CompressedReadBufferFromFileBuilder.h>
 #include <Poco/File.h>
+#include <Poco/TemporaryFile.h>
 #include <Storages/DeltaMerge/DMChecksumConfig.h>
 #include <Storages/Page/PageUtil.h>
 #include <TestUtils/TiFlashTestBasic.h>
@@ -30,6 +31,7 @@
 #include <unistd.h>
 
 #include <ext/scope_guard.h>
+#include <fstream>
 #include <random>
 
 namespace DB::tests
@@ -91,6 +93,72 @@ auto prepareIO()
 }
 
 } // namespace
+
+TEST(ChecksumBuffer, BatchIndependentFrames)
+{
+    class CountingFile : public PosixWritableFile
+    {
+    public:
+        using PosixWritableFile::PosixWritableFile;
+        ssize_t write(char * buf, size_t size) override
+        {
+            ++writes;
+            return PosixWritableFile::write(buf, size);
+        }
+
+        size_t writes = 0;
+    };
+
+    class CountingBuffer final : public WriteBufferFromWritableFile
+    {
+    public:
+        using WriteBufferFromWritableFile::WriteBufferFromWritableFile;
+        size_t flushes = 0;
+
+    protected:
+        void nextImpl() override
+        {
+            // A single flush may retry write() after a short write or EINTR.
+            WriteBufferFromWritableFile::nextImpl();
+            ++flushes;
+        }
+    };
+
+    constexpr size_t frame_size = 64;
+    constexpr size_t io_buffer_size = 4096;
+    // Header, a directory spanning many frames, and one-byte all-NULL pack bitmaps.
+    std::vector<String> segments{String(35, 'h'), String(13 * 1024 + 8, 'd')};
+    segments.resize(1026, String(1, '\0'));
+
+    for (const auto algo :
+         {ChecksumAlgo::None, ChecksumAlgo::CRC32, ChecksumAlgo::CRC64, ChecksumAlgo::City128, ChecksumAlgo::XXH3})
+    {
+        SCOPED_TRACE(static_cast<UInt64>(algo));
+        Poco::TemporaryFile reference_path;
+        Poco::TemporaryFile batched_path;
+        auto reference_file = std::make_shared<CountingFile>(reference_path.path(), true, -1, 0600);
+        auto batched_file = std::make_shared<PosixWritableFile>(batched_path.path(), true, -1, 0600);
+        auto reference_out = std::make_unique<WriteBufferFromWritableFile>(reference_file);
+        auto reference = ChecksumWriteBufferBuilder::build(reference_out, algo, frame_size);
+        CountingBuffer batched(batched_file, io_buffer_size);
+
+        for (const auto & segment : segments)
+        {
+            reference->write(segment.data(), segment.size());
+            reference->next();
+            writeChecksumFrames(batched, algo, frame_size, segment);
+        }
+        batched.next();
+        ASSERT_EQ(batched.count(), reference->getMaterializedBytes());
+        EXPECT_GE(reference_file->writes, segments.size());
+        EXPECT_EQ(batched.flushes, (batched.count() + io_buffer_size - 1) / io_buffer_size);
+        auto contents = [](const String & path) {
+            std::ifstream in(path, std::ios::binary);
+            return String(std::istreambuf_iterator<char>(in), {});
+        };
+        EXPECT_EQ(contents(reference_path.path()), contents(batched_path.path()));
+    }
+}
 
 #define TEST_STREAM(ALGO)                 \
     TEST(ChecksumBuffer##ALGO, Streaming) \

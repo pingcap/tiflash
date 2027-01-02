@@ -1,0 +1,62 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FTS-DML-018. Insert groups of 260, 255 and 250 documents, then extend
+# them by 1, 1 and 5 documents. Check all terms after each commit.
+mysql> drop table if exists test.fts_ci_grouped;
+mysql> create table test.fts_ci_grouped (id int primary key, title text, body longtext, fulltext index ft(title,body));
+func> wait_table test fts_ci_grouped
+
+# Compare ordered IDs against the committed TiKV rows. Raise the concatenation
+# limit so that every ID, including the last group, participates in the check.
+for> last 260 515 765 766 767 772
+mysql> set @prev=case {last} when 260 then 0 when 515 then 260 when 765 then 515 when 766 then 765 when 767 then 766 else 767 end;
+    insert into test.fts_ci_grouped (id,title,body) with recursive seq(n) as (select 1 union all select n+1 from seq where n<{last}) select n,
+    case when n<=260 or n=766 then 'aaaxxx' when n<=515 or n>=768 then 'aaazzz' else 'aaayyy' end,'sharedword' from seq where n>@prev;
+mysql> set session group_concat_max_len=8192;
+    set session tidb_isolation_read_engines='tikv';
+    set @xs=(select group_concat(id order by id) from test.fts_ci_grouped where title='aaaxxx');
+    set @ys=(select group_concat(id order by id) from test.fts_ci_grouped where title='aaayyy');
+    set @zs=(select group_concat(id order by id) from test.fts_ci_grouped where title='aaazzz');
+    set @all_ids=(select group_concat(id order by id) from test.fts_ci_grouped);
+    set session tidb_isolation_read_engines='tiflash';
+    select group_concat(id order by id) <=> @xs as x_ids from test.fts_ci_grouped where fts_match_word('aaaxxx',title,body);
+    select group_concat(id order by id) <=> @ys as y_ids from test.fts_ci_grouped where fts_match_word('aaayyy',title,body);
+    select group_concat(id order by id) <=> @zs as z_ids from test.fts_ci_grouped where fts_match_word('aaazzz',title,body);
+    select count(*) as hits,group_concat(id order by id) = @all_ids as all_ids from test.fts_ci_grouped where fts_match_word('sharedword',title,body);
+x_ids
+1
+y_ids
+1
+z_ids
+1
+hits	all_ids
+{last}	1
+endfor>
+
+mysql> update test.fts_ci_grouped set title='aaazzz' where title='aaaxxx';
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as hits from test.fts_ci_grouped where fts_match_word('aaaxxx',title,body);
+    select count(*) as hits,count(distinct id) as keys_found,sum(title<>'aaazzz') as mismatches from test.fts_ci_grouped where fts_match_word('aaazzz',title,body);
+    select count(*) as hits,count(distinct id) as keys_found,sum(title<>'aaayyy') as mismatches from test.fts_ci_grouped where fts_match_word('aaayyy',title,body);
+    select count(*) as hits,count(distinct id) as keys_found from test.fts_ci_grouped where fts_match_word('sharedword',title,body);
+hits
+0
+hits	keys_found	mismatches
+521	521	0
+hits	keys_found	mismatches
+251	251	0
+hits	keys_found
+772	772
+mysql> drop table test.fts_ci_grouped;

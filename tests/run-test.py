@@ -370,6 +370,33 @@ class Matcher:
         return True
 
 
+def test_lines(file):
+    """Replay a for> block with each value, keeping the original error line numbers."""
+    lines = enumerate(file, 1)
+    for number, line in lines:
+        if line.strip() == 'endfor>':
+            raise ValueError(f'Unexpected endfor> at line {number}')
+        if not line.startswith('for> '):
+            yield number, line
+            continue
+        name, *values = line[5:].split()
+        if not values:
+            raise ValueError(f'Missing values for for> at line {number}')
+        block = []
+        for index, body in lines:
+            if body.startswith('for> '):
+                raise ValueError(f'Nested for> at line {index}')
+            if body.strip() == 'endfor>':
+                break
+            block.append((index, body))
+        else:
+            raise ValueError(f'Unclosed for> at line {number}')
+        for value in values:
+            print(f'{file.name}: {name}={value}', flush=True)
+            for index, body in block:
+                yield index, body.replace('{' + name + '}', value)
+
+
 def parse_exe_match(path, executor, executor_tidb, executor_func, executor_curl_tidb, fuzz):
     todos = []
     line_number = 0
@@ -381,8 +408,7 @@ def parse_exe_match(path, executor, executor_tidb, executor_func, executor_curl_
         _run_state['matcher'] = matcher
         try:
             cached = None
-            for origin in file:
-                line_number += 1
+            for line_number, origin in test_lines(file):
                 line = origin.strip()
                 if line.startswith(RETURN_PREFIX):
                     break

@@ -128,4 +128,147 @@ TEST(ColumnRangeMergeTest, NullColumnTypeDoesNotBuildIntegerSet)
     EXPECT_EQ(merged->invert()->check(search, 2)->toDebugString(), "11");
     EXPECT_EQ(searches, 1);
 }
+namespace
+{
+// index_id 1 behaves like a DMFile that has no local index for it, which is what
+// InvertedIndexReaderFromDMFile::load returns at ReaderFromDMFile.cpp:75-77.
+// index_id 2 and 3 return distinct bitmaps so logicalOr / logicalAnd results
+// stay distinguishable.
+BitmapFilterPtr searchOrNull(const SingleColumnRangePtr & single)
+{
+    if (single->index_id == 1)
+        return nullptr;
+    if (single->index_id == 2)
+        return std::make_shared<BitmapFilter>(std::initializer_list<UInt8>{1, 0});
+    return std::make_shared<BitmapFilter>(std::initializer_list<UInt8>{0, 1});
+}
+} // namespace
+
+// A child that cannot be evaluated makes the whole disjunction unknown. Returning
+// the surviving branch instead makes the bitmap too narrow, and the bitmap is
+// applied as a row filter (BitmapFilterBlockInputStream.cpp:43-47), so rows are
+// silently dropped.
+TEST(ColumnRangeCheckTest, OrWithUnknownChildStaysUnknown)
+{
+    auto unknown_first = std::make_shared<OrColumnRange>(ColumnRanges{
+        valueRange(10, 1, "Int64"),
+        valueRange(20, 2, "Int64"),
+    });
+    EXPECT_EQ(unknown_first->check(searchOrNull, 2), nullptr);
+
+    auto unknown_last = std::make_shared<OrColumnRange>(ColumnRanges{
+        valueRange(20, 2, "Int64"),
+        valueRange(10, 1, "Int64"),
+    });
+    EXPECT_EQ(unknown_last->check(searchOrNull, 2), nullptr);
+}
+
+// The production shape. tryOptimize pushes every SingleColumnRange child before
+// the non-single ones (ColumnRange.cpp:184-189), so an unknown SingleColumnRange
+// is guaranteed to be evaluated before the nested And, and the And's result then
+// overwrites the unknown one.
+TEST(ColumnRangeCheckTest, OrWithUnknownNestedChildStaysUnknown)
+{
+    auto and_child = std::make_shared<AndColumnRange>(ColumnRanges{
+        valueRange(20, 2, "Int64"),
+        valueRange(30, 3, "Int64"),
+    });
+    auto or_range = std::make_shared<OrColumnRange>(ColumnRanges{
+        valueRange(10, 1, "Int64"),
+        and_child,
+    });
+    EXPECT_EQ(or_range->check(searchOrNull, 2), nullptr);
+}
+
+// create() runs tryOptimize, which rebuilds children as merged singles first
+// and non-singles afterwards (ColumnRange.cpp:184-189). Passing the nested And
+// before the missing-index Single still evaluates the unknown Single first.
+TEST(ColumnRangeCheckTest, OrCreatedWithNestedAndAndUnknownSingleStaysUnknown)
+{
+    auto and_child = AndColumnRange::create({
+        valueRange(20, 2, "Int64"),
+        valueRange(30, 3, "Int64"),
+    });
+    ASSERT_EQ(and_child->type, ColumnRangeType::And);
+
+    auto or_range = OrColumnRange::create({
+        and_child,
+        valueRange(10, 1, "Int64"),
+    });
+    ASSERT_EQ(or_range->type, ColumnRangeType::Or);
+    // tryOptimize places the merged SingleColumnRange before the nested And.
+    // The And's own child order comes from an unordered_map, so only the
+    // Single-before-And order is asserted here.
+    const auto debug = or_range->toDebugString();
+    EXPECT_EQ(debug.find("Or[10:"), 0);
+    EXPECT_LT(debug.find("10:"), debug.find("And["));
+    EXPECT_EQ(or_range->check(searchOrNull, 2), nullptr);
+}
+
+// A child that cannot be evaluated must not narrow an intersection, so it is
+// skipped and the remaining branches still apply.
+TEST(ColumnRangeCheckTest, AndSkipsUnknownChild)
+{
+    auto unknown_last = std::make_shared<AndColumnRange>(ColumnRanges{
+        valueRange(20, 2, "Int64"),
+        valueRange(10, 1, "Int64"),
+    });
+    auto result_unknown_last = unknown_last->check(searchOrNull, 2);
+    ASSERT_NE(result_unknown_last, nullptr);
+    EXPECT_EQ(result_unknown_last->toDebugString(), "10");
+
+    auto unknown_first = std::make_shared<AndColumnRange>(ColumnRanges{
+        valueRange(10, 1, "Int64"),
+        valueRange(20, 2, "Int64"),
+    });
+    auto result_unknown_first = unknown_first->check(searchOrNull, 2);
+    ASSERT_NE(result_unknown_first, nullptr);
+    EXPECT_EQ(result_unknown_first->toDebugString(), "10");
+}
+
+TEST(ColumnRangeCheckTest, AllChildrenUnknownStaysUnknown)
+{
+    auto or_range = std::make_shared<OrColumnRange>(ColumnRanges{
+        valueRange(10, 1, "Int64"),
+        valueRange(11, 1, "Int64"),
+    });
+    EXPECT_EQ(or_range->check(searchOrNull, 2), nullptr);
+
+    auto and_range = std::make_shared<AndColumnRange>(ColumnRanges{
+        valueRange(10, 1, "Int64"),
+        valueRange(11, 1, "Int64"),
+    });
+    EXPECT_EQ(and_range->check(searchOrNull, 2), nullptr);
+}
+
+TEST(ColumnRangeCheckTest, KnownChildrenKeepLogicalSemantics)
+{
+    auto or_range = std::make_shared<OrColumnRange>(ColumnRanges{
+        valueRange(20, 2, "Int64"),
+        valueRange(30, 3, "Int64"),
+    });
+    auto or_result = or_range->check(searchOrNull, 2);
+    ASSERT_NE(or_result, nullptr);
+    EXPECT_EQ(or_result->toDebugString(), "11"); // {1,0} | {0,1}
+
+    auto and_range = std::make_shared<AndColumnRange>(ColumnRanges{
+        valueRange(20, 2, "Int64"),
+        valueRange(30, 3, "Int64"),
+    });
+    auto and_result = and_range->check(searchOrNull, 2);
+    ASSERT_NE(and_result, nullptr);
+    EXPECT_EQ(and_result->toDebugString(), "00"); // {1,0} & {0,1}
+}
+
+// Goes through create(), so tryOptimize runs. The child order is unspecified
+// there, but an unknown child must keep the disjunction unknown whatever the
+// order is.
+TEST(ColumnRangeCheckTest, OrCreatedFromMergedSinglesStaysUnknown)
+{
+    auto merged = OrColumnRange::create({
+        valueRange(10, 1, "Int64"),
+        valueRange(20, 2, "Int64"),
+    });
+    EXPECT_EQ(merged->check(searchOrNull, 2), nullptr);
+}
 } // namespace DB::DM::tests

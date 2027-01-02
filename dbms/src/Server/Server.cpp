@@ -23,6 +23,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/MemoryAllocTrace.h>
+#include <Common/MemoryTracker.h>
 #include <Common/RedactHelpers.h>
 #include <Common/SpillLimiter.h>
 #include <Common/StringUtils/StringUtils.h>
@@ -801,7 +802,11 @@ try
 
     /// ===== Paths related configuration initialized end ===== ///
     global_context->setSecurityConfig(config(), log);
-    Redact::setRedactLog(global_context->getSecurityConfig()->redactInfoLog());
+    {
+        auto redact_mode = global_context->getSecurityConfig()->redactInfoLog();
+        if (Redact::setRedactLog(redact_mode))
+            LOG_INFO(log, "redact_info_log is set to {}", magic_enum::enum_name(redact_mode));
+    }
 
     // Create directories for 'path' and for default database, if not exist.
     for (const String & candidate_path : all_normal_path)
@@ -875,9 +880,11 @@ try
     auto & blockable_bg_pool = global_context->initializeBlockableBackgroundPool(settings.background_pool_size);
     // adjust the thread pool size according to settings and logical cores num
     adjustThreadPoolSize(settings, server_info.cpu_info.logical_cores);
-    initStorageMemoryTracker(
-        settings.max_memory_usage_for_all_queries.getActualBytes(server_info.memory_info.capacity),
-        settings.bytes_that_rss_larger_than_limit);
+    const auto query_memory_limit
+        = settings.max_memory_usage_for_all_queries.getActualBytes(server_info.memory_info.capacity);
+    initStorageMemoryTracker(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
+    if (is_disagg_compute_mode && disagg_opt.use_columnar)
+        columnar_rss_admission.configure(query_memory_limit, settings.bytes_that_rss_larger_than_limit);
 
     if (is_disagg_compute_mode)
     {
@@ -1006,7 +1013,13 @@ try
             }
             {
                 // update TiFlashSecurity and related config in client for ssl certificate reload.
-                if (bool updated = global_context->getSecurityConfig()->update(*config); updated)
+                // `update` returns whether cert files changed. `redact_info_log` can change independently,
+                // so always push the parsed mode into the process-wide Redact state.
+                bool cert_updated = global_context->getSecurityConfig()->update(*config);
+                auto redact_mode = global_context->getSecurityConfig()->redactInfoLog();
+                if (Redact::setRedactLog(redact_mode))
+                    LOG_INFO(log, "redact_info_log changed to {}", magic_enum::enum_name(redact_mode));
+                if (cert_updated)
                 {
                     auto raft_config = TiFlashRaftConfig::parseSettings(*config, log);
                     auto cluster_config

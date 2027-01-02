@@ -582,12 +582,13 @@ std::shared_ptr<disaggregated::EstablishDisaggTaskRequest> StorageDisaggregated:
 
     {
         // Setup the encoded plan
-        const auto * dag_req = context.getDAGContext()->dag_request();
+        const auto * dag_context = context.getDAGContext();
+        const auto * dag_req = dag_context->dag_request();
         tipb::DAGRequest table_scan_req;
         table_scan_req.set_time_zone_name(dag_req->time_zone_name());
         table_scan_req.set_time_zone_offset(dag_req->time_zone_offset());
         table_scan_req.set_collect_execution_summaries(false);
-        table_scan_req.set_flags(dag_req->flags());
+        dag_context->fillSQLSettings(table_scan_req);
         table_scan_req.set_encode_type(tipb::EncodeType::TypeCHBlock);
         table_scan_req.set_force_encode_type(true);
         const auto & column_infos = table_scan.getColumns();

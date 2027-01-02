@@ -48,9 +48,19 @@ public:
 
     virtual String toDebugString() = 0;
 
-    // @return a bitmap filter that represents the result of the range check
-    // @param search: a function to search the inverted index for a single column range
-    // @param size: the size of the bitmap filter
+    // Evaluate this range with the inverted index.
+    //
+    // @param search: looks up one SingleColumnRange and returns a bitmap for
+    //        that range. Bit 0 means the row is confirmed not to match. Bit 1
+    //        means the row is kept. A nullptr return has the same meaning as a
+    //        bitmap whose bits are all 1.
+    // @param size: the number of rows in the bitmap.
+    // @return a bitmap filter for this range.
+    //         Bit 0: the row is confirmed not to match.
+    //         Bit 1: the row is kept. It either matches, or this check cannot
+    //         confirm that it does not match.
+    //         nullptr has the same meaning as a bitmap whose bits are all 1:
+    //         no row is confirmed not to match.
     virtual BitmapFilterPtr check(std::function<BitmapFilterPtr(const SingleColumnRangePtr &)> search, size_t size) = 0;
 
 public:

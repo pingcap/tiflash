@@ -1,0 +1,87 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Nearby decimal keys differ only at the last fractional digit.
+mysql> drop table if exists test.fts_ci_decimal;
+mysql> create table test.fts_ci_decimal (pk decimal(20,4) primary key clustered, body text, fulltext index ft(body));
+
+func> wait_table test fts_ci_decimal
+func> fts_state pause fts_ci_decimal
+mysql> insert into test.fts_ci_decimal values (-1234567890123456.0001,'needle'), (0,'other'), (1234567890123456.0001,'needle'), (1234567890123456.0002,'needle');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_decimal "pk=1234567890123456.0002" body
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select pk from test.fts_ci_decimal where fts_match_word('needle', body) order by pk;
+pk
+-1234567890123456.0001
+1234567890123456.0001
+1234567890123456.0002
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select pk from test.fts_ci_decimal where fts_match_word('needle', body) and pk>1234567890123456.0001;
+pk
+1234567890123456.0002
+
+func> fts_state check {phase} fts_ci_decimal "pk=1234567890123456.0002" body
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_decimal;
+
+# A fixed-length key loses CHAR padding but retains its original case and accents.
+mysql> drop table if exists test.fts_ci_char;
+mysql> create table test.fts_ci_char (pk char(12) collate utf8mb4_unicode_ci primary key clustered, body text, fulltext index ft(body));
+
+func> wait_table test fts_ci_char
+func> fts_state pause fts_ci_char
+mysql> insert into test.fts_ci_char values ('Café  ','needle'), ('Team','needle'), ('Other','other');
+
+for> phase unindexed indexed mixed
+func> fts_state prepare {phase} fts_ci_char "pk='CAFE'" body
+
+mysql> set session tidb_isolation_read_engines='tiflash'; select hex(pk) as original_bytes from test.fts_ci_char where fts_match_word('needle', body) and pk='CAFE';
+original_bytes
+436166C3A9
+
+func> fts_state check {phase} fts_ci_char "pk='CAFE'" body
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_char;
+
+# Backfill fixed-width keys with leading, embedded and padding zero bytes.
+mysql> drop table if exists test.fts_ci_binary;
+mysql> create table test.fts_ci_binary (id binary(6) primary key clustered, title text, body text);
+mysql> insert into test.fts_ci_binary values (x'0041','a','needle'), (x'410042','needle','b'), (x'ff','c','d');
+mysql> alter table test.fts_ci_binary set tiflash replica 1;
+
+func> wait_table test fts_ci_binary
+mysql> alter table test.fts_ci_binary add fulltext index ft(title, body);
+
+func> wait_table test fts_ci_binary
+
+for> phase indexed mixed unindexed
+func> fts_state prepare_backfill {phase} fts_ci_binary "hex(id)='004100000000'" body
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select hex(id) as key_hex from test.fts_ci_binary where fts_match_word('needle', body, title) order by id;
+key_hex
+004100000000
+410042000000
+
+func> fts_state check {phase} fts_ci_binary "hex(id)='004100000000'" body
+endfor>
+func> fts_state resume
+
+mysql> drop table test.fts_ci_binary;

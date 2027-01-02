@@ -28,7 +28,7 @@ if(ENABLE_NEXT_GEN)
         # for next-gen disaggregated tiflash-proxy
         set(_TIFLASH_PROXY_SOURCE_DIR "${TiFlash_SOURCE_DIR}/contrib/tiflash-proxy-next-gen")
         set(_TIFLASH_PROXY_SOURCE_HINT "submodule contrib/tiflash-proxy-next-gen")
-        set(_TIFLASH_PROXY_SOURCE_RECOVERY_HINT "git submodule update --init")
+        set(_TIFLASH_PROXY_SOURCE_RECOVERY_HINT "git submodule sync -- contrib/tiflash-proxy-next-gen && git submodule update --init -- contrib/tiflash-proxy-next-gen")
     endif()
 endif()
 

@@ -1,0 +1,85 @@
+# Copyright 2026 PingCAP, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FTS-DDL-035. Mutate rows before backfill on three clustered key layouts.
+# The composite keys reuse a suffix and include unsigned and binary boundaries.
+mysql> drop table if exists test.fts_ci_key_float, test.fts_ci_key_char, test.fts_ci_key_bin;
+mysql> create table test.fts_ci_key_float (k float primary key clustered, body text, category int);
+mysql> create table test.fts_ci_key_char (region char(4), k bigint unsigned, primary key(region,k) clustered, body text, category int);
+mysql> create table test.fts_ci_key_bin (tenant int, k binary(4), primary key(tenant,k) clustered, body text, category int);
+mysql> insert into test.fts_ci_key_float values (-1.5,'needle alpha',1),(0.5,'needle deleted',2),(2.5,'obsolete gamma',3),(3.5,'other delta',4);
+mysql> insert into test.fts_ci_key_char values ('eu',7,'needle alpha',1),('eu',8,'needle deleted',2),('us',7,'obsolete gamma',3),('us',8,'other delta',4);
+mysql> insert into test.fts_ci_key_bin values (1,x'0001','needle alpha',1),(1,x'0002','needle deleted',2),(2,x'0001','obsolete gamma',3),(2,x'0002','other delta',4);
+for> kind float char bin
+mysql> update test.fts_ci_key_{kind} set body='needle gamma' where category=3;
+mysql> delete from test.fts_ci_key_{kind} where category=2;
+endfor>
+mysql> insert into test.fts_ci_key_float values (4.5,'needle epsilon',5);
+mysql> insert into test.fts_ci_key_char values ('us',9223372036854775809,'needle epsilon',5);
+mysql> insert into test.fts_ci_key_bin values (2,x'ff0041','needle epsilon',5);
+
+for> kind float char bin
+mysql> alter table test.fts_ci_key_{kind} set tiflash replica 1;
+endfor>
+func> wait_table test fts_ci_key_float fts_ci_key_char fts_ci_key_bin
+for> kind float char bin
+mysql> alter table test.fts_ci_key_{kind} add fulltext index ft(body);
+endfor>
+func> wait_table test fts_ci_key_float fts_ci_key_char fts_ci_key_bin
+
+# First check the complete handles and payloads on TiKV.
+mysql> set session tidb_isolation_read_engines='tikv';
+    select k,body,category from test.fts_ci_key_float order by category;
+    select region,k,body,category from test.fts_ci_key_char order by category;
+    select tenant,hex(k) as key_hex,body,category from test.fts_ci_key_bin order by category;
+k	body	category
+-1.5	needle alpha	1
+2.5	needle gamma	3
+3.5	other delta	4
+4.5	needle epsilon	5
+region	k	body	category
+eu	7	needle alpha	1
+us	7	needle gamma	3
+us	8	other delta	4
+us	9223372036854775809	needle epsilon	5
+tenant	key_hex	body	category
+1	00010000	needle alpha	1
+2	00010000	needle gamma	3
+2	00020000	other delta	4
+2	FF004100	needle epsilon	5
+
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select k,body,category from test.fts_ci_key_float where fts_match_word('needle',body) order by category;
+    select region,k,body,category from test.fts_ci_key_char where fts_match_word('needle',body) order by category;
+    select tenant,hex(k) as key_hex,body,category from test.fts_ci_key_bin where fts_match_word('needle',body) order by category;
+k	body	category
+-1.5	needle alpha	1
+2.5	needle gamma	3
+4.5	needle epsilon	5
+region	k	body	category
+eu	7	needle alpha	1
+us	7	needle gamma	3
+us	9223372036854775809	needle epsilon	5
+tenant	key_hex	body	category
+1	00010000	needle alpha	1
+2	00010000	needle gamma	3
+2	FF004100	needle epsilon	5
+
+for> kind float char bin
+mysql> set session tidb_isolation_read_engines='tiflash';
+    select count(*) as stale_hits from test.fts_ci_key_{kind} where fts_match_word('obsolete',body) or fts_match_word('deleted',body);
+stale_hits
+0
+endfor>
+mysql> drop table test.fts_ci_key_float, test.fts_ci_key_char, test.fts_ci_key_bin;
