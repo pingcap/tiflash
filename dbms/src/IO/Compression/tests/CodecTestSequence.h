@@ -22,6 +22,14 @@
 #include <magic_enum.hpp>
 #include <random>
 
+// Some compression method bytes exceed magic_enum's default range.
+template <>
+struct magic_enum::customize::enum_range<DB::CompressionMethodByte>
+{
+    static constexpr int min = 0;
+    static constexpr int max = 255;
+};
+
 namespace DB::tests
 {
 
